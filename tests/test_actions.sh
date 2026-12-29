@@ -216,6 +216,7 @@ test_update_keeps_data_port_and_removes_previous() {
     t_eq '{"commitTag":"v9.9.9"}' "$(cat "$HOME/seerr/committag.json")"
     t_eq "active" "$(systemctl --user is-active seerr)"
     t_contains "$(cat "$HOME/out")" "Ready:"; t_contains "$(cat "$HOME/out")" "http://10.0.0.5:12345"
+    t_boxes_stand_alone "$(cat "$HOME/out")"
     t_contains "$(cat "$HOME/.config/systemd/user/seerr.service")" "ExecStart=$T_NODE dist/index.js"
 }
 test_update_stops_seerr_only_after_everything_is_prepared() {
@@ -723,6 +724,8 @@ test_update_is_undone_when_the_route_it_had_made_names_no_port_and_the_recorded_
     t_called '^sudo box install ombi'; t_called '^sudo box disable ombi'; t_not_called '^build'
     t_contains "$(cat "$HOME/out")" "$(_t_said_of_the_recorded_port install.conf 80) and the host's route for Ombi ($HOME/.install/.ombi.lock) names none. $T_ASK_FOR_THE_PORT"
     t_contains "$(cat "$HOME/out")" "The change was undone"
+    # The error, that the change is being undone and that it was undone are three boxes, each alone
+    t_boxes_stand_alone "$(cat "$HOME/out")"
     t_eq "" "$(grep -E 'Ready|Nothing was changed|has to be made again' "$HOME/out" || true)"
     t_eq '{"commitTag":"v3.5.2"}' "$(cat "$HOME/seerr/committag.json")"; t_eq "active" "$(systemctl --user is-active seerr)"
     t_nofile "$HOME/.config/systemd/user/seerr-proxy.service"; t_eq "1" "$(_t_ledger USE_OMBI_PROXY=0)"
@@ -851,6 +854,7 @@ test_update_goes_on_when_the_stopped_proxy_lets_go_of_its_port_in_time() {
     _t_proxy_holds_its_port_after_the_stop 2                      # listed twice, gone at the third read
     _action_update 1 0 1 <<< "n" > "$HOME/out" 2>&1; t_eq 0 "$?"
     t_contains "$(cat "$HOME/out")" "Ready:"; t_eq '{"commitTag":"v9.9.9"}' "$(cat "$HOME/seerr/committag.json")"
+    t_boxes_stand_alone "$(cat "$HOME/out")"
     t_eq "" "$(grep -E "Ombi's state changed|Undoing|OMBI PROXY CONFIRMATION|Accept that Ombi" "$HOME/out" || true)"
     t_eq 2 "$(grep -c '^sleep 1$' "$HOME/.fake/calls")"; t_nofile "$HOME/reads"
 }

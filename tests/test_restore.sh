@@ -876,9 +876,10 @@ _t_tick() {
     UNINSTALL_BACKUPS="$1" UNINSTALL_LEFTOVERS="$2" UNINSTALL_OMBI="${3:-0}"
 }
 
-# The last line of what was printed, without colours and the mark it begins with
+# The last line of text that was printed, without colours and what it begins with: of a warning that
+# is the last row of text in its box, which the rule of the box and a blank row follow
 _t_last_line() {
-    tail -n 1 <<< "$1" | sed -e 's/\x1b\[[0-9;]*m//g' -e 's/^[^A-Za-z]*//'
+    printf '%s\n' "$1" | sed -e 's/\x1b\[[0-9;]*[mK]//g' | grep -v -e '^$' -e "^  $G_BL" | tail -n 1 | sed -e 's/^[^A-Za-z]*//'
 }
 
 # What could not be removed is not followed by a line that says all went well, and the status says so
@@ -896,6 +897,7 @@ test_remove_and_uninstall_do_not_end_well_when_something_is_left() {
     t_contains "$out" "Could not remove $HOME/seerr (check permissions)"
     t_eq "The uninstall is not complete: see above for what is left" "$(_t_last_line "$out")"
     [[ "$out" != *"Seerr uninstalled"* ]] || _t_die "the uninstall was called done"
+    t_boxes_stand_alone "$out"
     t_nofile "$LOCK_FILE"
     _t_tick 1 1
     out="$(_action_uninstall < <(printf 'y\n') 2>&1)"; t_eq 1 "$?"

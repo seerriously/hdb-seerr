@@ -266,6 +266,7 @@ test_proxy_asks_about_ombi_that_is_only_enabled_on_an_install_behind_the_proxy()
     p_terminal
     _action_proxy < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?"
     t_contains "$(cat "$HOME/out")" "OMBI PROXY CONFIRMATION"; t_called '^sudo box disable ombi'
+    t_boxes_stand_alone "$(cat "$HOME/out")"
     _ombi_state; t_eq "0 0" "$OMBI_ENABLED $OMBI_ACTIVE"
 }
 

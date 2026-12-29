@@ -805,7 +805,7 @@ _killed_with_ombi_off() {
 }
 # What the output says about Ombi, without its colours and marks
 _ombi_lines() {
-    grep -E 'Ombi|Swizzin panel|sudo box' "$HOME/out" | sed 's/\x1b\[[0-9;]*m//g; s/^ *[^ A-Za-z]* *//' | tr '\n' '|'
+    grep -E 'Ombi|Swizzin panel|sudo box' "$HOME/out" | sed 's/\x1b\[[0-9;]*[mK]//g; s/^ *[^ A-Za-z]* *//' | tr '\n' '|'
 }
 test_recovery_says_that_a_killed_run_left_ombi_off() {
     _killed_with_ombi_off

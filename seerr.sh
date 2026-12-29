@@ -43,13 +43,13 @@ readonly C_RESET=$'\033[0m'
 readonly C_BOLD=$'\033[1m'
 readonly C_ACCENT=$'\033[1;38;5;141m'     # Soft violet/indigo
 readonly C_CYAN=$'\033[1;38;5;81m'        # Electric sky cyan
+readonly C_BLUE=$'\033[1;38;5;75m'        # Clear blue
 readonly C_GREEN=$'\033[1;38;5;48m'       # Emerald green
 readonly C_AMBER=$'\033[1;38;5;214m'      # Warm amber
 readonly C_RED=$'\033[1;38;5;203m'        # Coral red
 readonly C_TEXT=$'\033[38;5;252m'         # Off-white (Zinc-200)
 readonly C_MUTED=$'\033[38;5;244m'        # Slate muted (Zinc-400)
 readonly C_BORDER=$'\033[38;5;239m'       # Subtle card border (Zinc-700)
-readonly C_WARN_BORDER=$'\033[38;5;136m'  # Muted amber border
 readonly C_ROW_BG=$'\033[48;5;236m'       # Active row highlight
 readonly C_BADGE_ON=$'\033[1;48;5;22;38;5;48m'
 readonly C_BADGE_OFF=$'\033[48;5;237;38;5;245m'
@@ -67,8 +67,11 @@ readonly G_DOT=$'\xe2\x97\x8f'     # ●
 readonly G_RING=$'\xe2\x97\x8b'    # ○
 readonly G_CHECK=$'\xe2\x9c\x94'   # ✔
 readonly G_CROSS=$'\xe2\x9c\x96'   # ✖
-readonly G_WARN=$'\xe2\x9a\xa0'    # ⚠
-readonly G_INFO=$'\xe2\x84\xb9'    # ℹ
+readonly G_WARN=$'\xe2\x9a\xa0'    # ⚠  (WARNING)
+readonly G_INFO=$'\xe2\x84\xb9'    # ℹ  (the mark of an INFO box)
+readonly G_TIP=$'\xe2\x98\xbc'     # ☼  (TIP)
+readonly G_NOTICE=$'\xe2\x80\xbc'  # ‼  (NOTICE)
+readonly G_DANGER=$'\xe2\x9c\x98'  # ✘  (DANGER)
 readonly G_PTR=$'\xe2\x9d\xaf'     # ❯
 readonly G_BULLET=$'\xe2\x80\xa2'  # •
 readonly G_UD=$'\xe2\x86\x95'      # ↕
@@ -88,7 +91,10 @@ BACKUP_DIR=""
 # asking anything: the run may have been interrupted.
 # shellcheck disable=SC2329 # Invoked indirectly via trap
 _cleanup() {
-    local was_stopped running="" when="after Ombi was removed"
+    local rc=$? was_stopped running="" when="after Ombi was removed"
+    # At a terminal an interrupt leaves "^C" in the row the cursor is in, which is then no blank row
+    # any more: what is said next starts below it
+    [[ "$rc" -ne 130 ]] || ! _style_rich 1 || GAP_OPEN=0
     tput cnorm 2>/dev/null || true
     if [[ -n "${TMP_TARBALL:-}" && -f "$TMP_TARBALL" ]]; then
         rm -f "$TMP_TARBALL"
@@ -137,9 +143,9 @@ _start_log() {
 # --- How messages are styled -------------------------------------------------
 # Everything the script says goes through the helpers below, so that it looks the same everywhere:
 # an address is always in C_URL and a file or folder always in C_PATH, a warning is always _warn and
-# a notice always _note, and a line too long for the terminal is folded with what follows set in
-# under the text. The colouring of addresses and files and the folding are for a terminal only:
-# what goes to a file or into a variable is left as it was written.
+# a notice always _note, each in its box, and a line too long for the terminal is folded with what
+# follows set in under the text. The colouring of addresses and files and the folding are for a
+# terminal only: what goes to a file or into a variable is left as it was written.
 
 # "" = styled at a terminal only. 1 or 0 = always or never.
 STYLE_RICH="${STYLE_RICH:-}"
@@ -170,15 +176,16 @@ _style_rich() {
 # lines after the first set in to where the text starts. Elsewhere it is left as it is.
 # $1 = text  $2 = the colour the text is printed in, "" for none  $3 = the column the text starts
 # in, or - for a text that is not folded  $4 = columns of the first line that a label before the
-# text takes (optional)  $5 = the file descriptor it is printed to (optional, 1)
+# text takes (optional)  $5 = the file descriptor it is printed to (optional, 1)  $6 = the most
+# columns it is folded at, for a text inside a box (optional, 110)
 _style_text() {
-    local text="$1" base="$2" indent="$3" col="${4:-0}" fd="${5:-1}"
+    local text="$1" base="$2" indent="$3" col="${4:-0}" fd="${5:-1}" most="${6:-110}"
     local width=0 pad="" out="" line gap word pre post color first=1
     REPLY="$text"
     _style_rich "$fd" || return 0
     if [[ "$indent" != "-" ]]; then
         width="$(_term_size cols)"
-        ((width <= 110)) || width=110
+        ((width <= most)) || width=$most
         width=$((width - indent - 1))
         ((width >= 20)) || width=20
         printf -v pad '%*s' "$indent" ''
@@ -224,6 +231,7 @@ _style_text() {
 _say() {
     _style_text "$4" "$3" 5
     printf '  %b%s%b  %b%s%b\n' "$1" "$2" "$C_RESET" "$3" "$REPLY" "$C_RESET"
+    GAP_OPEN=0
 }
 
 # A step that begins, a step that went well, and a detail of either
@@ -232,21 +240,147 @@ _ok()   { _say "$C_GREEN" "$G_CHECK" "$C_TEXT" "$1"; }
 _info() {
     _style_text "$1" "$C_MUTED" 5
     printf '     %b%s%b\n' "$C_MUTED" "$REPLY" "$C_RESET"
+    GAP_OPEN=0
 }
-# The two admonitions. A warning: something is wrong, or will be unless the user acts. A notice:
-# something worth knowing that needs nothing done.
-_warn() { _say "$C_AMBER" "$G_WARN" "$C_AMBER" "$1"; }
-_note() { _say "$C_CYAN" "$G_INFO" "$C_TEXT" "$1"; }
+
+# --- The box of an admonition -------------------------------------------------
+# Whatever tells the user something beyond the progress of a step is drawn in one box, by
+# _admonition: a title behind a mark, each text behind the border, a closing rule. Five kinds, each
+# with a title, a mark and a colour of its own. A box always starts in the same column, its text
+# always starts in the same column behind the border, and one blank row stands above it and one
+# below it, never two.
+
+# 1 while the row printed last is a blank one. What prints a row that is not blank sets it to 0.
+GAP_OPEN=0
+
+# A blank row, unless the row above is one already. What wants a blank row beside a box asks for it
+# here, so that there are never two.
+_gap() {
+    [[ "$GAP_OPEN" -eq 1 ]] || printf '\033[K\n'
+    GAP_OPEN=1
+}
+
+# Run a command with nothing shown. What it would have printed is no row on the screen, so the row
+# above stays what it was.  $1... = the command
+_quietly() {
+    local gap="$GAP_OPEN" rc=0
+    "$@" > /dev/null 2>&1 || rc=$?
+    GAP_OPEN="$gap"
+    return "$rc"
+}
+
+# The last lines of a log, as they are. A log that is empty or not there prints nothing, and then
+# the row above stays what it was.  $1 = how many lines  $2 = the log
+_log_lines() {
+    [[ -s "$2" ]] || return 0
+    tail -n "$1" "$2" 2>/dev/null
+    GAP_OPEN=0
+}
+
+# Draw a box: the one place that does. At a terminal it is never wider than the terminal, and a text
+# too long for it is folded, what follows behind the border as well and, for a bullet, under its text.
+# A text that begins in a colour keeps it; any other is in C_TEXT. Elsewhere every text is one row.
+# $1 = the colour of the border  $2 = the colour of the title  $3 = the title, with its mark
+# $4 = 1 to fold, 0 for rows that stay as they were written  $5... = the texts, a row each
+_box() {
+    local border="$1" title_color="$2" title="$3" fold="$4"
+    shift 4
+    local edge=74 cols text base bullet hang pad rest
+    if _style_rich 1; then
+        cols="$(_term_size cols)"
+        ((cols >= edge)) || edge=$cols
+        ((edge >= 30)) || edge=30
+    fi
+
+    printf '  %b%s%s%b %b%s%b\033[K\n' \
+        "$border" "$G_TL" "$G_HZ" "$C_RESET" "$title_color" "$title" "$C_RESET"
+    for text in "$@"; do
+        base="$C_TEXT"
+        if [[ "$text" =~ $STYLE_RE_COLOR ]]; then
+            base="${BASH_REMATCH[0]}"
+            text="${text#"$base"}"
+        fi
+        text="${text%"$C_RESET"}"
+        # The text of a bullet starts two columns further in, and so does what is folded of it
+        bullet="" hang=""
+        case "$text" in
+            "$G_BULLET "*) bullet="$G_BULLET " ;;
+            "- "*) bullet="- " ;;
+        esac
+        if [[ -n "$bullet" ]]; then
+            text="${text#"$bullet"}"
+            hang="  "
+        fi
+        pad=""
+        if [[ "$fold" -eq 1 ]]; then
+            _style_text "$text" "$base" "$((5 + ${#hang}))" 0 1 "$edge"
+            ! _style_rich 1 || printf -v pad '%*s' "$((5 + ${#hang}))" ''
+        else
+            _style_text "$text" "$base" -
+        fi
+        # Every row that the text takes after its first starts behind the border too
+        rest=$'\033[K\n'"  ${border}${G_VT}${C_RESET}  ${hang}${base}"
+        printf '  %b%s%b  %b%s%s%b\033[K\n' \
+            "$border" "$G_VT" "$C_RESET" "$base" "$bullet" "${REPLY//$'\n'"$pad"/$rest}" "$C_RESET"
+    done
+    printf '  %b%s%s%b\033[K\n' \
+        "$border" "$G_BL" "$(_repeat_char "$G_HZ" "$((edge - 4))")" "$C_RESET"
+    GAP_OPEN=0
+}
+
+# Draw the box of an admonition, with one blank row above it and one below it.
+# _admonition <kind> [-t <title>] [-r] [--] <text>...
+#   kind  info (worth knowing, nothing to do), tip (advice the user can act on), notice (to be read
+#         before going on), warning (something is wrong, or will be unless the user acts) or danger
+#         (data is removed, or the run ends)
+#   -t    a title in place of the kind's own
+#   -r    the rows stay as they were written: for a screen that counts its rows
+#   --    what follows is text, whatever it begins with
+# Each text is a row of its own. It is written to standard output: a caller that sends its messages
+# elsewhere redirects it.
+_admonition() {
+    local kind="$1" color mark title fold=1
+    shift
+    case "$kind" in
+        info) color="$C_BLUE" mark="$G_INFO" title="INFO" ;;
+        tip) color="$C_GREEN" mark="$G_TIP" title="TIP" ;;
+        notice) color="$C_ACCENT" mark="$G_NOTICE" title="NOTICE" ;;
+        danger) color="$C_RED" mark="$G_DANGER" title="DANGER" ;;
+        *) color="$C_AMBER" mark="$G_WARN" title="WARNING" ;;
+    esac
+    while (($# > 0)); do
+        case "$1" in
+            -t) title="${2:-}"; shift 2 || shift ;;
+            -r) fold=0; shift ;;
+            --) shift; break ;;
+            *) break ;;
+        esac
+    done
+    _gap
+    _box "$color" "$color" "${mark}  ${title}" "$fold" "$@"
+    _gap
+}
+# The short forms of the five kinds, from the lightest to the heaviest  $1... = the texts, a row each
+_note()   { _admonition info -- "$@"; }
+_tip()    { _admonition tip -- "$@"; }
+_notice() { _admonition notice -- "$@"; }
+_warn()   { _admonition warning -- "$@"; }
+# shellcheck disable=SC2329 # the fifth short form: what the script itself says of a danger has a title of its own each time
+_danger() { _admonition danger -- "$@"; }
 
 # A name and what it stands for, the values of the lines that follow each other in one column
 # $1 = name  $2 = value
 _field() {
     _style_text "$2" "" 18
     printf '  %b%-15s%b %s\n' "$C_TEXT" "$1:" "$C_RESET" "$REPLY"
+    GAP_OPEN=0
 }
 
 # A heading over a group of lines  $1 = heading
-_heading() { printf '  %b%s%b\n' "$C_BOLD" "$1" "$C_RESET"; }
+_heading() {
+    printf '  %b%s%b\n' "$C_BOLD" "$1" "$C_RESET"
+    GAP_OPEN=0
+}
 
 # 1 once _fail has said why the run ends. What is printed as the run ends was then printed at a
 # terminal that had just been written to, not after an interrupt, whose terminal can be gone.
@@ -254,9 +388,7 @@ FAIL_SAID=0
 
 _fail() {
     FAIL_SAID=1
-    # "ERROR: " takes 7 columns of the first line
-    _style_text "$1" "$C_TEXT" 5 7 2
-    printf '\n  %b%s  ERROR:%b %b%s%b\n' "$C_RED" "$G_CROSS" "$C_RESET" "$C_TEXT" "$REPLY" "$C_RESET" >&2
+    _admonition danger -t "ERROR" -- "$1" >&2
     if [[ "$LOG_STARTED" -eq 1 && -s "$log" ]]; then
         _log_tail
         TXN_LOG_SHOWN=1
@@ -273,6 +405,7 @@ _log_tail() {
     _style_text "--- Last 20 lines of $log ---" "$C_MUTED" 2 0 2
     printf '  %b%s%b\n' "$C_MUTED" "$REPLY" "$C_RESET" >&2
     tail -n 20 "$log" >&2
+    GAP_OPEN=0
 }
 
 _repeat_char() {
@@ -1779,6 +1912,7 @@ _can_ask() {
 _ask_yes() {
     _style_text "$1" "" 2
     printf '  %s [Y/n] ' "$REPLY"
+    GAP_OPEN=0
     _read_answer || return 2
     [[ -z "$ANSWER" || "$ANSWER" == [yY] || "$ANSWER" == [yY][eE][sS] ]]
 }
@@ -2580,7 +2714,6 @@ _rollback() {
     _note_failure
     # A second interrupt must not stop this half way
     trap '' INT TERM HUP PIPE
-    printf '\n'
     _warn "Undoing the change: $reason"
 
     # The change counts as unfinished again from here: a run killed during the restore is completed by
@@ -3766,13 +3899,14 @@ _resolve_subnet_ip() {
         done
     fi
 
-    if [[ ! -f "$lock" ]]; then
-        _warn "$lock not found — checking the other sources"
-    fi
+    # What is said of the search is one box
+    local -a said=()
+    [[ -f "$lock" ]] || said+=("$lock not found — checking the other sources")
     if ((chosen < 0)); then
-        _warn "Could not determine your subnet IP (subnet.lock, user id lookup, listening sockets, Radarr/Sonarr config, ledger)"
+        _warn ${said[@]+"${said[@]}"} "Could not determine your subnet IP (subnet.lock, user id lookup, listening sockets, Radarr/Sonarr config, ledger)"
         return 0
     fi
+    ((${#said[@]} == 0)) || _warn "${said[@]}"
 
     SUBNET_IP="${values[$chosen]}"
     local agree="" differ=()
@@ -3789,9 +3923,12 @@ _resolve_subnet_ip() {
 
     _ok "Subnet IP ${SUBNET_IP} (from ${names[$chosen]}${agree:+; confirmed by ${agree}})"
     if ((${#differ[@]} > 0)); then
+        # Every source that names another address, in one box
+        said=()
         for addr in "${differ[@]}"; do
-            _warn "${addr} instead — using ${SUBNET_IP}, check which is right"
+            said+=("${addr} instead — using ${SUBNET_IP}, check which is right")
         done
+        _warn "${said[@]}"
     fi
 }
 
@@ -5365,7 +5502,10 @@ _print_ready() {
         host="$(_env_conf_get HOST)"
         address="http://${host:-$(hostname -f)}:$(_env_conf_get PORT)"
     fi
-    printf '\n  %b%s  Ready:%b %b%s%b\n\n' "$C_GREEN" "$G_CHECK" "$C_RESET" "$C_URL" "$address" "$C_RESET"
+    _gap
+    printf '  %b%s  Ready:%b %b%s%b\n' "$C_GREEN" "$G_CHECK" "$C_RESET" "$C_URL" "$address" "$C_RESET"
+    GAP_OPEN=0
+    _gap
 }
 
 # Write proxy.mjs and seerr-proxy.service and have systemd read them. Nothing is asked and nothing
@@ -5420,58 +5560,29 @@ EOF
     fi
 }
 
-_draw_card() {
-    local border_color="$1"
-    local title_color="$2"
-    local title="$3"
-    shift 3
-    local lines=("$@")
-    local rail
-    rail="$(_repeat_char "$G_HZ" 68)"
-
-    printf '  %b%s%s%b %b%s%b\033[K\n' \
-        "$border_color" "$G_TL" "$G_HZ" "$C_RESET" \
-        "$title_color" "$title" "$C_RESET"
-
-    # A line is as wide as it was written: its addresses and files are coloured, and it is not folded
-    local line base
-    for line in "${lines[@]}"; do
-        base=""
-        [[ ! "$line" =~ $STYLE_RE_COLOR ]] || base="${BASH_REMATCH[0]}"
-        _style_text "$line" "$base" -
-        printf '  %b%s%b  %s\033[K\n' \
-            "$border_color" "$G_VT" "$C_RESET" "$REPLY"
-    done
-
-    printf '  %b%s%s%b\033[K\n' \
-        "$border_color" "$G_BL" "$rail" "$C_RESET"
-}
-
 # $1 = 1 when the host has no route for Ombi yet, so that Ombi is installed first
 _confirm_ombi_disable() {
     local question="Accept that Ombi will be disabled and proceed?"
-    echo ""
     if [[ "${1:-0}" -eq 1 ]]; then
         question="Accept that Ombi will be installed and then disabled, and proceed?"
-        _draw_card "$C_WARN_BORDER" "$C_AMBER" "${G_WARN}  OMBI PROXY CONFIRMATION" \
+        _admonition warning -t "OMBI PROXY CONFIRMATION" -- \
             "${C_TEXT}This host has no route for ${OMBI_BASE_PATH} yet. To serve Seerr${C_RESET}" \
             "${C_TEXT}there, this installer will first install Ombi, which makes${C_RESET}" \
             "${C_TEXT}the route (sudo box install ombi), and then automatically${C_RESET}" \
             "${C_TEXT}stop and disable Ombi (it will show as disabled in your${C_RESET}" \
             "${C_TEXT}Swizzin panel while Seerr uses it).${C_RESET}"
     else
-        _draw_card "$C_WARN_BORDER" "$C_AMBER" "${G_WARN}  OMBI PROXY CONFIRMATION" \
+        _admonition warning -t "OMBI PROXY CONFIRMATION" -- \
             "${C_TEXT}To serve Seerr at ${OMBI_BASE_PATH}, this installer will${C_RESET}" \
             "${C_TEXT}automatically stop and disable Ombi (it will show as${C_RESET}" \
             "${C_TEXT}disabled in your Swizzin panel while Seerr uses it).${C_RESET}"
     fi
-    echo ""
     # One whole line, and never without a terminal
     if ! _confirm "$question"; then
         _warn "Aborted. Ombi was not modified."
         exit 1
     fi
-    echo ""
+    _gap
 }
 
 # What an uninstall removes besides Seerr, each 1 once it is chosen on the screen of its options: every
@@ -5494,7 +5605,7 @@ UNINSTALL_OMBI_STARTED=0
 # for a yes. With Leftover files every folder is named, and with Backups every backup and every
 # folder a recovery set aside. Sets UNINSTALL_NAMED_DIRS and UNINSTALL_NAMED_PREVIOUS.
 _confirm_uninstall() {
-    local dir title="${G_WARN}  UNINSTALL SEERR" question="Uninstall Seerr and delete its settings"
+    local dir title="UNINSTALL SEERR" question="Uninstall Seerr and delete its settings"
     local -a lines=() found=() also=()
     UNINSTALL_NAMED_DIRS=()
     UNINSTALL_NAMED_PREVIOUS=0
@@ -5550,9 +5661,7 @@ _confirm_uninstall() {
         *) question+=", together with ${also[0]}, ${also[1]} and ${also[2]}" ;;
     esac
 
-    echo ""
-    _draw_card "$C_RED" "$C_RED" "$title" "${lines[@]}"
-    echo ""
+    _admonition danger -t "$title" -- "${lines[@]}"
     _confirm "${question}?"
 }
 
@@ -5866,7 +5975,7 @@ _install_first() {
         _action_refuse_unusable_known_port
         _action_confirm_ombi
     else
-        echo ""
+        _gap
         _step "Installing Seerr standalone (direct URL:port, no Ombi/proxy steps)..."
     fi
 
@@ -5876,7 +5985,7 @@ _install_first() {
     if [[ "$use_proxy" -eq 1 ]]; then
         # Without the option "Subnet Everywhere" it is not used behind the proxy, only recorded in
         # the ledger. With the option it is looked up by _action_proxy_host, which says what it finds.
-        [[ "${USE_SUBNET_ALL:-0}" == "1" ]] || _resolve_subnet_ip > /dev/null 2>&1
+        [[ "${USE_SUBNET_ALL:-0}" == "1" ]] || _quietly _resolve_subnet_ip
         _action_proxy_host
         host="$ACTION_PROXY_HOST"
     else
@@ -5912,7 +6021,7 @@ _install_first() {
     _step "Waiting for Seerr to answer on ${host:-127.0.0.1}:${ACTION_PORT} (a start can take a minute)..."
     if ! _wait_for_seerr; then
         _warn "Seerr did not start answering on ${host:-127.0.0.1}:${ACTION_PORT}. Last runtime log lines:"
-        tail -n 20 "$LOG_DIR/seerr-runtime.log" 2>/dev/null
+        _log_lines 20 "$LOG_DIR/seerr-runtime.log"
         _install_ends_with_ombi_off "$use_proxy"
         _lock_release
         return 1
@@ -5924,7 +6033,7 @@ _install_first() {
         _chk_proxy_answers
         if [[ "$(_chk_state proxy_answers)" != "pass" ]]; then
             _warn "Seerr does not answer at ${OMBI_BASE_PATH} through the proxy, so that address is not ready. Last proxy log lines:"
-            tail -n 10 "$LOG_DIR/seerr-proxy.log" 2>/dev/null
+            _log_lines 10 "$LOG_DIR/seerr-proxy.log"
             _install_ends_with_ombi_off "$use_proxy"
             _lock_release
             return 1
@@ -5995,7 +6104,7 @@ _action_update() {
                 # menu comes back with what is recorded, so that it was not applied is said here.
                 _load_ledger
                 [[ "$use_proxy" -ne 1 || "${USE_SUBNET_ALL:-0}" == "${LEDGER_SUBNET_ALL:-0}" ]] ||
-                    _note "Subnet Everywhere was not changed, as nothing was reinstalled. Configure Subpath Proxy applies it without a rebuild."
+                    _tip "Subnet Everywhere was not changed, as nothing was reinstalled. Configure Subpath Proxy applies it without a rebuild."
                 _lock_release
                 return 0
             fi
@@ -6017,7 +6126,7 @@ _action_update() {
     if [[ "$use_proxy" -eq 1 ]]; then
         # Without the option "Subnet Everywhere" it is not used behind the proxy, only recorded in
         # the ledger. With the option it is looked up by _action_proxy_host, which says what it finds.
-        [[ "${USE_SUBNET_ALL:-0}" == "1" ]] || _resolve_subnet_ip > /dev/null 2>&1
+        [[ "${USE_SUBNET_ALL:-0}" == "1" ]] || _quietly _resolve_subnet_ip
         _action_proxy_host
     else
         _resolve_subnet_ip
@@ -6260,7 +6369,9 @@ _action_ombi_process_port() {
 _action_ask_proxy_port() {
     local route detected
     ACTION_PROXY_PORT=""
-    printf '\n  %b%s  Subpath Reverse Proxy Setup%b\n' "$C_ACCENT" "$G_DIAMOND" "$C_RESET"
+    _gap
+    printf '  %b%s  Subpath Reverse Proxy Setup%b\n' "$C_ACCENT" "$G_DIAMOND" "$C_RESET"
+    GAP_OPEN=0
     _info "Subpath: ${OMBI_BASE_PATH}"
     route="$(_ombi_route_port)"
     if [[ -n "$route" ]]; then
@@ -6485,7 +6596,7 @@ _action_auto_config() {
     node_bin="$(_installed_node_bin)"
     # An app that answers on every address is linked at the subnet address: looked up before the
     # links are worked out, and without a word, as this action changes no address of Seerr's own
-    _resolve_subnet_ip > /dev/null 2>&1
+    _quietly _resolve_subnet_ip
 
     # Ask and check, before anything is touched. How Seerr is reached is never changed here, and not
     # guessed either. Data in the app folder is that of an install made by the original script,
@@ -6598,22 +6709,23 @@ _remove() {
     systemctl --user disable --now seerr 2>/dev/null || true
     sleep 2
 
-    local p left=0
+    local p
+    # What could not be removed, and what that means, is one box
+    local -a stuck=()
     _remove_paths
     for p in "${UNINSTALL_PATHS[@]}"; do
         if [[ -e "$p" || -L "$p" ]]; then
             rm -rf "$p" 2>/dev/null || true
         fi
         if [[ -e "$p" || -L "$p" ]]; then
-            _warn "Could not remove $p (check permissions)"
-            left=1
+            stuck+=("Could not remove $p (check permissions)")
         fi
     done
 
     systemctl --user daemon-reload
     systemctl --user reset-failed seerr seerr-proxy 2>/dev/null || true
-    if [[ "$left" -eq 1 ]]; then
-        _warn "Seerr was not removed completely: see above for what is left"
+    if ((${#stuck[@]} > 0)); then
+        _warn "${stuck[@]}" "Seerr was not removed completely: see above for what is left"
         return 1
     fi
     _ok "Seerr uninstalled"
@@ -6675,6 +6787,8 @@ _uninstall_ombi() {
 # card named and no others, and the installer's two logs. Status 1 when something is still there.
 _uninstall_leftovers() {
     local path left=0
+    # The logs that could not be removed are one box
+    local -a logs=()
     for path in ${UNINSTALL_NAMED_DIRS[@]+"${UNINSTALL_NAMED_DIRS[@]}"}; do
         _leftover_remove "$path"
         [[ ! -e "$path" && ! -L "$path" ]] || left=1
@@ -6683,10 +6797,11 @@ _uninstall_leftovers() {
     for path in "${UNINSTALL_PATHS[@]}"; do
         rm -f "$path" 2>/dev/null || true
         if [[ -e "$path" || -L "$path" ]]; then
-            _warn "Could not remove $path (check permissions)"
+            logs+=("Could not remove $path (check permissions)")
             left=1
         fi
     done
+    ((${#logs[@]} == 0)) || _warn "${logs[@]}"
     [[ "$left" -eq 0 ]] || return 1
     _ok "Leftover files removed"
 }
@@ -6771,7 +6886,7 @@ _status_print_checks() {
     _heading "SEERR"
     for ((i = 0; i < ${#CHK_ID[@]}; i++)); do
         if [[ "$CHK_MODE" -eq 1 && "${CHK_GROUP[i]}" == "proxy" && "$headed" -eq 0 ]]; then
-            printf '\n'
+            _gap
             _heading "SUBPATH PROXY"
             headed=1
         fi
@@ -6785,6 +6900,7 @@ _status_print_checks() {
         _style_text "${CHK_DETAIL[i]}" "" 26
         detail="$REPLY"
         printf '  %b%s%b  %-20s %s\n' "$color" "$mark" "$C_RESET" "$(_status_label "${CHK_ID[i]}")" "$detail"
+        GAP_OPEN=0
         [[ "${CHK_STATE[i]}" == "problem" || "${CHK_STATE[i]}" == "unknown" ]] || continue
         if [[ -n "${CHK_WHY[i]}" ]]; then
             _style_text "${CHK_WHY[i]}" "" 13
@@ -6797,9 +6913,10 @@ _status_print_checks() {
     done
 }
 
-# What to do about the results: where to start and every fix once, or where Seerr is
+# What to do about the results: where to start and every fix once, in one box, or where Seerr is
 _status_print_guidance() {
     local i n=0 first="" critical="" fixes="" fix host
+    local -a rows=()
     for ((i = 0; i < ${#CHK_ID[@]}; i++)); do
         [[ "${CHK_STATE[i]}" == "problem" ]] || continue
         n=$((n + 1))
@@ -6810,23 +6927,19 @@ _status_print_guidance() {
     host="$(hostname -f 2>/dev/null)" || host=""
 
     if ((n > 0)); then
-        printf '\n'
-        _warn "$n problem(s) found. Start with: ${critical:-$first}"
+        # Each fix is a row of the box, under the row that says where to start
         while IFS= read -r fix; do
-            [[ -n "$fix" ]] || continue
-            # Each fix under the text of the line above, its own text from column 7
-            _style_text "$fix" "" 7
-            printf '     - %s\n' "$REPLY"
+            [[ -z "$fix" ]] || rows+=("- $fix")
         done <<< "$fixes"
+        _warn "$n problem(s) found. Start with: ${critical:-$first}" ${rows[@]+"${rows[@]}"}
     elif [[ "$CHK_MODE" -eq 1 ]]; then
-        printf '\n'
+        _gap
         _field "Seerr" "https://${host}${OMBI_BASE_PATH}"
-        _note "If your browser still shows a proxy error, clear its cache and cookies for this site or try a private window. Browsers keep pages from Ombi and from the moments Seerr was still starting."
+        _tip "If your browser still shows a proxy error, clear its cache and cookies for this site or try a private window. Browsers keep pages from Ombi and from the moments Seerr was still starting."
     fi
 
     if [[ "$(_chk_state proxy_answers)" == "pass" && "$(_chk_state public_url)" == "problem" ]]; then
-        printf '\n'
-        _note "Seerr and its proxy work on this machine, but the public address does not reach them. That route belongs to the host's web server, and this script cannot repair it. Contact your host's support and give them: https://${host}${OMBI_BASE_PATH} should lead to port $(_detect_ombi_port)."
+        _notice "Seerr and its proxy work on this machine, but the public address does not reach them. That route belongs to the host's web server, and this script cannot repair it. Contact your host's support and give them: https://${host}${OMBI_BASE_PATH} should lead to port $(_detect_ombi_port)."
     fi
 }
 
@@ -6834,7 +6947,7 @@ _status_print_guidance() {
 # earlier run left behind, a warning where it needs something done and a notice where it does not
 _status_print_notes() {
     local aside newest
-    printf '\n'
+    _gap
     # shellcheck disable=SC2088 # shown as it is written here, not used as a path
     _field "Logs" "~/.logs/seerr.log, ~/.logs/seerr-runtime.log, ~/.logs/seerr-proxy.log"
     newest="$(_backup_list | head -n 1)"
@@ -6853,7 +6966,7 @@ _status_print_notes() {
 # Run every check and explain the result
 _action_status() {
     _detect
-    printf '\n'
+    _gap
     # Data that cannot be read can look like none, so that is left to the checks
     if [[ "$DET_INSTALLED" -ne 1 && -z "$DET_UNREADABLE" ]]; then
         _note 'Seerr is not installed. Run "Install Seerr" to install it.'
@@ -6896,6 +7009,8 @@ _action_lock() {
 # end of the input, with ANSWER empty: a line that was not ended with Enter is no answer.
 _read_answer() {
     ANSWER=""
+    # The question was printed on the row above
+    GAP_OPEN=0
     if ! read -r ANSWER; then
         ANSWER=""
         # The prompt's line was not ended by an Enter
@@ -6910,6 +7025,7 @@ _confirm() {
     _can_ask || return 1
     _style_text "$1" "" 2
     printf '  %s [y/N]: ' "$REPLY"
+    GAP_OPEN=0
     _read_answer || return 1
     [[ "$ANSWER" == [yY] || "$ANSWER" == [yY][eE][sS] ]]
 }
@@ -7006,7 +7122,7 @@ _restore_usable() {
 # when it cannot be restored or none was picked.  $1 = backup folder, "" to pick
 _restore_choose_backup() {
     local dir number=""
-    local -a choices=()
+    local -a choices=() damaged=()
     RESTORE_BACKUP="$1"
     if [[ -n "$RESTORE_BACKUP" ]]; then
         _restore_usable "$RESTORE_BACKUP" && return 0
@@ -7020,10 +7136,13 @@ _restore_choose_backup() {
         if _restore_usable "$dir"; then
             choices+=("$dir")
             printf '  %d) %s\n' "${#choices[@]}" "$(_backup_describe "$dir")"
+            GAP_OPEN=0
         else
-            _warn "damaged, cannot be restored: $dir"
+            damaged+=("damaged, cannot be restored: $dir")
         fi
     done < <(_backup_list)
+    # Under the list, in one box, not between its rows
+    ((${#damaged[@]} == 0)) || _warn "${damaged[@]}"
     if ((${#choices[@]} == 0)); then
         _info "There is no backup that can be restored."
         return 1
@@ -7031,6 +7150,7 @@ _restore_choose_backup() {
 
     if _can_ask; then
         printf '  Type the number of the backup to restore, or press Enter to cancel: '
+        GAP_OPEN=0
         read -r number || number=""
     fi
     [[ "$number" =~ ^[1-9][0-9]{0,3}$ ]] && ((number <= ${#choices[@]})) || return 1
@@ -7087,6 +7207,7 @@ _restore_choose_part() {
     esac
     printf '  This backup holds two sets of data:\n'
     printf '    1) %s\n    2) %s\n' "${names[0]}" "${names[1]}"
+    GAP_OPEN=0
     ANSWER=""
     if _can_ask; then
         printf '  Which one? [1/2, anything else cancels]: '
@@ -7103,6 +7224,7 @@ _restore_ask_set_aside() {
     _warn "An earlier change was not finished."
     _can_ask || return 1
     printf '  Finish the earlier change first (recommended), or set it aside and restore the backup you choose? [F/s]: '
+    GAP_OPEN=0
     _read_answer || return 1
     [[ "$ANSWER" == [sS] ]]
 }
@@ -7327,6 +7449,7 @@ _uninstall_option_row() {
             "$C_MUTED" "$C_RESET" "$C_TEXT" "$2" "$C_RESET" \
             "$C_BADGE_OFF" "$C_RESET" "$C_KEY" "$3" "$C_RESET" "$C_MUTED" "$REPLY" "$C_RESET"
     fi
+    GAP_OPEN=0
 }
 
 # Ask what an uninstall removes besides Seerr, before anything else of it. Every option is off until
@@ -7348,19 +7471,20 @@ _uninstall_options() {
     tput civis 2>/dev/null || true
     printf '\033[2J\033[H'
     while true; do
-        # Drawn over the last drawing, which had the same rows
-        printf '\033[H\033[K\n'
-        _draw_card "$C_RED" "$C_RED" "${G_WARN}  UNINSTALL SEERR" \
+        # Drawn over the last drawing, which had the same rows. Each box leaves the blank row above
+        # it and the one below it.
+        printf '\033[H'
+        GAP_OPEN=0
+        _admonition danger -t "UNINSTALL SEERR" -- \
             "${C_TEXT}An uninstall always removes Seerr with its settings and database:${C_RESET}" \
             "${C_MUTED}${G_BULLET} ~/seerr + ~/.config/seerr + systemd units + lock/runtime logs${C_RESET}" \
             "${C_TEXT}A backup of the settings and database is kept in${C_RESET}" \
             "${C_TEXT}~/.config/seerr-backups, unless Backups is ticked below.${C_RESET}"
-        printf '\033[K\n  %bALSO REMOVE%b\033[K\n' "$C_MUTED" "$C_RESET"
+        printf '  %bALSO REMOVE%b\033[K\n' "$C_MUTED" "$C_RESET"
         _uninstall_option_row "$backups" "Backups" b "every backup in ~/.config/seerr-backups: $count found"
         _uninstall_option_row "$leftovers" "Leftover files" l "older app folders, failed builds and the installer's logs"
         [[ "$has_ombi" -eq 0 ]] ||
             _uninstall_option_row "$ombi" "Ombi" m "sudo box remove ombi, ~/Apps/Ombi, ~/.config/ombi"
-        printf '\033[K\n'
         _note "Nothing is removed yet: the next screen lists it all and asks first."
 
         # The key bar: the last row, left without a newline
@@ -7406,6 +7530,7 @@ _uninstall_options() {
     tput cnorm 2>/dev/null || true
     # End the row of the key bar, and leave a blank row below the screen
     printf '\n\n'
+    GAP_OPEN=1
     [[ "$chosen" -eq 1 ]] || return 1
     UNINSTALL_BACKUPS=$backups
     UNINSTALL_LEFTOVERS=$leftovers
@@ -7430,7 +7555,7 @@ _action_uninstall() {
         _info "Aborted. Nothing was removed."
         return 0
     fi
-    echo ""
+    _gap
     # A change running in another copy depends on the backups, which can be removed here
     _action_lock
     _detect
@@ -7707,32 +7832,36 @@ _menu() {
 
         # Move cursor home without screen-flash clear (every newline clears to EOL with \033[K)
         printf '\033[H'
-        [[ "$layout" == "compact" ]] || printf '\033[K\n'
+        GAP_OPEN=0
+        [[ "$layout" == "compact" ]] || _gap
 
         # 1. Header Card with live service telemetry
         local header=("${C_TEXT}Seerr:${C_RESET} ${STATUS_SEERR}     ${C_TEXT}Proxy:${C_RESET} ${STATUS_PROXY}     ${C_MUTED}User: ${user_name}${C_RESET}")
         [[ $problems -eq 0 ]] || header+=("${C_AMBER}Problems found: open Status / Help${C_RESET}")
-        _draw_card "$C_BORDER" "$C_ACCENT" "${G_DIAMOND}  SEERR INSTALLER" "${header[@]}"
-        [[ "$layout" == "compact" ]] || printf '\033[K\n'
+        # Not an admonition: the card of the menu itself, drawn by the same function, its row as written
+        _box "$C_BORDER" "$C_ACCENT" "${G_DIAMOND}  SEERR INSTALLER" 0 "${header[@]}"
 
-        # 2. Disclaimer / Warning Card (adapts dynamically to Ombi toggle)
+        # 2. Disclaimer / Warning Card (adapts dynamically to Ombi toggle). The box of a warning
+        # with the blank row above it and the one below it, its rows as written, as _menu_rows
+        # counts them. The compact drawing has no rows for a box: there the warning is one row, and
+        # with the proxy on two.
         if [[ "$layout" == "compact" ]]; then
             printf '  %b%s%b  %bCommunity script — unsupported by official Seerr / Swizzin teams.%b\033[K\n' \
                 "$C_AMBER" "$G_WARN" "$C_RESET" "$C_TEXT" "$C_RESET"
             [[ $checked -eq 0 ]] || printf '     %bProxy: installs Ombi if missing, then disables it: Seerr takes its port.%b\033[K\n' \
                 "$C_TEXT" "$C_RESET"
+            printf '\033[K\n'
         elif [[ $checked -eq 1 ]]; then
-            _draw_card "$C_WARN_BORDER" "$C_AMBER" "${G_WARN}  DISCLAIMER & OMBI NOTICE" \
+            _admonition warning -r -t "DISCLAIMER & OMBI NOTICE" -- \
                 "${C_TEXT}${G_BULLET} Community script — unsupported by official Seerr / Swizzin teams.${C_RESET}" \
                 "${C_TEXT}${G_BULLET} Ombi proxy will auto-install Ombi (if missing) and stop/disable${C_RESET}" \
                 "${C_TEXT}  it so Seerr takes Ombi's port (shows disabled in Swizzin panel).${C_RESET}"
         else
-            _draw_card "$C_WARN_BORDER" "$C_AMBER" "${G_WARN}  DISCLAIMER" \
+            _admonition warning -r -t "DISCLAIMER" -- \
                 "${C_TEXT}${G_BULLET} Community script — unsupported by official Seerr / Swizzin teams.${C_RESET}" \
                 "${C_MUTED}${G_BULLET} Standalone mode active: no Ombi or reverse-proxy changes occur.${C_RESET}" \
                 "${C_MUTED}${G_BULLET} Press [o] below to enable the ${OMBI_BASE_PATH} subpath proxy.${C_RESET}"
         fi
-        printf '\033[K\n'
 
         # 3. Interactive Checkboxes (Ombi Proxy + Installed Apps Auto-Config when apps exist)
         printf '  %bOPTIONS%b\033[K\n' "$C_MUTED" "$C_RESET"
@@ -7869,6 +7998,7 @@ _menu() {
     tput cnorm 2>/dev/null || true
     # End the row of the key bar, and leave a blank row below the menu
     printf '\n\n'
+    GAP_OPEN=1
     USE_OMBI_PROXY=$checked
     AUTO_CONFIG_APPS=$auto_checked
     USE_SUBNET_ALL=$subnet_checked
@@ -7883,8 +8013,10 @@ _menu_until_action() {
     _menu
     while [[ "$MENU_ACTION" == "status" ]]; do
         printf '\033[2J\033[H'
+        GAP_OPEN=0
         _action_status
-        printf '\n  %bPress any key to return to the menu%b\n' "$C_MUTED" "$C_RESET"
+        _gap
+        printf '  %bPress any key to return to the menu%b\n' "$C_MUTED" "$C_RESET"
         if ! IFS= read -rsn1 key; then
             MENU_ACTION="exit"
             return 0
@@ -7923,41 +8055,50 @@ _main() {
             case "$MENU_ACTION" in
                 "install")
                     printf '\033[2J\033[H'
+                    GAP_OPEN=0
                     _start_log
                     _action_install "$USE_OMBI_PROXY" "$AUTO_CONFIG_APPS" || exit 1
                     ;;
                 "reinstall")
                     printf '\033[2J\033[H\n'
+                    GAP_OPEN=1
                     _start_log
                     _action_update "$USE_OMBI_PROXY" "$AUTO_CONFIG_APPS" 0 || exit 1
                     ;;
                 "proxy")
                     printf '\033[2J\033[H\n'
+                    GAP_OPEN=1
                     _start_log
                     _action_proxy || exit 1
                     ;;
                 "auto_config")
                     printf '\033[2J\033[H\n'
+                    GAP_OPEN=1
                     _start_log
                     # In the mode Seerr is installed in, not the one the on-screen proxy toggle shows
                     _action_auto_config || exit 1
                     ;;
                 "restore")
                     printf '\033[2J\033[H\n'
+                    GAP_OPEN=1
                     _action_restore
                     ;;
                 "uninstall")
                     if ! _uninstall_options "$USE_OMBI_PROXY"; then
                         _info "Aborted. Nothing was removed."
+                        _gap
                         exit 0
                     fi
                     printf '\033[2J\033[H'
+                    GAP_OPEN=0
                     _action_uninstall || exit 1
                     ;;
             esac
+            # One blank row above the row that asks for a key, also after a box, which left its own
+            _gap
             exit 0
         ) || exit
-        printf '\n  %bPress any key to return to the menu%b\n' "$C_MUTED" "$C_RESET"
+        printf '  %bPress any key to return to the menu%b\n' "$C_MUTED" "$C_RESET"
         # Input that is closed here (a dropped session) ends the run
         IFS= read -rsn1 key || exit 0
         # An arrow or function key sends more bytes after Esc: they are not keys for the menu

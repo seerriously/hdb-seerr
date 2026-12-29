@@ -179,11 +179,33 @@ test_status_lists_every_fix_once_and_starts_with_a_critical_one() {
     local out; out="$(_action_status)"
     # database (critical) comes before env_conf, service and linger in check order
     t_contains "$out" 'problem(s) found. Start with: run "Restore Backup"'
-    local list="${out#*Start with: }"
-    t_eq 1 "$(grep -c -- '- run "Reinstall / Update"$' <<< "$list")" "fixes without repeats"
-    t_eq 1 "$(grep -c -- '- run "Restore Backup"$' <<< "$list")"
-    t_eq 1 "$(grep -c -- "- loginctl enable-linger $(id -un)\$" <<< "$list")"
+    # Each fix is a row of the box of that warning, under the row that says where to start
+    local list; list="$(printf '%s\n' "${out#*Start with: }" | sed -e 's/\x1b\[[0-9;]*[mK]//g')"
+    t_eq 1 "$(grep -c -- "^  ${G_VT}  - run \"Reinstall / Update\"\$" <<< "$list")" "fixes without repeats"
+    t_eq 1 "$(grep -c -- "^  ${G_VT}  - run \"Restore Backup\"\$" <<< "$list")"
+    t_eq 1 "$(grep -c -- "^  ${G_VT}  - loginctl enable-linger $(id -un)\$" <<< "$list")"
     t_contains "$out" "Why:"; t_contains "$out" "Fix:"
+    t_boxes_stand_alone "$out"
+    t_eq 1 "$(grep -c "$G_TL" <<< "$out")" "the fixes are in the box of the warning, not in boxes of their own"
+}
+
+# Every notice and warning under the checks is a box that stands alone
+test_status_draws_its_notices_and_warnings_as_boxes_that_stand_alone() {
+    s_healthy_proxy; mkdir -p "$BACKUP_ROOT/replaced-20261201-000000"
+    local out; out="$(_action_status)"
+    t_boxes_stand_alone "$out"
+    t_contains "$out" "${C_GREEN}${G_TIP}  TIP${C_RESET}"; t_contains "$out" "${C_BLUE}${G_INFO}  INFO${C_RESET}"
+    # A page starts with one blank row, and the box of a page without an install adds none to it
+    [[ "$out" == $'\n'"  "* || "$out" == $'\033[K\n'"  "* ]] || _t_die "the page does not start with one blank row"
+    fake_http "https://host.test$OMBI_BASE_PATH/api/v1/status" 502 ''
+    printf 'BACKUP=x\nPHASE=changing\n' > "$MARKER_FILE"; echo 'enable start' > "$OMBI_OFF_FILE"
+    out="$(_action_status)"
+    t_boxes_stand_alone "$out"
+    t_contains "$out" "${C_AMBER}${G_WARN}  WARNING${C_RESET}"; t_contains "$out" "${C_ACCENT}${G_NOTICE}  NOTICE${C_RESET}"
+    rm -rf "$HOME/seerr" "$HOME/.config"
+    out="$(_action_status)"
+    t_boxes_stand_alone "$out"
+    t_contains "$out" "${C_BLUE}${G_INFO}  INFO${C_RESET}"
 }
 
 test_status_does_not_count_unknown_but_explains_it() {
@@ -307,7 +329,7 @@ test_status_styles_the_address_the_logs_and_the_advice_at_a_terminal() {
     local out; out="$(_action_status)"
     t_contains "$out" "$(_t_field Seerr "${C_URL}https://host.test$OMBI_BASE_PATH${C_RESET}")"
     t_contains "$out" "${C_PATH}~/.logs/seerr.log${C_RESET}, ${C_PATH}~/.logs/seerr-runtime.log${C_RESET}, ${C_PATH}~/.logs/seerr-proxy.log${C_RESET}"
-    t_contains "$out" "  ${C_CYAN}${G_INFO}${C_RESET}  ${C_TEXT}If your browser still shows a proxy error"
+    t_contains "$out" "  ${C_GREEN}${G_VT}${C_RESET}  ${C_TEXT}If your browser still shows a proxy error"
 }
 
 # What an earlier run left behind is a notice where nothing has to be done, and a warning where
@@ -316,6 +338,8 @@ test_status_says_what_was_left_behind_as_a_notice_or_a_warning() {
     s_healthy_standalone; mkdir -p "$BACKUP_ROOT/replaced-20261201-000000"
     printf 'BACKUP=x\nPHASE=changing\n' > "$MARKER_FILE"
     local out; out="$(_action_status)"
-    t_contains "$out" "  ${C_CYAN}${G_INFO}${C_RESET}  ${C_TEXT}Files set aside by an earlier recovery are kept in $BACKUP_ROOT/replaced-20261201-000000"
-    t_contains "$out" "  ${C_AMBER}${G_WARN}${C_RESET}  ${C_AMBER}An earlier change was not finished."
+    t_contains "$out" "${C_BLUE}${G_INFO}  INFO${C_RESET}"
+    t_contains "$out" "  ${C_BLUE}${G_VT}${C_RESET}  ${C_TEXT}Files set aside by an earlier recovery are kept in $BACKUP_ROOT/replaced-20261201-000000"
+    t_contains "$out" "${C_AMBER}${G_WARN}  WARNING${C_RESET}"
+    t_contains "$out" "  ${C_AMBER}${G_VT}${C_RESET}  ${C_TEXT}An earlier change was not finished."
 }

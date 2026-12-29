@@ -721,6 +721,24 @@ t_called() {
     grep -Eq -- "$1" "$HOME/.fake/calls" 2>/dev/null || _t_die "expected a call matching $1"
 }
 
+# Fails unless every box in what was printed stands alone, with one blank row above it and one below
+# it, and unless no two blank rows follow each other. Read without the colours. The Enter that ends
+# an answer is not in what was printed: there the row of the question, which ends in a space, runs
+# on into the blank row.  $1 = what was printed
+t_boxes_stand_alone() {
+    local row above="-" n=0 under_a_box=0
+    while IFS= read -r row; do
+        n=$((n + 1))
+        [[ -n "$row" || -n "$above" ]] || _t_die "two blank rows, the second is row $n of [$1]"
+        [[ "$row" != "  "$'\xe2\x95\xad'* || -z "$above" || "$above" == *"]: " || "$above" == *"] " ]] ||
+            _t_die "a box sits tight under [$above]"
+        [[ "$under_a_box" -eq 0 || -z "$row" ]] || _t_die "[$row] sits tight under a box"
+        under_a_box=0
+        [[ "$row" != "  "$'\xe2\x95\xb0'* ]] || under_a_box=1
+        above="$row"
+    done < <(printf '%s\n' "$1" | sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g')
+}
+
 # Passes only when nothing was recorded or grep finds no match; a grep error is a failure
 t_not_called() {
     [[ -e "$HOME/.fake/calls" ]] || return 0

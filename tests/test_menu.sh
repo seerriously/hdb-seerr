@@ -217,6 +217,29 @@ test_terminal_size_is_what_tput_says_then_what_bash_keeps_then_24_by_80() {
     t_eq "24 80" "$(_term_size lines) $(_term_size cols)" "no size that can be used"
 }
 
+# The disclaimer is the box of a warning under a title of its own, with one blank row above it and
+# one below it, and the card above it is drawn by the same function
+test_the_disclaimer_of_the_menu_is_the_box_of_a_warning() {
+    fx_none; s_term 40 80
+    _menu < <(printf 'q') > "$HOME/out"
+    local out; out="$(s_drawing)"
+    t_contains "$out" "  ${C_BORDER}${G_TL}${G_HZ}${C_RESET} ${C_ACCENT}${G_DIAMOND}  SEERR INSTALLER${C_RESET}"
+    t_contains "$out" "  ${C_AMBER}${G_TL}${G_HZ}${C_RESET} ${C_AMBER}${G_WARN}  DISCLAIMER${C_RESET}"
+    t_contains "$out" "  ${C_AMBER}${G_VT}${C_RESET}  ${C_TEXT}${G_BULLET} Community script"
+    t_boxes_stand_alone "$out"
+    _menu < <(printf 'oq') > "$HOME/out"
+    out="$(s_last_drawing)"
+    t_contains "$out" "  ${C_AMBER}${G_TL}${G_HZ}${C_RESET} ${C_AMBER}${G_WARN}  DISCLAIMER & OMBI NOTICE${C_RESET}"
+    t_boxes_stand_alone "$out"
+    # Its rows stay as they were written, also at a terminal too narrow for them: the menu counts them
+    # shellcheck disable=SC2034 # read by seerr.sh
+    STYLE_RICH=1
+    s_term 40 50
+    _menu < <(printf 'q') > "$HOME/out"
+    t_contains "$(s_drawing | sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g')" "  ${G_VT}  ${G_BULLET} Community script — unsupported by official Seerr / Swizzin teams."
+    t_eq 23 "$(($(s_drawing | wc -l) + 1))"
+}
+
 # The smallest menu fits 24 rows of 80 columns as it is: 23 rows, and one more for the one action
 # that is too wide for 80 columns
 test_smallest_menu_fits_24_rows_of_80_columns() {
@@ -627,7 +650,7 @@ test_options_of_the_uninstall_fit_24_rows_of_80_columns() {
     done
     s_term 24 80
     s_options 'q'
-    t_eq 18 "$(($(s_drawing | wc -l) + 1))" "with Ombi"
+    t_eq 21 "$(($(s_drawing | wc -l) + 1))" "with Ombi"
     (($(s_widest_row) < 80)) || _t_die "a line is $(s_widest_row) columns wide and runs on"
     local out
     out="$(s_drawing)"
@@ -642,15 +665,27 @@ test_options_of_the_uninstall_fit_24_rows_of_80_columns() {
     [[ "$out" != *"[x]"* && "$out" != *" ON "* ]] || _t_die "an option was on as the screen opened"
     # With everything ticked it is no larger
     s_options 'a\n'
-    t_eq 18 "$(($(s_last_drawing | wc -l) + 1))" "with everything ticked"
+    t_eq 21 "$(($(s_last_drawing | wc -l) + 1))" "with everything ticked"
     (($(s_last_drawing | s_widest) < 80)) || _t_die "a line is $(s_last_drawing | s_widest) columns wide and runs on"
     t_eq 3 "$(s_last_drawing | grep -ac '\[x\]')"; t_eq 3 "$(s_last_drawing | grep -ac ' ON ')"
     # Without Ombi it is two rows less
     rm -rf "$BACKUP_ROOT" "$HOME/.install/.ombi.lock"; fx_ours standalone
     s_options 'q'
-    t_eq 16 "$(($(s_drawing | wc -l) + 1))" "without Ombi"
+    t_eq 19 "$(($(s_drawing | wc -l) + 1))" "without Ombi"
+    # The notice is a box of its own, with a blank row between it and the key bar
+    t_contains "$(s_drawing | sed -e 's/\x1b\[[0-9;]*[mK]//g')" "  ${G_VT}  Nothing is removed yet: the next screen lists it all and asks first."$'\n'"  ${G_BL}$(_repeat_char "$G_HZ" 70)"$'\n\n'"   b  Backups"
     (($(s_widest_row) < 80)) || _t_die "a line is $(s_widest_row) columns wide and runs on"
     t_contains "$(s_drawing)" "(every backup in ~/.config/seerr-backups: none found)"
+    # At a terminal of 80 columns the notice is one row in its box there too: 19 rows, and 21 with Ombi
+    # shellcheck disable=SC2034 # read by seerr.sh
+    STYLE_RICH=1
+    s_options 'q'
+    t_eq 19 "$(($(s_drawing | wc -l) + 1))" "at a terminal, without Ombi"
+    t_contains "$(s_drawing | sed -e 's/\x1b\[[0-9;]*[mK]//g')" "  ${G_VT}  Nothing is removed yet: the next screen lists it all and asks first."$'\n'"  ${G_BL}$(_repeat_char "$G_HZ" 70)"$'\n'
+    (($(s_widest_row) < 80)) || _t_die "a line is $(s_widest_row) columns wide and runs on"
+    s_options 'a\n' 1
+    t_eq 21 "$(($(s_last_drawing | wc -l) + 1))" "at a terminal, with Ombi and everything ticked"
+    (($(s_last_drawing | s_widest) < 80)) || _t_die "a line is $(s_last_drawing | s_widest) columns wide and runs on"
 }
 
 # Run a whole run in which the menu gave Uninstall Seerr with its proxy option on, as at a terminal:
@@ -716,6 +751,20 @@ test_what_an_action_leaves_does_not_reach_the_menu_that_follows() {
     s_run_actions < <(printf ' '); t_eq 0 "$?"
     t_eq "menu [],restore [set by the action],menu []" "$(paste -sd, "$HOME/ran")"
     t_nofile "$LOCK_FILE"
+}
+
+# The row that asks for a key stands one blank row below what the action said last, a line or a box
+test_the_row_that_asks_for_a_key_stands_one_blank_row_below_what_the_action_said() {
+    fx_none
+    S_MENU=(restore proxy)
+    _action_restore() { _ok "Restored"; }
+    _action_proxy() { _warn "Careful"; }
+    s_run_actions < <(printf '  '); t_eq 0 "$?"
+    local out; out="$(sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g' "$HOME/out")"
+    t_contains "$out" "Restored"$'\n\n'"  Press any key to return to the menu"
+    t_contains "$out" "Careful"$'\n'"  ${G_BL}"
+    t_eq 2 "$(grep -c 'Press any key to return to the menu' <<< "$out")"
+    t_boxes_stand_alone "$out"
 }
 
 # An action that failed has said why: the run ends there with its status, and what it held is let
