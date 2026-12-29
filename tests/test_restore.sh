@@ -1,0 +1,759 @@
+#!/bin/bash
+# Restore Backup puts data back as a change that can be undone, Uninstall keeps a backup and Clean
+# Start lists what it removes. Nothing is restored or removed without a yes.
+# shellcheck source=tests/lib.sh
+# shellcheck disable=SC2317,SC2329 # tests and their stubs are called by tests/run.sh and seerr.sh
+
+# Answer the questions as at a terminal
+_t_terminal() {
+    _can_ask() { return 0; }
+}
+
+_t_db() {
+    printf '%s\n' "$HOME/.config/seerr/db/db.sqlite3"
+}
+
+# A running standalone install that answers
+_t_running() {
+    fx_ours standalone
+    fake_unit seerr.service active enabled 4242 0
+    fake_http /api/v1/status 200 '{"version":"3.5.2"}'
+    fake_http /api/v1/settings/public 200 '{"initialized":true}'
+}
+
+# Back up the install with this as its database, and set BACKUP_DIR  $1 = content  $2 = kind
+_t_backup_of() {
+    local was
+    was="$(cat "$(_t_db)")"
+    echo "$1" > "$(_t_db)"
+    _detect
+    systemctl --user stop seerr
+    _backup_create update "${2:-full}" || _t_die "no backup"
+    systemctl --user start seerr
+    echo "$was" > "$(_t_db)"
+}
+
+_t_count() {
+    _backup_list | wc -l | tr -d ' '
+}
+
+# An unfinished change whose backup is $1
+_t_marker_for() {
+    printf 'BACKUP=%s\nPHASE=changing\nACTION=update\nBUILD=0\n' "${1##*/}" > "$MARKER_FILE"
+}
+
+# An app folder that an earlier run left beside the app, with settings and a database found nowhere
+# else  $1 = folder
+_t_old_app() {
+    mkdir -p "$1/config/db" "$1/dist"
+    printf '%s\n' '{"main":{"apiKey":"ONLYCOPY"}}' > "$1/config/settings.json"
+    echo ONLYCOPY > "$1/config/db/db.sqlite3"
+}
+
+# --- The questions -----------------------------------------------------------
+
+test_confirm_takes_one_whole_line_as_the_answer() {
+    _t_terminal
+    local keys
+    for keys in 'y\n' 'Y\n' 'yes\n' ' y \n'; do
+        _confirm "Sure?" < <(printf '%b' "$keys") > /dev/null || _t_die "[$keys] was not taken as a yes"
+    done
+    # Nothing, a line that was not ended with Enter, and every other line
+    for keys in '' 'y' 'n\n' '\n' 'yy\n' 'yn\n' 'no\n' 'x\n'; do
+        ! _confirm "Sure?" < <(printf '%b' "$keys") > /dev/null || _t_die "[$keys] was taken as a yes"
+    done
+    # The Enter after an answer is not left for the next question
+    local first=1 second=1
+    {
+        _confirm "One?" && first=0
+        _confirm "Two?" && second=0
+    } < <(printf 'y\ny\n') > /dev/null
+    t_eq "0 0" "$first $second"
+    # Without a terminal nothing is read
+    _can_ask() { return 1; }
+    ! _confirm "Sure?" < <(printf 'y\n') > /dev/null || _t_die "a yes was taken without a terminal"
+}
+
+# The question whose default is yes: 0 for yes, 1 for no, 2 when no answer could be read
+test_ask_yes_takes_one_whole_line_as_the_answer() {
+    local keys
+    for keys in '\n' 'y\n' 'Y\n' 'yes\n' ' y \n'; do
+        _ask_yes "Sure?" < <(printf '%b' "$keys") > /dev/null; t_eq 0 "$?" "[$keys]"
+    done
+    for keys in 'n\n' 'N\n' 'no\n' 'yy\n' 'yn\n' 'x\n'; do
+        _ask_yes "Sure?" < <(printf '%b' "$keys") > /dev/null; t_eq 1 "$?" "[$keys]"
+    done
+    # The end of the input, and a line that was not ended with Enter, are no answer
+    for keys in '' 'y' 'n'; do
+        _ask_yes "Sure?" < <(printf '%b' "$keys") > /dev/null; t_eq 2 "$?" "[$keys]"
+    done
+    # The Enter after an answer is not left for the next question, which it would answer with yes
+    local first=9 second=9
+    {
+        _ask_yes "One?"; first=$?
+        _ask_yes "Two?"; second=$?
+    } < <(printf 'y\nn\n') > /dev/null
+    t_eq "0 1" "$first $second"
+    t_contains "$(_ask_yes "Sure?" < <(printf 'y\n'))" "Sure? [Y/n]"
+}
+
+test_the_ombi_card_takes_one_whole_line_as_the_answer() {
+    _t_terminal
+    local keys out
+    for keys in 'y\n' 'Y\n' 'yes\n'; do
+        ( _confirm_ombi_disable ) < <(printf '%b' "$keys") > /dev/null 2>&1; t_eq 0 "$?" "[$keys]"
+    done
+    # Nothing, a line that was not ended with Enter, and every other line
+    for keys in '' 'y' 'n\n' '\n' 'yy\n' 'x\n'; do
+        out="$( (_confirm_ombi_disable) < <(printf '%b' "$keys") 2>&1)"; t_eq 1 "$?" "[$keys]"
+        t_contains "$out" "Ombi was not modified"
+    done
+    # The Enter after the answer is not left for the next question, which it would answer with no
+    local first=1 second=1
+    {
+        ( _confirm_ombi_disable ) && first=0
+        _confirm "Next?" && second=0
+    } < <(printf 'y\ny\n') > /dev/null 2>&1
+    t_eq "0 0" "$first $second"
+    t_contains "$( (_confirm_ombi_disable) < <(printf 'y\n') 2>&1)" "Accept that Ombi will be disabled and proceed? [y/N]: "
+    # Without a terminal nothing is read, and nothing is accepted
+    _can_ask() { return 1; }
+    ( _confirm_ombi_disable ) < <(printf 'y\n') > /dev/null 2>&1; t_eq 1 "$?" "no terminal"
+}
+
+# --- The list ----------------------------------------------------------------
+
+test_backup_describe_names_time_action_version_and_contents() {
+    _t_running
+    _t_backup_of OLD
+    local stamp; stamp="$(_backup_time "$BACKUP_DIR")"
+    t_eq "$stamp  update  Seerr v3.5.2  with database" "$(_backup_describe "$BACKUP_DIR")"
+    _t_backup_of OLD settings
+    sed -i 's/^VERSION=.*/VERSION=/' "$BACKUP_DIR/manifest"
+    t_eq "$(_backup_time "$BACKUP_DIR")  update  Seerr unknown  settings only" "$(_backup_describe "$BACKUP_DIR")"
+    sed -i 's/^HAS_UNUSED_DATA=.*/HAS_UNUSED_DATA=1/' "$BACKUP_DIR/manifest"
+    t_contains "$(_backup_describe "$BACKUP_DIR")" "settings only  + data that was not in use"
+}
+
+test_restore_lists_the_backups_and_takes_the_chosen_number() {
+    _t_terminal
+    _t_running
+    _t_backup_of FIRST; _t_backup_of SECOND
+    mkdir -p "$BACKUP_ROOT/replaced-20260101-000000/config-home"
+    local out; out="$(_action_restore < <(printf '2\ny\n'))"; t_eq 0 "$?"
+    t_contains "$out" "1) "; t_contains "$out" "2) "; t_contains "$out" "with database"
+    [[ "$out" != *replaced-* && "$out" != *"3) "* ]] || _t_die "a folder that is no backup was listed"
+    t_eq FIRST "$(cat "$(_t_db)")"
+}
+
+test_restore_never_offers_or_accepts_an_incomplete_backup() {
+    _t_terminal
+    _t_running
+    _t_backup_of GOOD; local good="$BACKUP_DIR"
+    _t_backup_of BROKEN; local broken="$BACKUP_DIR"
+    rm "$broken/config-home/settings.json"
+    local out; out="$(_action_restore < <(printf '1\ny\n'))"; t_eq 0 "$?"
+    t_contains "$out" "damaged, cannot be restored: $broken"
+    [[ "$out" != *"2) "* ]] || _t_die "the damaged backup was numbered"
+    t_eq GOOD "$(cat "$(_t_db)")"
+    local count; count="$(_t_count)"
+    echo KEPT > "$(_t_db)"
+    out="$(_action_restore "$broken" config-home < <(printf 'y\n'))"; t_eq 1 "$?"
+    t_contains "$out" "cannot be restored"
+    t_eq KEPT "$(cat "$(_t_db)")"; t_eq "$count" "$(_t_count)"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+    t_file "$good/manifest"
+}
+
+# --- Restoring ---------------------------------------------------------------
+
+test_restore_puts_back_data_and_keeps_mode_and_port() {
+    _t_terminal
+    fx_ours proxy; fake_unit seerr.service active enabled 4242 0; fake_unit seerr-proxy.service active enabled 4300 0
+    fake_http /api/v1/status 200 '{"version":"3.5.2"}'; fake_http /api/v1/settings/public 200 '{"initialized":true}'
+    _detect; systemctl --user stop seerr; _backup_create update full; local b="$BACKUP_DIR"; systemctl --user start seerr
+    echo LATER > "$HOME/.config/seerr/db/db.sqlite3"; echo WAL > "$HOME/.config/seerr/db/db.sqlite3-wal"
+    sed -i 's/^PORT=.*/PORT=13000/' "$HOME/seerr/env.conf"
+    _action_restore "$b" config-home < <(printf 'y\n') > "$HOME/out"; t_eq 0 "$?"
+    t_same "$b/config-home/db/db.sqlite3" "$HOME/.config/seerr/db/db.sqlite3"; t_nofile "$HOME/.config/seerr/db/db.sqlite3-wal"
+    t_eq "13000" "$(_env_conf_get PORT)"; t_eq "true" "$(jq -r '.network.trustProxy' "$HOME/.config/seerr/settings.json")"
+    t_eq "2" "$(_t_count)"          # the state before the restore was backed up too
+    t_eq "active active" "$(systemctl --user is-active seerr) $(systemctl --user is-active seerr-proxy)"
+    t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+}
+
+test_restore_from_a_settings_backup_leaves_the_database() {
+    _t_terminal
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; fake_http /api/v1/status 200 '{}'
+    _detect; _backup_create auto-config settings; local b="$BACKUP_DIR"; echo LATER > "$HOME/.config/seerr/db/db.sqlite3"
+    _action_restore "$b" config-home < <(printf 'y\n') >/dev/null; t_eq 0 "$?"; t_eq "LATER" "$(cat "$HOME/.config/seerr/db/db.sqlite3")"
+}
+
+test_restore_the_unused_data_set() {
+    _t_terminal
+    fx_base_after_proxy; fake_unit seerr.service inactive enabled; fake_http /api/v1/status 200 '{}'
+    _detect; _backup_create proxy full; local b="$BACKUP_DIR"
+    _action_restore "$b" app-config < <(printf 'y\n') >/dev/null; t_eq 0 "$?"
+    t_same "$b/app-config/db/db.sqlite3" "$HOME/.config/seerr/db/db.sqlite3"
+}
+
+test_restore_asks_which_of_two_data_sets() {
+    _t_terminal
+    fx_base_after_proxy; fake_unit seerr.service inactive enabled; fake_http /api/v1/status 200 '{}'
+    _detect; _backup_create proxy full; local b="$BACKUP_DIR"
+    echo CHANGED > "$(_t_db)"
+    # Each answer is typed and ended with Enter: the Enter must not answer the next question
+    local out; out="$(_action_restore "$b" < <(printf '2\ny\n'))"; t_eq 0 "$?"
+    t_contains "$out" "1) the data Seerr was using"; t_contains "$out" "2) the data that was not in use"
+    t_same "$b/app-config/db/db.sqlite3" "$(_t_db)"
+    out="$(_action_restore "$b" < <(printf '1\ny\n'))"; t_eq 0 "$?"
+    t_same "$b/config-home/db/db.sqlite3" "$(_t_db)"
+    # Anything else cancels
+    local keys
+    for keys in '\ny\n' '3\ny\n' '12\ny\n' '2'; do
+        echo CHANGED > "$(_t_db)"
+        out="$(_action_restore "$b" < <(printf '%b' "$keys"))"
+        t_eq CHANGED "$(cat "$(_t_db)")" "keys [$keys]"
+    done
+}
+
+test_restore_names_both_folders_when_neither_data_set_was_in_use() {
+    _t_terminal
+    fx_base_after_proxy; fake_unit seerr.service inactive enabled; fake_http /api/v1/status 200 '{}'
+    _detect; _backup_create proxy full; local b="$BACKUP_DIR"
+    sed -i 's/^DATA_IN_USE=.*/DATA_IN_USE=none/' "$b/manifest"
+    echo CHANGED > "$(_t_db)"
+    local out; out="$(_action_restore "$b" < <(printf '2\ny\n'))"; t_eq 0 "$?"
+    # shellcheck disable=SC2088 # text for the user, not a path to expand
+    t_contains "$out" "1) the data that was in ~/.config/seerr"
+    # shellcheck disable=SC2088 # text for the user, not a path to expand
+    t_contains "$out" "2) the data that was in ~/seerr/config"
+    t_same "$b/app-config/db/db.sqlite3" "$(_t_db)"
+}
+
+test_restore_does_not_ask_when_only_one_folder_held_data() {
+    _t_terminal
+    _t_running
+    _t_backup_of OLD; local b="$BACKUP_DIR"
+    sed -i 's/^DATA_IN_USE=.*/DATA_IN_USE=none/' "$b/manifest"
+    local out; out="$(_action_restore "$b" < <(printf 'y\n'))"; t_eq 0 "$?"
+    [[ "$out" != *"1) "* ]] || _t_die "a choice was offered"
+    t_eq OLD "$(cat "$(_t_db)")"
+}
+
+test_restore_without_an_app_points_to_install() {
+    _t_terminal
+    fx_ours standalone; _detect; _backup_create uninstall full; local b="$BACKUP_DIR"
+    rm -rf "$HOME/seerr" "$HOME/.config/seerr" "$HOME/.config/systemd/user/seerr.service"
+    local out; out="$(_action_restore "$b" config-home < <(printf 'y\n'))"; t_eq 0 "$?"
+    t_contains "$out" 'The data is restored. Run "Install Seerr" to build the app.'
+    t_file "$HOME/.config/seerr/db/db.sqlite3"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+    t_not_called '^systemctl --user (start|enable|restart)'
+}
+
+test_restore_warns_about_a_newer_backup() {
+    _t_terminal
+    fx_ours standalone; _detect; _backup_create update full; sed -i 's/^VERSION=.*/VERSION=v9.0.0/' "$BACKUP_DIR/manifest"
+    local out; out="$(_action_restore "$BACKUP_DIR" config-home < <(printf 'n\n'))"; t_contains "$out" "newer Seerr (v9.0.0)"
+    t_contains "$out" "Its database may not open in v3.5.2."
+    t_eq "1" "$(_t_count)"          # declined: nothing else was done
+}
+
+test_restore_of_a_newer_backup_needs_both_answers() {
+    _t_terminal
+    _t_running
+    _t_backup_of OLD; local b="$BACKUP_DIR"
+    sed -i 's/^VERSION=.*/VERSION=v3.10.0/' "$b/manifest"
+    local out; out="$(_action_restore "$b" < <(printf 'y\nn\n'))"
+    t_contains "$out" "newer Seerr (v3.10.0)"
+    t_contains "$out" "Restore the data from $(_backup_describe "$b")? Your current data is backed up first. [y/N]"
+    t_eq fx_ours "$(cat "$(_t_db)")"
+    _action_restore "$b" < <(printf 'y\ny\n') > /dev/null; t_eq 0 "$?"
+    t_eq OLD "$(cat "$(_t_db)")"
+}
+
+test_restore_needs_a_yes_at_a_terminal() {
+    _t_running
+    _t_backup_of OLD; local b="$BACKUP_DIR" keys
+    # No terminal
+    _action_restore "$b" < <(printf 'y\n') > "$HOME/out"
+    t_eq fx_ours "$(cat "$(_t_db)")"
+    _action_restore < <(printf '1\ny\n') > "$HOME/out"
+    t_eq fx_ours "$(cat "$(_t_db)")"
+    # A terminal whose input ends, a y that was not ended with Enter, and every other answer
+    _t_terminal
+    for keys in '' 'y' 'n\n' '\n' 'x\n' 'yn\n'; do
+        _action_restore "$b" < <(printf '%b' "$keys") > "$HOME/out"
+        t_eq fx_ours "$(cat "$(_t_db)")" "keys [$keys]"
+    done
+    t_eq 1 "$(_t_count)"; t_nofile "$LOCK_FILE"
+    t_not_called '^systemctl --user stop seerr-proxy'
+}
+
+test_restore_is_refused_while_seerr_uses_another_folder() {
+    _t_terminal
+    fx_base; fake_unit seerr.service active enabled 4242 0; _t_seerr_environ 4242
+    mkdir -p "$BACKUP_ROOT/20260101-000000-update"
+    local out; out="$(_action_restore < <(printf '1\ny\n') 2>&1)"; t_eq 1 "$?"
+    t_contains "$out" 'Run "Reinstall / Update" first'
+    t_not_called '^systemctl --user (stop|start|restart)'
+    echo 'CONFIG_DIRECTORY=/somewhere/else' >> "$HOME/seerr/env.conf"
+    fake_unit seerr.service inactive enabled
+    out="$(_action_restore < <(printf '1\ny\n') 2>&1)"; t_eq 1 "$?"
+    t_contains "$out" "which this script does not manage. Nothing was changed."
+    t_not_called '^systemctl --user (stop|start|restart)'
+}
+
+test_restore_that_leaves_seerr_worse_is_undone() {
+    _t_terminal
+    _t_running
+    _t_backup_of BAD; local b="$BACKUP_DIR"
+    # Seerr does not stay up on that database
+    systemctl() {
+        if [[ "$*" == "--user start seerr" && "$(cat "$(_t_db)")" == BAD ]]; then
+            fake_unit seerr.service failed enabled
+            return 1
+        fi
+        t_systemctl "$@"
+    }
+    local out; out="$(_action_restore "$b" config-home < <(printf 'y\n') 2>&1)"; t_eq 1 "$?"
+    t_contains "$out" "Undoing the change: these checks failed after the change: service"
+    t_eq fx_ours "$(cat "$(_t_db)")"; t_eq active "$(t_systemctl --user is-active seerr)"
+    t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+}
+
+# --- An unfinished earlier change --------------------------------------------
+
+# A chosen backup (CHOSEN), one an unfinished change took (BEFORE) and what is there now (NOW)
+s_unfinished() {
+    _t_running
+    _t_backup_of CHOSEN; T_CHOSEN="$BACKUP_DIR"
+    _t_backup_of BEFORE; T_BEFORE="$BACKUP_DIR"
+    echo NOW > "$(_t_db)"
+    _t_marker_for "$T_BEFORE"
+}
+
+# True when a backup holds this database  $1 = content
+_t_backed_up() {
+    local dir
+    while IFS= read -r dir; do
+        [[ "$(cat "$dir/config-home/db/db.sqlite3" 2>/dev/null)" != "$1" ]] || return 0
+    done < <(_backup_list)
+    return 1
+}
+
+test_unfinished_change_is_finished_first_by_default() {
+    _t_terminal
+    s_unfinished
+    local out; out="$(_action_restore "$T_CHOSEN" < <(printf '\ny\n'))"; t_eq 0 "$?"
+    t_contains "$out" "An earlier change was not finished"
+    t_contains "$out" "Finish the earlier change first (recommended), or set it aside and restore the backup you choose? [F/s]"
+    t_contains "$out" "was interrupted: restoring the backup"
+    t_eq CHOSEN "$(cat "$(_t_db)")"; t_nofile "$MARKER_FILE"
+    # What was there before the restore is what finishing the earlier change left
+    t_eq 3 "$(_t_count)"
+    local dir
+    while IFS= read -r dir; do
+        [[ "$(_manifest_get "$dir" ACTION)" != restore ]] || t_eq BEFORE "$(cat "$dir/config-home/db/db.sqlite3")"
+    done < <(_backup_list)
+    _t_backed_up BEFORE || _t_die "no backup of what finishing the earlier change left"
+}
+
+test_unfinished_change_is_finished_without_a_terminal_and_nothing_else() {
+    s_unfinished
+    local out; out="$(_action_restore "$T_CHOSEN" < <(printf 's\ny\n'))"
+    t_contains "$out" "was interrupted: restoring the backup"
+    t_eq BEFORE "$(cat "$(_t_db)")"; t_nofile "$MARKER_FILE"; t_eq 2 "$(_t_count)"
+}
+
+# The end of the input at the question is no answer, and so is an s that was not ended with Enter:
+# both finish the earlier change and never set it aside
+test_unfinished_change_is_finished_when_the_input_ends() {
+    _t_terminal
+    s_unfinished
+    local out keys
+    for keys in '' 's'; do
+        echo NOW > "$(_t_db)"; _t_marker_for "$T_BEFORE"
+        out="$(_action_restore "$T_CHOSEN" < <(printf '%b' "$keys"))"
+        t_contains "$out" "was interrupted: restoring the backup"
+        [[ "$out" != *"was set aside"* ]] || _t_die "keys [$keys] set the earlier change aside"
+        t_eq BEFORE "$(cat "$(_t_db)")" "keys [$keys]"; t_nofile "$MARKER_FILE"; t_eq 2 "$(_t_count)"
+    done
+}
+
+test_unfinished_change_can_be_set_aside() {
+    _t_terminal
+    s_unfinished
+    # A recovery that failed leaves the services stopped
+    fake_unit seerr.service inactive enabled
+    local out; out="$(_action_restore "$T_CHOSEN" < <(printf 's\ny\n'))"; t_eq 0 "$?"
+    [[ "$out" != *"was interrupted"* ]] || _t_die "the earlier change was finished"
+    t_contains "$out" "The backup from before it is still in $T_BEFORE"
+    t_eq CHOSEN "$(cat "$(_t_db)")"; t_nofile "$MARKER_FILE"; t_file "$T_BEFORE/manifest"
+    t_eq 3 "$(_t_count)"
+    _t_backed_up NOW || _t_die "the state before the restore was not backed up"
+    t_eq active "$(systemctl --user is-active seerr)" "it ran before the change that was set aside"
+}
+
+# s and Enter at the first question, then a number and Enter at the list, then y and Enter
+test_set_aside_then_a_backup_picked_from_the_list() {
+    _t_terminal
+    s_unfinished
+    fake_unit seerr.service inactive enabled
+    local out; out="$(_action_restore < <(printf 's\n2\ny\n'))"; t_eq 0 "$?"
+    t_contains "$out" "Backups, newest first:"
+    [[ "$out" != *"Cancelled"* ]] || _t_die "the Enter after an answer answered the next question"
+    t_eq CHOSEN "$(cat "$(_t_db)")"; t_nofile "$MARKER_FILE"
+}
+
+test_set_aside_does_not_point_to_a_backup_that_is_gone() {
+    _t_terminal
+    s_unfinished
+    fake_unit seerr.service inactive enabled
+    rm -rf "$T_BEFORE"
+    local out; out="$(_action_restore "$T_CHOSEN" < <(printf 's\ny\n'))"; t_eq 0 "$?"
+    t_contains "$out" "The unfinished change was set aside. The backup of the earlier change is no longer there."
+    [[ "$out" != *"still in"* ]] || _t_die "a backup that is gone was said to be still there"
+    t_eq CHOSEN "$(cat "$(_t_db)")"; t_nofile "$MARKER_FILE"
+}
+
+test_set_aside_does_not_call_a_damaged_backup_still_there() {
+    _t_terminal
+    s_unfinished
+    fake_unit seerr.service inactive enabled
+    rm "$T_BEFORE/config-home/settings.json"
+    local out; out="$(_action_restore "$T_CHOSEN" < <(printf 's\ny\n'))"; t_eq 0 "$?"
+    t_contains "$out" "The backup of the earlier change is no longer there in full: what is left of it is in $T_BEFORE"
+    [[ "$out" != *"still in"* ]] || _t_die "a damaged backup was said to be still there"
+    t_eq CHOSEN "$(cat "$(_t_db)")"; t_nofile "$MARKER_FILE"
+    # A marker that names no backup
+    echo NOW > "$(_t_db)"; printf 'PHASE=changing\n' > "$MARKER_FILE"
+    out="$(_action_restore "$T_CHOSEN" < <(printf 's\ny\n'))"; t_eq 0 "$?"
+    t_contains "$out" "The backup of the earlier change is no longer there."
+    [[ "$out" != *"still in"* ]] || _t_die "the backup folder itself was named as a backup"
+}
+
+test_unfinished_change_stays_when_the_restore_is_cancelled() {
+    _t_terminal
+    s_unfinished
+    _action_restore "$T_CHOSEN" < <(printf 's\nn\n') > "$HOME/out"
+    t_eq NOW "$(cat "$(_t_db)")"; t_file "$MARKER_FILE"; t_eq 2 "$(_t_count)"; t_nofile "$LOCK_FILE"
+}
+
+test_unfinished_change_of_a_running_copy_is_left_alone() {
+    _t_terminal
+    s_unfinished
+    _pid_is_this_script() { [[ "$1" == 4321 ]]; }
+    echo 4321 > "$LOCK_FILE"
+    local out; out="$(_action_restore "$T_CHOSEN" < <(printf 's\ny\n') 2>&1)"; t_eq 1 "$?"
+    t_contains "$out" "Another copy of seerr.sh is changing this install."
+    t_file "$MARKER_FILE"; t_eq NOW "$(cat "$(_t_db)")"
+}
+
+# --- Uninstall ---------------------------------------------------------------
+
+test_uninstall_keeps_a_backup() {
+    fx_ours proxy; _confirm_uninstall() { return 0; }; local db; db="$(cksum < "$HOME/.config/seerr/db/db.sqlite3")"
+    local out; out="$(_action_uninstall)"; t_nofile "$HOME/.config/seerr/settings.json"; t_nofile "$HOME/seerr"
+    local b; b="$(_backup_list | head -n1)"; t_eq "$db" "$(cksum < "$b/config-home/db/db.sqlite3")"; t_contains "$out" "Backup kept at: $b"
+    t_nofile "$HOME/.config/systemd/user/seerr.service"; t_nofile "$HOME/.config/systemd/user/seerr-proxy.service"
+    t_nofile "$MARKER_FILE"; t_nofile "$STOPPED_FILE"; t_nofile "$LOCK_FILE"
+    [[ "$out" != *"older app folder"* && "$out" != *"remove by hand"* ]] || _t_die "a folder that is not there was named"
+}
+
+test_uninstall_card_names_the_backup_folder_and_needs_a_yes() {
+    _t_running
+    local out; out="$(_action_uninstall < <(printf 'y\n'))"      # no terminal
+    t_contains "$out" "A backup is kept in ~/.config/seerr-backups"
+    t_contains "$out" "Aborted. Nothing was removed."
+    _t_terminal
+    out="$(_action_uninstall < <(printf 'n\n'))"
+    out="$(_action_uninstall < <(printf ''))"
+    out="$(_action_uninstall < <(printf 'y'))"                 # not ended with Enter
+    t_file "$HOME/.config/seerr/settings.json"; t_file "$HOME/seerr/env.conf"; t_eq 0 "$(_t_count)"
+    t_not_called '^systemctl --user (stop|disable)'
+    out="$(_action_uninstall < <(printf 'y\n'))"
+    t_nofile "$HOME/seerr"; t_contains "$out" "Backup kept at: "
+}
+
+# What the uninstall does not remove is said before the yes, not only afterwards
+test_uninstall_card_says_which_folders_are_kept() {
+    _t_running
+    local out; out="$(_confirm_uninstall < <(printf 'n\n'))"
+    t_contains "$out" "An older app folder that holds settings or a database, and the"
+    t_contains "$out" "folders that earlier runs left, are kept and named afterwards."
+    t_contains "$out" "A backup is kept in ~/.config/seerr-backups"
+}
+
+# Leftovers of an install are no install, but they are still the user's files: whatever a backup
+# takes is backed up before it is removed
+test_uninstall_backs_up_what_is_left_in_the_data_folder() {
+    fx_none; _confirm_uninstall() { return 0; }
+    mkdir -p "$HOME/.config/seerr"
+    printf '%s\n' '{"main":{"apiKey":"OLDKEY"}}' > "$HOME/.config/seerr/settings.old.json"
+    printf '%s\n' 'USE_OMBI_PROXY=0' 'SEERR_PORT=12345' > "$HOME/.config/seerr/install.conf"
+    local out; out="$(_action_uninstall)"; t_eq 0 "$?"
+    t_eq 1 "$(_t_count)"
+    local b; b="$(_backup_list | head -n1)"
+    t_contains "$out" "Backup kept at: $b"
+    t_contains "$(cat "$b/config-home/settings.old.json")" "OLDKEY"
+    t_contains "$(cat "$b/config-home/install.conf")" "SEERR_PORT=12345"
+    t_nofile "$HOME/.config/seerr"; t_nofile "$LOCK_FILE"
+}
+
+test_uninstall_removes_nothing_while_seerr_still_runs() {
+    fx_ours proxy; fake_unit seerr.service active enabled 4242 0; fake_unit seerr-proxy.service active enabled 4300 0
+    _confirm_uninstall() { return 0; }
+    systemctl() { [[ "$*" != "--user stop seerr" ]] || return 1; t_systemctl "$@"; }
+    local out; out="$(_action_uninstall 2>&1)"; t_eq 1 "$?"
+    t_contains "$out" "Seerr could not be stopped"; t_contains "$out" "Nothing was removed."
+    t_file "$HOME/seerr/env.conf"; t_file "$HOME/.config/seerr/settings.json"; t_eq 0 "$(_t_count)"
+    t_eq "active active" "$(systemctl --user is-active seerr) $(systemctl --user is-active seerr-proxy)"
+    t_not_called '^systemctl --user disable'
+}
+
+test_uninstall_without_a_backup_asks_first() {
+    _t_running; _confirm_uninstall() { return 0; }
+    _backup_create() { BACKUP_DIR=""; return 1; }
+    local out; out="$(_action_uninstall < <(printf 'y\n'))"     # no terminal
+    t_file "$HOME/.config/seerr/settings.json"
+    _t_terminal
+    out="$(_action_uninstall < <(printf 'n\n'))"
+    t_contains "$out" "No backup could be made. Uninstall anyway? [y/N]"
+    t_file "$HOME/.config/seerr/settings.json"; t_file "$HOME/seerr/env.conf"
+    t_eq active "$(systemctl --user is-active seerr)" "started again"
+    t_nofile "$STOPPED_FILE"; t_nofile "$LOCK_FILE"
+    out="$(_action_uninstall < <(printf 'y\n'))"
+    t_nofile "$HOME/.config/seerr"; t_nofile "$HOME/seerr"
+    [[ "$out" != *"Backup kept at"* ]] || _t_die "a backup that was not made was announced"
+}
+
+test_uninstall_leaves_no_record_that_would_bring_seerr_back() {
+    s_unfinished; _confirm_uninstall() { return 0; }
+    _action_uninstall > "$HOME/out"
+    t_nofile "$MARKER_FILE"; t_nofile "$HOME/.config/seerr"; t_file "$T_CHOSEN/manifest"; t_file "$T_BEFORE/manifest"
+}
+
+# The app folder a build moved aside is in no backup, so its data must outlive the uninstall
+test_uninstall_keeps_an_older_app_folder_that_holds_data() {
+    fx_ours standalone; _confirm_uninstall() { return 0; }
+    _t_old_app "$HOME/seerr.previous"
+    local out; out="$(_action_uninstall)"; t_eq 0 "$?"
+    local -a moved=("$HOME"/seerr.previous.kept-*)
+    t_eq 1 "${#moved[@]}"
+    t_eq ONLYCOPY "$(cat "${moved[0]}/config/db/db.sqlite3")"; t_file "${moved[0]}/config/settings.json"
+    t_contains "$out" "An older app folder with data in it was kept at: ${moved[0]}"
+    [[ "$out" != *"remove by hand"* ]] || _t_die "the folder that was just kept was named twice"
+    t_nofile "$HOME/seerr.previous"; t_nofile "$HOME/seerr"; t_nofile "$HOME/.config/seerr"
+    t_contains "$out" "Backup kept at: $(_backup_list | head -n1)"; t_nofile "$LOCK_FILE"
+}
+
+test_uninstall_keeps_an_older_app_folder_with_only_a_database_or_only_settings() {
+    local name
+    for name in settings.json db/db.sqlite3; do
+        rm -rf "$HOME"/seerr.previous*
+        fx_ours standalone; _confirm_uninstall() { return 0; }
+        mkdir -p "$HOME/seerr.previous/config/db"; echo ONLYCOPY > "$HOME/seerr.previous/config/$name"
+        _action_uninstall > "$HOME/out"; t_eq 0 "$?"
+        t_eq ONLYCOPY "$(cat "$HOME"/seerr.previous.kept-*/config/"$name")" "$name"
+    done
+}
+
+# What cannot be read may be data, so that folder is kept as well
+test_uninstall_keeps_an_older_app_folder_that_cannot_be_read() {
+    # chmod 000 takes no access away on Windows, nor from root
+    if command -v cygpath >/dev/null 2>&1 || [[ "$EUID" -eq 0 ]]; then
+        echo "skip: chmod 000 does not take away access here"; return 0
+    fi
+    fx_ours standalone; _confirm_uninstall() { return 0; }
+    _t_old_app "$HOME/seerr.previous"
+    chmod 000 "$HOME/seerr.previous/config"
+    local out; out="$(_action_uninstall)"; local rc=$?
+    chmod -R u+rwx "$HOME"/seerr.previous* 2>/dev/null
+    t_eq 0 "$rc"
+    t_eq ONLYCOPY "$(cat "$HOME"/seerr.previous.kept-*/config/db/db.sqlite3)"
+    t_nofile "$HOME/seerr.previous"; t_nofile "$HOME/seerr"
+}
+
+test_uninstall_removes_an_older_app_folder_without_data() {
+    fx_ours standalone; _confirm_uninstall() { return 0; }
+    mkdir -p "$HOME/seerr.previous/config/db" "$HOME/seerr.previous/config/logs" "$HOME/seerr.previous/dist"
+    local out; out="$(_action_uninstall)"; t_eq 0 "$?"
+    t_nofile "$HOME/seerr.previous"
+    local -a moved=("$HOME"/seerr.previous.kept-*)
+    [[ ! -e "${moved[0]}" ]] || _t_die "a folder without data was kept: ${moved[0]}"
+    [[ "$out" != *"older app folder"* ]] || _t_die "a folder that was not kept was named"
+}
+
+test_uninstall_keeps_the_older_app_folder_under_a_name_that_is_free() {
+    fx_ours standalone; _confirm_uninstall() { return 0; }
+    _t_old_app "$HOME/seerr.previous"
+    date() { printf '20260101-000000\n'; }
+    mkdir -p "$HOME/seerr.previous.kept-20260101-000000"; echo EARLIER > "$HOME/seerr.previous.kept-20260101-000000/mine"
+    local out; out="$(_action_uninstall)"; t_eq 0 "$?"
+    t_eq EARLIER "$(cat "$HOME/seerr.previous.kept-20260101-000000/mine")"
+    t_nofile "$HOME/seerr.previous.kept-20260101-000000/config"; t_nofile "$HOME/seerr.previous.kept-20260101-000000/seerr.previous"
+    t_eq ONLYCOPY "$(cat "$HOME/seerr.previous.kept-20260101-000000-2/config/db/db.sqlite3")"
+    t_contains "$out" "An older app folder with data in it was kept at: $HOME/seerr.previous.kept-20260101-000000-2$C_RESET"
+    t_contains "$out" "Kept, remove by hand if you no longer need it: $HOME/seerr.previous.kept-20260101-000000$C_RESET"
+    [[ "$out" != *"remove by hand if you no longer need it: $HOME/seerr.previous.kept-20260101-000000-2"* ]] || _t_die "the folder that was just kept was named twice"
+}
+
+test_uninstall_removes_nothing_when_the_older_app_folder_cannot_be_kept() {
+    fx_ours proxy; fake_unit seerr.service active enabled 4242 0; fake_unit seerr-proxy.service active enabled 4300 0
+    _confirm_uninstall() { return 0; }
+    _t_old_app "$HOME/seerr.previous"
+    mv() { [[ "$*" != *"seerr.previous"* ]] || return 1; command mv "$@"; }
+    local out; out="$(_action_uninstall 2>&1)"; t_eq 1 "$?"
+    t_contains "$out" "Could not move $HOME/seerr.previous"; t_contains "$out" "Nothing was removed."
+    t_eq ONLYCOPY "$(cat "$HOME/seerr.previous/config/db/db.sqlite3")"; t_file "$HOME/seerr.previous/config/settings.json"
+    t_file "$HOME/seerr/env.conf"; t_file "$HOME/seerr/dist/index.js"
+    t_file "$HOME/.config/seerr/settings.json"; t_file "$HOME/.config/seerr/db/db.sqlite3"
+    t_file "$HOME/.config/systemd/user/seerr.service"; t_file "$HOME/.config/systemd/user/seerr-proxy.service"
+    t_eq "active active" "$(systemctl --user is-active seerr) $(systemctl --user is-active seerr-proxy)"
+    t_not_called '^systemctl --user disable'
+    t_nofile "$STOPPED_FILE"; t_nofile "$LOCK_FILE"
+    [[ "$out" != *"Seerr uninstalled"* ]] || _t_die "the uninstall went on"
+}
+
+test_uninstall_on_nothing_makes_no_backup() {
+    fx_none; _confirm_uninstall() { return 0; }
+    local out; out="$(_action_uninstall)"; t_eq 0 "$?"
+    [[ "$out" != *"Backup kept at"* ]] || _t_die "a backup of nothing was announced"
+    t_eq 0 "$(_t_count)"
+    # Folders without settings or a database in them, and a log, are no install either
+    mkdir -p "$HOME/.config/seerr" "$HOME/.logs"; echo line > "$HOME/.logs/seerr-runtime.log"
+    out="$(_action_uninstall)"; t_eq 0 "$?"
+    [[ "$out" != *"Backup kept at"* ]] || _t_die "a backup of nothing was announced"
+    t_eq 0 "$(_t_count)"; t_nofile "$HOME/.config/seerr"; t_nofile "$HOME/.logs/seerr-runtime.log"; t_nofile "$LOCK_FILE"
+    [[ -z "$(ls -A "$BACKUP_ROOT")" ]] || _t_die "something was left in $BACKUP_ROOT: $(ls -A "$BACKUP_ROOT")"
+}
+
+test_uninstall_never_announces_a_backup_that_holds_nothing() {
+    fx_none; _confirm_uninstall() { return 0; }
+    # An app folder with none of the files a backup takes
+    mkdir -p "$HOME/seerr/dist"; echo x > "$HOME/seerr/dist/index.js"
+    local out; out="$(_action_uninstall)"; t_eq 0 "$?"
+    [[ "$out" != *"Backup kept at"* ]] || _t_die "a backup that holds nothing was announced"
+    t_eq 0 "$(_t_count)"; t_nofile "$HOME/seerr"
+    [[ -z "$(ls -A "$BACKUP_ROOT")" ]] || _t_die "something was left in $BACKUP_ROOT: $(ls -A "$BACKUP_ROOT")"
+}
+
+test_uninstall_backs_up_data_that_cannot_be_read_or_asks() {
+    _t_running; _confirm_uninstall() { return 0; }
+    # Whether the folder holds data cannot be told: that is not "nothing to back up"
+    _data_state() { return 2; }
+    _holds_data() { return 1; }
+    local out; out="$(_action_uninstall < <(printf 'y\n'))"     # no terminal to ask at
+    t_contains "$out" "Nothing was removed."
+    t_file "$HOME/.config/seerr/settings.json"; t_file "$HOME/seerr/env.conf"
+}
+
+test_uninstall_names_the_leftover_folders_it_keeps() {
+    fx_ours standalone; _confirm_uninstall() { return 0; }
+    local kept="$HOME/seerr.previous.kept-20260101-000000" failed="$HOME/seerr.failed-20260102-000000"
+    _t_old_app "$kept"; _t_old_app "$failed"
+    local out; out="$(_action_uninstall)"; t_eq 0 "$?"
+    t_contains "$out" "Kept, remove by hand if you no longer need it: $kept"
+    t_contains "$out" "Kept, remove by hand if you no longer need it: $failed"
+    t_eq ONLYCOPY "$(cat "$kept/config/db/db.sqlite3")"; t_eq ONLYCOPY "$(cat "$failed/config/db/db.sqlite3")"
+    t_nofile "$HOME/seerr"
+}
+
+# --- Clean Start -------------------------------------------------------------
+
+test_clean_start_removes_the_backups() {
+    _t_terminal
+    fx_ours standalone; _detect; _backup_create x settings
+    local out; out="$(_clean_start 0 < <(printf 'y\n'))"; t_contains "$out" "These backups are removed as well"; t_nofile "$BACKUP_ROOT"
+}
+
+test_clean_start_lists_every_backup_and_set_aside_folder() {
+    _t_running
+    _t_backup_of ONE; _t_backup_of TWO settings
+    mkdir -p "$BACKUP_ROOT/replaced-20260101-000000/config-home"
+    local lines; lines="$(while IFS= read -r d; do _backup_describe "$d"; done < <(_backup_list))"
+    local out; out="$(_clean_start 0 < <(printf 'y\n'))"       # no terminal
+    t_eq 2 "$(_t_count)"; t_file "$HOME/seerr/env.conf"
+    _t_terminal
+    out="$(_clean_start 0 < <(printf 'n\n'))"
+    t_contains "$out" "These backups are removed as well:"
+    local line
+    while IFS= read -r line; do t_contains "$out" "$line"; done <<< "$lines"
+    t_contains "$out" "replaced-20260101-000000"
+    t_eq 2 "$(_t_count)"; t_file "$HOME/seerr/env.conf"
+    out="$(_clean_start 0 < <(printf 'y'))"                    # not ended with Enter
+    t_eq 2 "$(_t_count)"; t_file "$HOME/seerr/env.conf"
+}
+
+test_clean_start_without_backups_lists_none() {
+    _t_terminal
+    fx_ours standalone
+    local out; out="$(_clean_start 0 < <(printf 'n\n'))"
+    [[ "$out" != *"These backups"* ]] || _t_die "backups were announced"
+    [[ "$out" != *"seerr.previous"* && "$out" != *"seerr.failed"* ]] || _t_die "a folder that is not there was listed"
+    t_nofile "$BACKUP_ROOT"
+}
+
+test_clean_start_keeps_the_backups_while_another_copy_runs() {
+    _t_terminal
+    _t_running; _t_backup_of ONE
+    _t_old_app "$HOME/seerr.failed-20260102-000000"
+    _pid_is_this_script() { [[ "$1" == 4321 ]]; }
+    echo 4321 > "$LOCK_FILE"
+    local out; out="$(_clean_start 1 < <(printf 'y\n') 2>&1)"; t_eq 1 "$?"
+    t_eq 1 "$(_t_count)"; t_file "$HOME/seerr/env.conf"
+    t_file "$HOME/seerr.failed-20260102-000000/config/db/db.sqlite3"
+    t_not_called '^(sudo|pkill) '
+}
+
+# What earlier runs left beside the app can hold a database and API keys: the card names each folder
+# and a yes removes exactly those
+test_clean_start_lists_and_removes_the_leftover_folders() {
+    _t_terminal
+    fx_ours standalone
+    local previous="$HOME/seerr.previous" kept="$HOME/seerr.previous.kept-20260101-000000"
+    local failed="$HOME/seerr.failed-20260102-000000" other
+    _t_old_app "$previous"; _t_old_app "$kept"; _t_old_app "$failed"
+    # Not this script's: a name that only looks alike, a file and a link
+    mkdir -p "$HOME/seerr.failed" "$HOME/seerr.previous-notes" "$HOME/seerrx.failed-1" "$HOME/elsewhere"
+    echo MINE > "$HOME/elsewhere/file"; echo MINE > "$HOME/seerr.failed-notes.txt"
+    ln -s "$HOME/elsewhere" "$HOME/seerr.failed-link"
+
+    local out; out="$(_clean_start 0 < <(printf 'n\n'))"
+    t_contains "$out" "$G_BULLET ~/seerr.previous (an older app folder)"
+    t_contains "$out" "$G_BULLET ~/seerr.previous.kept-20260101-000000 (an older app folder)"
+    t_contains "$out" "$G_BULLET ~/seerr.failed-20260102-000000 (a build that failed)"
+    [[ "$out" != *"seerr.failed-link"* && "$out" != *"notes"* && "$out" != *"seerrx"* ]] || _t_die "a folder that is not this script's was listed"
+    t_contains "$out" "Aborted. Nothing was removed."
+    for other in "$previous" "$kept" "$failed"; do t_file "$other/config/db/db.sqlite3"; done
+
+    out="$(_clean_start 0 < <(printf 'y\n'))"; t_eq 0 "$?"
+    t_nofile "$previous"; t_nofile "$kept"; t_nofile "$failed"; t_nofile "$HOME/seerr"
+    [[ -d "$HOME/seerr.failed" && -d "$HOME/seerr.previous-notes" && -d "$HOME/seerrx.failed-1" ]] || _t_die "a folder that is not this script's was removed"
+    t_eq MINE "$(cat "$HOME/seerr.failed-notes.txt")"; t_eq MINE "$(cat "$HOME/elsewhere/file")"
+    [[ -L "$HOME/seerr.failed-link" ]] || _t_die "a link was removed"
+}
+
+# Only what the card named is removed: a folder that appears after the yes was not agreed to
+test_clean_start_removes_only_the_folders_its_card_named() {
+    _t_terminal
+    fx_ours standalone
+    _t_old_app "$HOME/seerr.failed-20260102-000000"
+    _action_lock() { _t_old_app "$HOME/seerr.failed-20260103-000000"; }
+    _clean_start 0 < <(printf 'y\n') > "$HOME/out"; t_eq 0 "$?"
+    t_nofile "$HOME/seerr.failed-20260102-000000"
+    t_file "$HOME/seerr.failed-20260103-000000/config/db/db.sqlite3"
+}
+
+test_leftover_remove_refuses_any_other_path() {
+    fx_ours standalone
+    mkdir -p "$HOME/keep/seerr.failed-1" "$HOME/seerr.failed-1/sub" "$HOME/other"
+    local path
+    for path in "" "/" "$HOME" "$HOME/" "$HOME/other" "$HOME/seerr" "$HOME/.config/seerr" "$HOME/keep/seerr.failed-1" \
+        "$HOME/seerr.failed-1/sub" "$HOME/seerr.failed-1/../other" "seerr.failed-1" "/seerr.failed-1" "$HOME/seerr.failed-1/"; do
+        _leftover_remove "$path" > /dev/null 2>&1; t_eq 1 "$?" "[$path]"
+    done
+    [[ -d "$HOME/keep/seerr.failed-1" && -d "$HOME/seerr.failed-1/sub" && -d "$HOME/other" && -d "$HOME/seerr/dist" ]] || _t_die "something was removed"
+    t_file "$HOME/.config/seerr/settings.json"
+    _leftover_remove "$HOME/seerr.failed-1"; t_eq 0 "$?"; t_nofile "$HOME/seerr.failed-1"
+}

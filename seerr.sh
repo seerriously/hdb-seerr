@@ -18,6 +18,17 @@ readonly LEGACY_CONFIG_DIR="$SEERR_DIR/config"
 readonly BACKUP_ROOT="$HOME/.config/seerr-backups"
 readonly LOCK_FILE="$BACKUP_ROOT/.lock"
 readonly MARKER_FILE="$BACKUP_ROOT/.in-progress"
+# Every temporary file this script makes in a data folder begins with this: a name that no user and
+# no Seerr gives a file. A clean-up removes files with this name and no others.
+readonly WORK_PREFIX=".seerr-work."
+# A build writes this file into the app folder it makes and removes it when it has finished, so an
+# unfinished build says so itself
+readonly BUILD_FLAG="$SEERR_DIR/.seerr-build-unfinished"
+# jq: write a path the way a setting is named to the user: network.trustProxy, radarr[1],
+# radarr[1].tags[0]. Everything that names a changed setting uses it.
+# shellcheck disable=SC2016 # jq's variables, not the shell's
+readonly JQ_PATH_NAME='def path_name: reduce .[] as $s ("";
+    if ($s | type) == "number" then . + "[\($s)]" elif . == "" then $s else . + "." + $s end);'
 # The tests point this at a folder of their own
 SEERR_PROC_ROOT="${SEERR_PROC_ROOT:-/proc}"
 # The host's Nginx serves the Ombi route at /<username>/ombi, so that is where Seerr is proxied
@@ -63,14 +74,8 @@ TMP_TARBALL=""
 SUBNET_IP=""
 LATEST_RELEASE_TAG=""
 LOG_STARTED=0
-RESTART_SEERR_ON_EXIT=0
-SEERR_BACKUP_DIR=""
 # The folder of the backup taken last
 BACKUP_DIR=""
-SEERR_WAS_ACTIVE=0
-PROXY_WAS_ACTIVE=0
-# These four are still assigned further down and nothing acts on them any more
-: "$RESTART_SEERR_ON_EXIT" "$SEERR_BACKUP_DIR" "$SEERR_WAS_ACTIVE" "$PROXY_WAS_ACTIVE"
 
 # Runs on every exit. A change that is still in progress was not finished, so it is undone, without
 # asking anything: the run may have been interrupted.
@@ -80,8 +85,9 @@ _cleanup() {
     if [[ -n "${TMP_TARBALL:-}" && -f "$TMP_TARBALL" ]]; then
         rm -f "$TMP_TARBALL"
     fi
-    # Without its marker a change was concluded already, or had not started
-    if [[ "${TXN_ACTIVE:-0}" -eq 1 && "${ROLLBACK_RUNNING:-0}" -eq 0 && -f "$MARKER_FILE" ]]; then
+    # Without its marker a change was concluded already, or had not started. The flag of a failure
+    # inside $( ) says otherwise: the marker went with that subshell and the run has gone on since.
+    if [[ "${TXN_ACTIVE:-0}" -eq 1 && "${ROLLBACK_RUNNING:-0}" -eq 0 && (-f "$MARKER_FILE" || -e "$FAILED_FILE") ]]; then
         ROLLBACK_INTERACTIVE=0 _rollback "interrupted"
     fi
     # Stopped for a backup, and then nothing was changed
@@ -176,9 +182,10 @@ _save_ledger() {
         listen_all=0
     fi
 
-    mkdir -p "$CONFIG_DIR"
+    # Status 1 when the file could not be written: what it held before is then still there
+    mkdir -p "$CONFIG_DIR" || return 1
     chmod 700 "$CONFIG_DIR" 2>/dev/null || true
-    cat > "$LEDGER_FILE" << EOF
+    cat > "$LEDGER_FILE" << EOF || return 1
 # Seerr installer choices ledger (used by update/reinstall)
 USE_OMBI_PROXY=${use_proxy}
 AUTO_CONFIG_APPS=${auto_apps}
@@ -1241,6 +1248,13 @@ _node_pick_version() {
     printf '%s\n' "$best"
 }
 
+# Fail with the message, without leaving the download behind  $1 = message
+_release_refuse() {
+    rm -f "$TMP_TARBALL"
+    TMP_TARBALL=""
+    _fail "$1"
+}
+
 # Download the newest release and read what it needs to be built. Nothing in the install is
 # touched, so a release this script cannot satisfy is refused before anything is stopped.
 _release_fetch() {
@@ -1254,13 +1268,14 @@ _release_fetch() {
     TMP_TARBALL="$(mktemp "${TMPDIR:-/tmp}/seerr.XXXXXX.tar.gz")" || \
         _fail "Could not create a temporary file in ${TMPDIR:-/tmp}. Nothing was changed."
     _step "Downloading Seerr ${tag}..."
-    curl -fsSL --proto '=https' --tlsv1.2 "$dlurl" -o "$TMP_TARBALL" >> "$log" 2>&1 || _fail "Download failed"
+    curl -fsSL --proto '=https' --tlsv1.2 "$dlurl" -o "$TMP_TARBALL" >> "$log" 2>&1 || \
+        _release_refuse "Download failed"
 
     # head closes the pipe early, so the result is judged by what was read, not by the status
     top="$(tar -tzf "$TMP_TARBALL" 2>/dev/null | head -n 1)"
     top="${top%%/*}"
     manifest="$(tar -xzOf "$TMP_TARBALL" "$top/package.json" 2>>"$log")" || \
-        _fail "Could not read package.json from the Seerr ${tag} download"
+        _release_refuse "Could not read package.json from the Seerr ${tag} download"
     REL_TAG="$tag"
     REL_NODE_RANGE="$(jq -r '.engines.node // empty' <<< "$manifest" 2>>"$log")"
     pnpm_spec="$(jq -r '.packageManager // empty' <<< "$manifest" 2>>"$log")"
@@ -1269,7 +1284,7 @@ _release_fetch() {
         REL_PNPM_VERSION="${BASH_REMATCH[1]}"
     fi
     [[ -n "$REL_NODE_RANGE" && -n "$REL_PNPM_VERSION" ]] || \
-        _fail "Seerr ${tag} does not say which Node and pnpm versions it needs. Nothing was changed."
+        _release_refuse "Seerr ${tag} does not say which Node and pnpm versions it needs. Nothing was changed."
 }
 
 # Load sqlite3 under the Node that will run Seerr, and build it from source only when it does not
@@ -1351,9 +1366,11 @@ _deps() {
             _fail "The Node ${SEERR_NODE_VERSION} download failed: the download server could not be reached. Nothing was changed."
         _fail "The Node ${SEERR_NODE_VERSION} download failed; see ${log}. Nothing was changed."
     fi
-    [[ "$installed" -eq 1 ]] || _fail "Node ${SEERR_NODE_VERSION} failed to install"
-    [[ "$activated" -eq 1 ]] || _fail "Failed to activate Node ${SEERR_NODE_VERSION}"
-    [[ -x "$SEERR_NODE_BIN" ]] || _fail "nvm did not say where Node ${SEERR_NODE_VERSION} is"
+    # The download is there and nvm will not work with it, for example because of an npm "prefix" in
+    # ~/.npmrc. Its explanation is in the log.
+    [[ "$installed" -eq 1 ]] || _fail "Node ${SEERR_NODE_VERSION} failed to install; see ${log}."
+    [[ "$activated" -eq 1 ]] || _fail "Failed to activate Node ${SEERR_NODE_VERSION}; see ${log}."
+    [[ -x "$SEERR_NODE_BIN" ]] || _fail "nvm did not say where Node ${SEERR_NODE_VERSION} is; see ${log}."
     local active_node=""
     active_node="$(node -v 2>>"$log" || true)"
     _semver_satisfies "$active_node" "$REL_NODE_RANGE" || \
@@ -1375,7 +1392,8 @@ _deps() {
 
 LOCK_HELD=0
 # Names the units stopped for a backup until the marker is written: a run killed there leaves no
-# other trace
+# other trace. Only the code that has started them again, or that has a marker instead, removes it,
+# so an interrupted run leaves it whatever ended it (the EXIT trap sees status 0 after a hangup).
 STOPPED_FILE="$BACKUP_ROOT/.stopped-by-run"
 
 # True when the process is alive and is a copy of this script. A live pid alone proves nothing: the
@@ -1461,8 +1479,6 @@ _lock_release() {
     [[ "$LOCK_HELD" -eq 1 ]] || return 0
     LOCK_HELD=0
     [[ "$(cat "$LOCK_FILE" 2>/dev/null)" == "$$" ]] || return 0
-    # A run that ends by itself has dealt with what it stopped
-    rm -f "$STOPPED_FILE"
     if ! rm -f "$LOCK_FILE"; then
         _warn "Could not remove $LOCK_FILE"
         return 1
@@ -1470,17 +1486,23 @@ _lock_release() {
 }
 
 # Record the change in progress. Written under another name first, so that a marker is always
-# whole.  $1 = changing|started
+# whole. OMBI_OFF names what turns Ombi on again (enable, start or both) once the change is about to
+# turn it off, and is empty otherwise: a run that is killed cannot say afterwards that it left Ombi
+# off.  $1 = changing|started
 _marker_write() {
-    local phase="$1" tmp="$MARKER_FILE.tmp"
+    local phase="$1" tmp="$MARKER_FILE.tmp" ombi=""
     # A marker that names no backup would leave the next run nothing to restore
     if [[ -z "$BACKUP_DIR" ]]; then
         _warn "There is no backup to name in $MARKER_FILE"
         return 1
     fi
+    if [[ "${TXN_OMBI_TURNING_OFF:-0}" -eq 1 ]]; then
+        [[ "${TXN_OMBI_WAS_ENABLED:-}" != "1" ]] || ombi="enable"
+        [[ "${TXN_OMBI_WAS_RUNNING:-}" != "1" ]] || ombi+="${ombi:+ }start"
+    fi
     if ! { mkdir -p "$BACKUP_ROOT" &&
-        printf 'BACKUP=%s\nPHASE=%s\nACTION=%s\nBUILD=%s\n' \
-            "${BACKUP_DIR##*/}" "$phase" "${TXN_ACTION:-}" "${TXN_BUILD:-0}" > "$tmp" &&
+        printf 'BACKUP=%s\nPHASE=%s\nACTION=%s\nBUILD=%s\nOMBI_OFF=%s\n' \
+            "${BACKUP_DIR##*/}" "$phase" "${TXN_ACTION:-}" "${TXN_BUILD:-0}" "$ombi" > "$tmp" &&
         chmod 600 "$tmp" && mv -f "$tmp" "$MARKER_FILE"; }; then
         rm -f "$tmp"
         _warn "Could not write $MARKER_FILE"
@@ -1522,12 +1544,20 @@ TXN_PROXY_WAS_ACTIVE=""
 TXN_OMBI_WAS_ENABLED=""
 TXN_OMBI_WAS_RUNNING=""
 TXN_OMBI_STOPPED=0
+# 1 from the moment a change is about to turn Ombi off: the marker then says how to turn it on again
+TXN_OMBI_TURNING_OFF=0
+# 0 when there was no app folder before a change that builds one: undoing it has none to put back
+TXN_APP_BEFORE=1
 # 1 while services are stopped for a change that has not started
 TXN_STOPPED=0
 TXN_LOG_SHOWN=0
 ROLLBACK_RUNNING=0
 # Where a recovery copied the files its restore would have lost
 TXN_KEPT_DIR=""
+# The units that ran when the last restore began, each between spaces
+TXN_RUNNING_UNITS=""
+# 1 after a backup was given up on: nothing later in this run removes ~/seerr.previous
+TXN_KEEP_PREVIOUS=0
 # Left when something fails inside $( ), which ends only that subshell
 FAILED_FILE="$BACKUP_ROOT/.failed"
 
@@ -1543,13 +1573,12 @@ _can_ask() {
     [[ -t 0 ]]
 }
 
-# Ask a question whose default answer is yes. Status 0 for yes, 1 for no and 2 when no answer could
-# be read.  $1 = question
+# Ask a question whose default answer is yes: Enter alone, y or yes. Status 0 for yes, 1 for no and
+# 2 when no answer could be read. One whole line is read, as by every question.  $1 = question
 _ask_yes() {
-    local answer=""
-    read -r -n 1 -p "  $1 [Y/n] " answer || return 2
-    echo ""
-    [[ -z "$answer" || "$answer" == [yY] ]]
+    printf '  %s [Y/n] ' "$1"
+    _read_answer || return 2
+    [[ -z "$ANSWER" || "$ANSWER" == [yY] || "$ANSWER" == [yY][eE][sS] ]]
 }
 
 # True while a user unit runs or is about to: one that is restarting after a crash counts
@@ -1622,6 +1651,9 @@ _recover_stopped_units() {
             fi
         done
     fi
+    # Only now: a run interrupted before this leaves the record, and the next one starts them. And
+    # before the wait: a record left by an interrupt there would have a later run start a Seerr
+    # that the user has stopped since.
     rm -f "$STOPPED_FILE"
     [[ "$started" -eq 0 ]] || _recover_wait
 }
@@ -1633,6 +1665,7 @@ _recover_restore() {
     local traps rc
     traps="$(trap -p INT TERM HUP)"
     trap '' INT TERM HUP
+    _txn_note_running
     _txn_restore_backup keep
     rc=$?
     case "$rc" in
@@ -1657,14 +1690,38 @@ _recover_restore() {
     _detect
 }
 
+# Say that a killed run left Ombi off, with the commands that turn it on again. Nothing is said of
+# what is on again by now.  $1 = what the marker of that run recorded: enable, start, both or nothing
+_recover_ombi_note() {
+    local command
+    local -a commands=()
+    [[ -n "$1" ]] || return 0
+    _ombi_state
+    for command in $1; do
+        case "$command" in
+            enable) [[ "$OMBI_ENABLED" == "1" ]] || commands+=(enable) ;;
+            start) [[ "$OMBI_ACTIVE" == "1" ]] || commands+=(start) ;;
+        esac
+    done
+    ((${#commands[@]} > 0)) || return 0
+    _warn "An earlier run turned Ombi off, and it is still off"
+    _info "To turn it on again, use the Swizzin panel, or run:"
+    for command in "${commands[@]}"; do
+        _info "sudo box $command ombi"
+    done
+}
+
 # Deal with a run that was killed outright, which leaves its marker. In phase "changing" the change
 # or its undoing was not finished, so the backup is restored, before anything reads the half-changed
 # install. In phase "started" the user may have used the new state since: it is kept when the critical
-# checks pass, and otherwise the user decides. Needs the lock.
+# checks pass, and otherwise the user decides. Whenever the change is not kept, an Ombi that the
+# killed run turned off is named with the commands that turn it on again. Needs the lock.
 _recover_killed_run() {
-    local name phase action when question answer=2
-    # They hold copies of settings and the database
+    local name phase action when question answer=2 unit ombi
+    # They hold copies of settings and the database. Under the lock, whatever run made them is gone,
+    # with or without a marker.
     _adopt_drop_staged
+    _txn_drop_work_files
     if [[ ! -f "$MARKER_FILE" ]]; then
         _recover_interrupted_install
         _recover_stopped_units
@@ -1675,12 +1732,20 @@ _recover_killed_run() {
     name="$(_marker_get BACKUP)"
     phase="$(_marker_get PHASE)"
     action="$(_marker_get ACTION)"
+    ombi="$(_marker_get OMBI_OFF)"
     BACKUP_DIR="$BACKUP_ROOT/$name"
     if [[ -z "$name" ]] || ! _is_backup "$BACKUP_DIR"; then
-        _warn "An earlier change was not finished and its backup is missing, so nothing was restored"
+        _warn "An earlier change was not finished and its backup is missing"
+        # Nothing records what ran before that change, so an enabled unit that is down is named
+        TXN_RUNNING_UNITS=""
+        for unit in seerr seerr-proxy; do
+            ! systemctl --user is-enabled --quiet "$unit" 2>/dev/null || TXN_RUNNING_UNITS+=" $unit "
+        done
+        _txn_give_up
         BACKUP_DIR=""
-        _marker_clear || _warn "Could not remove $MARKER_FILE"
-        return
+        _recover_interrupted_install
+        _recover_ombi_note "$ombi"
+        return 0
     fi
     TXN_BUILD="$(_marker_get BUILD)"
     when="$(_backup_time "$BACKUP_DIR")"
@@ -1688,7 +1753,10 @@ _recover_killed_run() {
     if [[ "$phase" != "started" ]]; then
         _warn "An earlier change ($action) was interrupted: restoring the backup from $when"
         _recover_restore
-        return
+        # Given up on: a build that was killed is then still in the app folder
+        [[ -n "$BACKUP_DIR" ]] || _recover_interrupted_install
+        _recover_ombi_note "$ombi"
+        return 0
     fi
 
     # A healthy Seerr that is still starting must not be taken for a broken one
@@ -1706,6 +1774,8 @@ _recover_killed_run() {
     if ! _txn_backup_usable; then
         _txn_give_up
         BACKUP_DIR=""
+        _recover_interrupted_install
+        _recover_ombi_note "$ombi"
         return 0
     fi
     question="The last change ($action, $when) was not finished and Seerr is not working."
@@ -1715,7 +1785,10 @@ _recover_killed_run() {
     fi
     # Without an answer nothing is decided, and the marker stays for the next run
     case "$answer" in
-        0) _recover_restore ;;
+        0)
+            _recover_restore
+            _recover_ombi_note "$ombi"
+            ;;
         1)
             _marker_clear || _warn "Could not remove $MARKER_FILE"
             _info "Nothing was restored. The backup from before that change is in $BACKUP_DIR"
@@ -1752,22 +1825,40 @@ _txn_prepare() {
 }
 
 # A build moves the app to ~/seerr.previous, and undoing it puts that folder back. So a copy left
-# there by an earlier run has to go first. One that holds data is kept under another name.
+# there by an earlier run has to go first. One that holds data, or that this run has to keep, is
+# kept under another name.
 _txn_clear_previous() {
-    local kept
-    [[ -e "$SEERR_PREVIOUS_DIR" || -L "$SEERR_PREVIOUS_DIR" ]] || return 0
+    local kept holds
+    if [[ ! -e "$SEERR_PREVIOUS_DIR" && ! -L "$SEERR_PREVIOUS_DIR" ]]; then
+        TXN_KEEP_PREVIOUS=0
+        return 0
+    fi
     _data_state "$SEERR_PREVIOUS_DIR/config" > /dev/null
-    if [[ $? -ne 1 ]]; then
+    holds=$?
+    if [[ "$holds" -ne 1 || "$TXN_KEEP_PREVIOUS" -eq 1 ]]; then
         kept="$SEERR_PREVIOUS_DIR.kept-$(date +%Y%m%d-%H%M%S)"
         if ! mv "$SEERR_PREVIOUS_DIR" "$kept"; then
             _warn "Could not move $SEERR_PREVIOUS_DIR to $kept"
             return 1
         fi
-        _warn "An older install with its own settings or database was moved to $kept"
+        if [[ "$holds" -ne 1 ]]; then
+            _warn "An older install with its own settings or database was moved to $kept"
+        else
+            _warn "The app folder from before was moved to $kept"
+        fi
     elif ! rm -rf "$SEERR_PREVIOUS_DIR"; then
         _warn "Could not remove $SEERR_PREVIOUS_DIR"
         return 1
     fi
+    # What the build puts there now is an old copy like any other
+    TXN_KEEP_PREVIOUS=0
+}
+
+# True when ~/seerr is a build that was not finished: the file in which a build says so is still in
+# it. Nothing else counts. An install made by the base script has no committag.json, and an older
+# version of this script left ~/seerr.previous behind after every update: both are whole installs.
+_app_unfinished() {
+    [[ -e "$BUILD_FLAG" || -L "$BUILD_FLAG" ]]
 }
 
 # Stop what the change needs stopped, back up, and record the change as in progress. Needs _detect:
@@ -1775,6 +1866,11 @@ _txn_clear_previous() {
 _txn_begin() {
     local kind="$1"
     TXN_BUILD="$2"
+    # What is written into a build that was not finished goes with it when the app folder from
+    # before is put back. A build replaces the app folder, so only a change without one is refused.
+    if [[ "$TXN_BUILD" -ne 1 ]] && _app_unfinished; then
+        _fail "$SEERR_DIR holds a build that was not finished. Run \"Reinstall / Update\" first, which builds the app again. Nothing was changed."
+    fi
     # Data in the app folder is carried over by any change, so the database has to be in the backup
     [[ "$DET_LEGACY_HAS_DATA" -ne 1 ]] || kind=full
 
@@ -1783,9 +1879,14 @@ _txn_begin() {
     ! _txn_unit_running seerr-proxy || TXN_PROXY_WAS_ACTIVE=1
 
     if [[ "$kind" == "full" ]]; then
-        _txn_record_stop || _fail "Could not write $STOPPED_FILE. Nothing was changed."
-        _step "Stopping Seerr to back up its data..."
+        # The flag first: an interrupt between the two must not leave a record of units that were
+        # never stopped
         TXN_STOPPED=1
+        if ! _txn_record_stop; then
+            TXN_STOPPED=0
+            _fail "Could not write $STOPPED_FILE. Nothing was changed."
+        fi
+        _step "Stopping Seerr to back up its data..."
         # Either unit may not exist: what counts is whether Seerr is stopped afterwards
         systemctl --user stop seerr-proxy 2>/dev/null
         systemctl --user stop seerr 2>/dev/null
@@ -1815,6 +1916,19 @@ _txn_begin() {
     rm -f "$STOPPED_FILE"
 }
 
+# Remove the working copies of settings.json that a change left beside it: they hold API keys. Only
+# files with the name this script gives its own (WORK_PREFIX) are removed. Whatever else is there,
+# a copy the user made under any name for instance, is never touched. Needs the lock: a work file
+# found then belongs to no run that is still going.
+_txn_drop_work_files() {
+    local file
+    [[ -d "$CONFIG_DIR" ]] || return 0
+    for file in "$CONFIG_DIR/$WORK_PREFIX"*; do
+        [[ -f "$file" && ! -L "$file" ]] || continue
+        rm -f "$file" || _warn "Could not remove $file, which can hold API keys"
+    done
+}
+
 # Print every check that is a problem, with its fix
 _txn_print_problems() {
     local i
@@ -1841,18 +1955,18 @@ _settings_changed_names() {
         return 1
     fi
     # Both are read from a pipe: they hold API keys, so neither goes on a command line
-    if ! names="$({ if [[ -e "$old" ]]; then cat "$old"; else printf '{}\n'; fi && cat "$now"; } | jq -rs '
+    if ! names="$({ if [[ -e "$old" ]]; then cat "$old"; else printf '{}\n'; fi && cat "$now"; } | jq -rs "$JQ_PATH_NAME"'
         def changed($a; $b; $path):
             if $a == $b then empty
             elif ($a | type) == "object" and ($b | type) == "object" then
                 ((($a | keys) + ($b | keys)) | unique)[] as $k
-                | changed($a[$k]; $b[$k]; if $path == "" then $k else $path + "." + $k end)
+                | changed($a[$k]; $b[$k]; $path + [$k])
             elif ($a | type) == "array" and ($b | type) == "array" then
                 range(0; [($a | length), ($b | length)] | max) as $i
-                | if $a[$i] == $b[$i] then empty else $path + "[" + ($i | tostring) + "]" end
+                | if $a[$i] == $b[$i] then empty else $path + [$i] end
             else $path
             end;
-        [changed(.[0]; .[1]; "")] | join(", ")' 2>/dev/null)"; then
+        [changed(.[0]; .[1]; []) | path_name] | join(", ")' 2>/dev/null)"; then
         _warn "settings.json could not be compared with the backup"
         return 1
     fi
@@ -1868,6 +1982,10 @@ _settings_changed_names() {
 _txn_remove_previous() {
     local data="$SEERR_PREVIOUS_DIR/config" rel
     [[ -e "$SEERR_PREVIOUS_DIR" || -L "$SEERR_PREVIOUS_DIR" ]] || return 0
+    if [[ "$TXN_KEEP_PREVIOUS" -eq 1 ]]; then
+        _warn "$SEERR_PREVIOUS_DIR was kept, as an earlier backup could not be restored"
+        return 1
+    fi
     for rel in "${ADOPT_FILES[@]}"; do
         [[ -f "$data/$rel" ]] || continue
         ! cmp -s "$data/$rel" "$CONFIG_DIR/$rel" || continue
@@ -1887,6 +2005,9 @@ _txn_finish() {
     # Decided: from here on an interrupt must not undo a change that passed its checks
     TXN_ACTIVE=0
     _marker_clear || _warn "Could not remove $MARKER_FILE"
+    # Nothing that held a copy of the settings or the database is left lying about
+    _adopt_drop_staged
+    _txn_drop_work_files
     # A failure here says so itself and does not undo the change. After a build the old data
     # folder is in the app folder that was moved aside.
     if [[ "$TXN_BUILD" -eq 1 && -d "$SEERR_PREVIOUS_DIR/config" ]]; then
@@ -1962,10 +2083,13 @@ _txn_backup_usable() {
 }
 
 # Seerr may have run since the change was interrupted, so a data file that the restore would replace
-# or remove, and that differs from the backup's copy, is first copied to a dated folder. That folder
-# is not a backup, and nothing removes it. Sets TXN_KEPT_DIR. Status 1 when a copy could not be made.
+# or remove, and that differs from the backup's copy, is first copied to a dated folder. A database,
+# its -wal and its -shm are one set, as a journal is useless without its database: when one differs,
+# all that exist are copied. The folder is not a backup, and nothing removes it; one that holds these
+# very copies already is used again. Sets TXN_KEPT_DIR. Status 1 when a copy could not be made.
 _txn_keep_current() {
-    local parts absent part rel folder src dest stored dir="" stamp n=2
+    local parts absent part rel folder src dest stored dir stamp n=2 i differs database
+    local -a sources=() names=() set_sources=() set_names=()
     parts="$(_backup_parts "$BACKUP_DIR")" || return 1
     absent="$(_manifest_absent "$BACKUP_DIR")"
     while read -r part _; do
@@ -1978,42 +2102,69 @@ _txn_keep_current() {
                 ;;
             *) continue ;;
         esac
+        database=0 set_sources=() set_names=()
         for rel in "${ADOPT_FILES[@]}"; do
-            src="$folder/$rel" stored="$BACKUP_DIR/$part/$rel"
+            src="$folder/$rel" stored="$BACKUP_DIR/$part/$rel" differs=0
             # What a killed restore had set aside is still the current file
             [[ -e "$src" || -L "$src" || ! -f "$src.restore-old" ]] || src="$src.restore-old"
             _path_state "$src"
             case $? in
-                1) continue ;;
-                2)
+                0)
+                    [[ -f "$src" ]] || continue
+                    # A file the backup neither holds nor lists as absent is left alone by the restore
+                    if [[ -f "$stored" ]]; then
+                        cmp -s "$src" "$stored" || differs=1
+                    elif _has_line "$absent" "$part/$rel"; then
+                        differs=1
+                    fi
+                    # What a killed carry-over put here is the app folder's file, which the backup holds
+                    [[ "$part" != "config-home" ]] || ! cmp -s "$src" "$BACKUP_DIR/app-config/$rel" || differs=0
+                    if [[ "$rel" == db/* ]]; then
+                        set_sources+=("$src") set_names+=("$part/$rel")
+                    elif [[ "$differs" -eq 1 ]]; then
+                        sources+=("$src") names+=("$part/$rel")
+                    fi
+                    ;;
+                1) [[ ! -f "$stored" ]] || differs=1 ;;
+                *)
                     _warn "Could not read $src"
-                    [[ -z "$dir" ]] || _remove_partial "$dir"
                     return 1
                     ;;
             esac
-            [[ -f "$src" ]] || continue
-            if [[ -f "$stored" ]]; then
-                ! cmp -s "$src" "$stored" || continue
-            elif ! _has_line "$absent" "$part/$rel"; then
-                continue # the restore leaves this one alone
-            fi
-            if [[ -z "$dir" ]]; then
-                stamp="$(date +%Y%m%d-%H%M%S)"
-                dir="$BACKUP_ROOT/replaced-$stamp"
-                while [[ -e "$dir" || -L "$dir" ]]; do
-                    dir="$BACKUP_ROOT/replaced-$stamp-$n"
-                    n=$((n + 1))
-                done
-            fi
-            dest="$dir/$part/$rel"
-            if ! { (umask 077 && mkdir -p "${dest%/*}") && cp -p "$src" "$dest" && chmod 600 "$dest" &&
-                cmp -s "$src" "$dest"; }; then
-                _warn "Could not copy $src to $dest"
-                _remove_partial "$dir"
-                return 1
-            fi
+            [[ "$rel" != db/* || "$differs" -eq 0 ]] || database=1
         done
+        if [[ "$database" -eq 1 ]]; then
+            sources+=(${set_sources[@]+"${set_sources[@]}"})
+            names+=(${set_names[@]+"${set_names[@]}"})
+        fi
     done <<< "$parts"
+    ((${#sources[@]} > 0)) || return 0
+
+    # A restore that fails is tried again by every run, which must not fill the disk with copies
+    for dir in "$BACKUP_ROOT"/replaced-*; do
+        [[ -d "$dir" && ! -L "$dir" ]] || continue
+        for ((i = 0; i < ${#sources[@]}; i++)); do
+            cmp -s "${sources[i]}" "$dir/${names[i]}" || continue 2
+        done
+        TXN_KEPT_DIR="$dir"
+        return 0
+    done
+
+    stamp="$(date +%Y%m%d-%H%M%S)"
+    dir="$BACKUP_ROOT/replaced-$stamp"
+    while [[ -e "$dir" || -L "$dir" ]]; do
+        dir="$BACKUP_ROOT/replaced-$stamp-$n"
+        n=$((n + 1))
+    done
+    for ((i = 0; i < ${#sources[@]}; i++)); do
+        src="${sources[i]}" dest="$dir/${names[i]}"
+        if ! { (umask 077 && mkdir -p "${dest%/*}") && cp -p "$src" "$dest" && chmod 600 "$dest" &&
+            cmp -s "$src" "$dest"; }; then
+            _warn "Could not copy $src to $dest"
+            _remove_partial "$dir"
+            return 1
+        fi
+    done
     TXN_KEPT_DIR="$dir"
 }
 
@@ -2064,11 +2215,39 @@ _txn_restore_backup() {
     done
 }
 
+# Remember which units run before a restore stops them
+_txn_note_running() {
+    local unit
+    TXN_RUNNING_UNITS=""
+    for unit in seerr seerr-proxy; do
+        ! _txn_unit_running "$unit" || TXN_RUNNING_UNITS+=" $unit "
+    done
+}
+
+# Name each unit that is down now, and ran before the change or until the restore stopped it, with
+# the command that starts it
+_txn_name_stopped() {
+    local pair unit key before
+    for pair in seerr:SEERR seerr-proxy:PROXY; do
+        unit="${pair%:*}" key="${pair#*:}"
+        before="TXN_${key}_WAS_ACTIVE"
+        [[ "$TXN_RUNNING_UNITS" == *" $unit "* || "${!before}" == "1" ||
+            "$(_manifest_get "$BACKUP_DIR" "${key}_ACTIVE")" == "1" ]] || continue
+        _unit_is_stopped "$unit" || continue
+        _info "$unit.service is stopped. To start it: systemctl --user start $unit"
+    done
+}
+
 # A backup that cannot be restored would block every later change and stop Seerr each time, so the
 # change is no longer recorded and the services are left as they are
 _txn_give_up() {
     _warn "The backup in $BACKUP_DIR cannot be restored, so nothing was restored and the services were left as they are"
     _info 'The install may be half changed: run "Reinstall / Update" if Seerr does not work.'
+    _txn_name_stopped
+    if [[ -e "$SEERR_PREVIOUS_DIR" || -L "$SEERR_PREVIOUS_DIR" ]]; then
+        TXN_KEEP_PREVIOUS=1
+        _info "An app folder from before is in $SEERR_PREVIOUS_DIR: it may be the last one that worked"
+    fi
     if _marker_clear; then
         _info "The record of the unfinished change, $MARKER_FILE, was removed"
     else
@@ -2083,6 +2262,7 @@ _txn_restore_failed() {
         4) _warn "The current files could not be copied aside, so nothing was restored" ;;
         *) _warn "Not everything could be put back, so Seerr and the proxy were not started. The cause is named above" ;;
     esac
+    _txn_name_stopped
     _info "The backup from before the change is in $BACKUP_DIR"
     [[ -z "$TXN_KEPT_DIR" ]] || _info "The files as they were before the restore are in $TXN_KEPT_DIR"
     _info "The change is still recorded in $MARKER_FILE"
@@ -2121,6 +2301,30 @@ _txn_offer_ombi() {
     done
 }
 
+# After a build has been undone where there was no app folder before it: there was none to put back,
+# so the build that failed is still in ~/seerr, where the next run would take it for the installed
+# version. It is moved aside, never removed, and never from under a Seerr that runs from it.
+_txn_failed_build_aside() {
+    local stamp aside n=2
+    [[ "$TXN_BUILD" == "1" && "${TXN_APP_BEFORE:-1}" == "0" ]] || return 0
+    [[ -d "$SEERR_DIR" && ! -L "$SEERR_DIR" ]] || return 0
+    if ! _seerr_is_stopped; then
+        _warn "The build that failed is still in $SEERR_DIR, as Seerr is running from it"
+        return 1
+    fi
+    stamp="$(date +%Y%m%d-%H%M%S)"
+    aside="$SEERR_DIR.failed-$stamp"
+    while [[ -e "$aside" || -L "$aside" ]]; do
+        aside="$SEERR_DIR.failed-$stamp-$n"
+        n=$((n + 1))
+    done
+    if ! mv "$SEERR_DIR" "$aside"; then
+        _warn "Could not move the build that failed out of $SEERR_DIR"
+        return 1
+    fi
+    _warn "There was no app folder before this change, so the build that failed was moved to $aside"
+}
+
 # Undo the change in progress and exit with an error  $1 = why
 _rollback() {
     local reason="$1" mode depth=full rc
@@ -2135,6 +2339,8 @@ _rollback() {
     # the next one, not judged by whether Seerr happens to answer then
     _marker_write changing
     _adopt_drop_staged
+    _txn_drop_work_files
+    _txn_note_running
     _txn_restore_backup
     rc=$?
     if [[ "$rc" -ne 0 ]]; then
@@ -2149,6 +2355,8 @@ _rollback() {
         _lock_release
         exit 1
     fi
+    # Before the marker goes: a run killed here does the restore again, and nothing is lost by that
+    _txn_failed_build_aside
     # Cleared before the question: a prompt left open over a reboot must not have the next run restore
     # over what Seerr has written since
     _marker_clear || _warn "Could not remove $MARKER_FILE"
@@ -2206,22 +2414,56 @@ _resolve_latest_tag() {
 
 # A build that was killed outright (kill -9, out of memory, reboot) cannot clean up after itself:
 # the unfinished build stays in $SEERR_DIR and the last working install in $SEERR_PREVIOUS_DIR.
-# committag.json is the last file a build writes, so without it $SEERR_DIR is unfinished and the
-# previous install is put back, its services started and Seerr waited for, before anything else is
-# done. With it, $SEERR_PREVIOUS_DIR is only an old copy that the next install removes. Nothing is
-# removed while an app folder holds settings or a database, which may be the only copy there is.
+# A build says in BUILD_FLAG that it has not finished. Only with that file in $SEERR_DIR is the
+# previous install put back, its services started and Seerr waited for, before anything else is
+# done. Without it nothing is changed, whatever else is missing: what looks unfinished can be a
+# whole install that the base script made, beside an old copy that an earlier update left. Nothing
+# is removed while an app folder holds settings or a database, which may be the only copy there is,
+# and nothing is changed while Seerr runs. What is found is then said, and left as it is.
 _recover_interrupted_install() {
-    local started=0
-    if [[ ! -d "$SEERR_PREVIOUS_DIR" || -f "$SEERR_DIR/committag.json" ]]; then
+    local started=0 folder state line tag="" what="a build"
+    _app_unfinished || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" != TAG=* ]] || tag="${line#TAG=}"
+    done 2>/dev/null < "$BUILD_FLAG"
+    [[ ! "$tag" =~ ^[A-Za-z0-9._+-]+$ ]] || what="a build of Seerr $tag"
+
+    if [[ ! -d "$SEERR_PREVIOUS_DIR" ]]; then
+        _warn "$SEERR_DIR holds $what that was not finished, and there is no app folder from before it to put back"
+        _info 'It was left as it is. "Reinstall / Update" builds the app again.'
         return 0
     fi
-    if _holds_data "$LEGACY_CONFIG_DIR" || _holds_data "$SEERR_PREVIOUS_DIR/config"; then
-        _warn "An earlier install may be unfinished. Both app folders were left as they are, as there is data in one"
+    if [[ -e "$SEERR_PREVIOUS_DIR/${BUILD_FLAG##*/}" || -L "$SEERR_PREVIOUS_DIR/${BUILD_FLAG##*/}" ]]; then
+        _warn "$SEERR_DIR holds $what that was not finished, and the one before it in $SEERR_PREVIOUS_DIR was not finished either"
+        _info 'Both app folders were left as they are. "Reinstall / Update" builds the app again.'
         return 0
     fi
-    _warn "An earlier install was interrupted — putting the previous Seerr install back first"
+    for folder in "$LEGACY_CONFIG_DIR" "$SEERR_PREVIOUS_DIR/config"; do
+        _data_state "$folder"
+        state=$?
+        [[ "$state" -ne 1 ]] || continue
+        if [[ "$state" -eq 0 ]]; then
+            _warn "$SEERR_DIR holds $what that was not finished. Both app folders were left as they are, as there are settings or a database in $folder"
+        else
+            _warn "$SEERR_DIR holds $what that was not finished. Both app folders were left as they are, as $folder could not be read"
+        fi
+        _info '"Reinstall / Update" builds the app again and keeps that data.'
+        return 0
+    done
+    if ! _seerr_is_stopped; then
+        _warn "$SEERR_DIR holds $what that was not finished, and Seerr is running. Both app folders were left as they are"
+        _info "The app folder from before it is $SEERR_PREVIOUS_DIR. \"Reinstall / Update\" builds the app again."
+        return 0
+    fi
+
+    # Checked above: neither folder holds data, and nothing runs from them. Both are under HOME.
+    [[ -n "$HOME" && "$HOME" != "/" ]] || _fail "HOME does not name a home folder, so nothing was put back."
+    _warn "$SEERR_DIR holds $what that was not finished: putting the previous Seerr install back first"
     rm -rf "$SEERR_DIR"
-    mv "$SEERR_PREVIOUS_DIR" "$SEERR_DIR" || _fail "Could not restore the previous install from $SEERR_PREVIOUS_DIR"
+    # mv would put the folder inside one that is still there
+    if [[ -e "$SEERR_DIR" || -L "$SEERR_DIR" ]] || ! mv "$SEERR_PREVIOUS_DIR" "$SEERR_DIR"; then
+        _fail "Could not restore the previous install from $SEERR_PREVIOUS_DIR"
+    fi
     systemctl --user reset-failed seerr.service seerr-proxy.service 2>/dev/null
     if systemctl --user is-enabled --quiet seerr 2>/dev/null; then
         systemctl --user start seerr 2>/dev/null || true
@@ -2249,6 +2491,11 @@ _seerr_build() {
     fi
 
     mkdir -p "$SEERR_DIR" || _fail "Could not create $SEERR_DIR"
+    # Before anything else is put into the new folder: a build that is killed cannot say afterwards
+    # that it did not finish, so it says so now and takes the word back at its end
+    local began
+    { began="$(date +%Y%m%d-%H%M%S)" && printf 'TAG=%s\nTIME=%s\n' "$tag" "$began" > "$BUILD_FLAG"; } 2>> "$log" ||
+        _fail "Could not record in $BUILD_FLAG that this build is not finished, so nothing was built."
     tar --no-same-owner --strip-components=1 -C "$SEERR_DIR" -xzf "$TMP_TARBALL" >> "$log" 2>&1 || _fail "Extraction failed"
     rm -f "$TMP_TARBALL"
     TMP_TARBALL=""
@@ -2263,21 +2510,37 @@ _seerr_build() {
 
     _step "Building Seerr ${tag} (Next.js + server, please wait)..."
     local next_config="$SEERR_DIR/next.config.mjs"
-    if [[ -f "$next_config" ]] && ! grep -q "cpus:" "$next_config"; then
+    # Lines that are only a comment do not count
+    local code any_cpus="cpus[\"']?[[:space:]]*:" limit="cpus: ${SEERR_BUILD_CPUS}[[:space:]]*([,}]|\$)"
+    code="$(grep -v '^[[:space:]]*//' "$next_config" 2>> "$log")"
+    if ! grep -Eq "$any_cpus" <<< "$code"; then
         sed -i "s|experimental:[[:space:]]*{|experimental: {\n    cpus: ${SEERR_BUILD_CPUS},|" "$next_config" >> "$log" 2>&1
+    else
+        sed -i "s|cpus:[[:space:]]*[0-9][0-9]*|cpus: ${SEERR_BUILD_CPUS}|g" "$next_config" >> "$log" 2>&1
     fi
-    # An unlimited build would take more of a shared host than the account is allowed
-    grep -q "cpus:" "$next_config" 2>> "$log" || \
+    # An unlimited build would take more of a shared host than the account is allowed, so every
+    # setting of it has to be exactly the limit
+    code="$(grep -v '^[[:space:]]*//' "$next_config" 2>> "$log")"
+    local found exact
+    found="$(grep -Eo "$any_cpus" <<< "$code" | wc -l)"
+    exact="$(grep -Eo "$limit" <<< "$code" | wc -l)"
+    ((found > 0 && found == exact)) || \
         _fail "This release's build configuration is not one this script can limit to ${SEERR_BUILD_CPUS} CPUs, so it was not built."
 
     COMMIT_TAG="$tag" pnpm --dir "$SEERR_DIR" build < /dev/null >> "$log" 2>&1 || _fail "Failed to build Seerr"
 
-    # committag.json says that the build finished, so it only ever appears whole
+    # committag.json names the version that was built, so it only ever appears whole
     local committag="$SEERR_DIR/committag.json"
     { jq -n --arg tag "$tag" '{commitTag: $tag}' > "$committag.tmp" &&
         [[ -s "$committag.tmp" ]] && jq -e . "$committag.tmp" > /dev/null &&
         mv -f "$committag.tmp" "$committag"; } 2>> "$log" || \
         _fail "Could not record the built version in $committag"
+
+    # Only now is the build finished
+    rm -f "$BUILD_FLAG" 2>> "$log"
+    if [[ -e "$BUILD_FLAG" || -L "$BUILD_FLAG" ]]; then
+        _fail "Could not remove $BUILD_FLAG, which says that this build is not finished"
+    fi
 
     _ok "Built Seerr ${tag} successfully"
 }
@@ -2460,6 +2723,8 @@ _adopt_legacy() {
         # The base script's installs listen on every interface, and keep doing so
         listen_all=1
     fi
+    # An env.conf that cannot be edited is refused before any data is replaced
+    _env_conf_editable || return 1
     # Everything is copied and compared before anything in ~/.config/seerr is removed
     _adopt_stage_data || return 1
     ! _holds_data "$CONFIG_DIR" || replaced=1
@@ -2488,7 +2753,7 @@ _adopt_legacy() {
 # folders a release ships. Then say what was not in use. Call it only after the action's checks have
 # passed.  $1 = that folder, when a build has moved it (default ~/seerr/config). A folder given that
 # is gone or holds no data is left alone, and only the backup is named. Status 1 when the folder
-# cannot be renamed, or when ~/seerr/config holds data again afterwards.
+# cannot be renamed, or when ~/seerr/config holds data afterwards, renamed or not.
 _adopt_finish() {
     local source="${1:-$LEGACY_CONFIG_DIR}" target="$ADOPT_RENAME_TO" n=2 state=0 rc=0 found
     [[ -n "$target" ]] || return 0
@@ -2519,16 +2784,17 @@ _adopt_finish() {
         fi
         mkdir -p "$LEGACY_CONFIG_DIR/db" "$LEGACY_CONFIG_DIR/logs" ||
             _warn "Could not recreate the empty folders in $LEGACY_CONFIG_DIR"
-        # A build or a running program can have put files there since. They are not removed.
-        _data_state "$LEGACY_CONFIG_DIR"
-        case $? in
-            0)
-                _warn "There are settings or a database in $LEGACY_CONFIG_DIR again; they were left there"
-                rc=1
-                ;;
-            2) rc=1 ;;
-        esac
     fi
+    # A build or a running program can have put files there since the rename, and a caller that named
+    # a folder that is not there may have had the data here all along. Nothing is removed.
+    _data_state "$LEGACY_CONFIG_DIR"
+    case $? in
+        0)
+            _warn "There are settings or a database in $LEGACY_CONFIG_DIR; they were left there"
+            rc=1
+            ;;
+        2) rc=1 ;;
+    esac
     ADOPT_RENAME_TO=""
 
     if [[ "$ADOPT_RESULT" == "set-aside" ]]; then
@@ -2562,8 +2828,12 @@ _detect_ombi_port() {
 _stop_and_disable_ombi() {
     local ombi_port="$1"
     _step "Stopping and disabling Ombi to free port ${ombi_port}..."
-    # From here a rollback offers to turn Ombi on again
-    TXN_OMBI_STOPPED=1
+    # From here a rollback offers to turn Ombi on again, and one that fails says that this run turned
+    # it off. Only when it was on: an Ombi that was off already is not turned off by this run.
+    _ombi_state
+    if [[ "$OMBI_ENABLED" == "1" || "$OMBI_ACTIVE" == "1" ]]; then
+        TXN_OMBI_STOPPED=1
+    fi
     sudo box stop ombi 2>/dev/null || true
     sudo box disable ombi || _fail "'sudo box disable ombi' failed"
 
@@ -2778,30 +3048,53 @@ server.listen(LISTEN_PORT, '127.0.0.1', () => {
 EOF
 }
 
-# Set PORT, CONFIG_DIRECTORY and HOST in env.conf and keep every other line where it is. Each of the
-# three ends up on one line, where its first one was: later ones are removed, as they would win over
-# it. The file is replaced only once the new one is written, so a failure (status 1) leaves it alone.
-# A file with a line ending in a backslash is refused: systemd joins that line with the next one.
-# $1 = port, "" to leave PORT as it is  $2 = HOST address, "" to remove the line, @keep to leave it
-_env_conf_set() {
-    local port="$1" host="$2" file="$SEERR_DIR/env.conf" tmp key line i
-    local -a keys=(PORT CONFIG_DIRECTORY HOST) lines=() kept=()
-    local -A new=() last=() done_key=()
-
+# Status 1, with a message, when env.conf cannot be edited safely: it is not a readable file, or a
+# line ends in a backslash, which systemd joins with the next one. A missing file can be written.
+# Called before anything is stopped or changed.
+_env_conf_editable() {
+    local file="$SEERR_DIR/env.conf" i
+    local -a lines=()
     _path_state "$file"
     case $? in
-        0) { [[ -f "$file" ]] && mapfile -t lines < "$file"; } || return 1 ;;
-        1) lines=("# Specify on which port to listen") ;;
-        *) return 1 ;;
+        0)
+            if ! { [[ -f "$file" ]] && mapfile -t lines 2>/dev/null < "$file"; }; then
+                _warn "$file is not a file that can be read"
+                return 1
+            fi
+            ;;
+        1) return 0 ;;
+        *)
+            _warn "$file cannot be read"
+            return 1
+            ;;
     esac
-    # A line written after such a line would become part of its value, and removing or replacing one
-    # would change what the line after it means
     for ((i = 0; i < ${#lines[@]}; i++)); do
         if [[ "${lines[i]%$'\r'}" == *\\ ]]; then
             _warn "Line $((i + 1)) of $file ends in a backslash, which joins it to the next line. Remove the backslash and run this again."
             return 1
         fi
     done
+}
+
+# Set PORT, CONFIG_DIRECTORY and HOST in env.conf and keep every other line where it is. Each of the
+# three ends up on one line, where its first one was: later ones are removed, as they would win over
+# it. The file is replaced only once the new one is written, so a failure (status 1) leaves it alone.
+# A file _env_conf_editable refuses is left alone.
+# $1 = port, "" to leave PORT as it is  $2 = HOST address, "" to remove the line, @keep to leave it
+_env_conf_set() {
+    local port="$1" host="$2" file="$SEERR_DIR/env.conf" tmp key line i
+    local -a keys=(PORT CONFIG_DIRECTORY HOST) lines=() kept=()
+    local -A new=() last=() done_key=()
+
+    # A line written after a line ending in a backslash would become part of its value, and removing
+    # or replacing one would change what the line after it means
+    _env_conf_editable || return 1
+    _path_state "$file"
+    case $? in
+        0) { [[ -f "$file" ]] && mapfile -t lines < "$file"; } || return 1 ;;
+        1) lines=("# Specify on which port to listen") ;;
+        *) return 1 ;;
+    esac
     # The line in effect for each key, which is what "leave it as it is" means
     for line in ${lines[@]+"${lines[@]}"}; do
         for key in "${keys[@]}"; do
@@ -2891,138 +3184,22 @@ _wait_for_seerr() {
     return 1
 }
 
-_proxy_setup() {
-    local non_interactive="${1:-0}"
-    _load_nvm
-
-    local node_bin
-    node_bin="$(_installed_node_bin)"
-    if [[ -z "$node_bin" || ! -d "$SEERR_DIR" ]]; then
-        _fail "Node.js or $SEERR_DIR not found. Install Seerr first."
-    fi
-
-    local detected_port base_path proxy_port target_port
-    _load_ledger
-    base_path="$OMBI_BASE_PATH"
-
-    # "Configure Subpath Proxy" action: give the same Ombi warning and route setup as Install does
-    # before Ombi is touched. Skipped when the route exists and Ombi is already stopped.
-    if [[ "$non_interactive" -eq 0 ]]; then
-        if [[ ! -f "$INSTALL_DIR/.ombi.lock" ]] || pgrep -u "$(whoami)" -f 'Apps/Ombi/Ombi' >/dev/null 2>&1; then
-            _confirm_ombi_disable
-            _ensure_ombi_route
-        fi
-    fi
-
-    detected_port="$(_detect_ombi_port)"
-
-    if [[ ! -f "$INSTALL_DIR/.ombi.lock" && -z "$detected_port" ]]; then
-        _warn "$INSTALL_DIR/.ombi.lock not found — install Ombi first or re-run Install with the Ombi toggle enabled."
-    fi
-
-    if [[ "$non_interactive" -eq 1 && -n "$detected_port" ]]; then
-        proxy_port="$detected_port"
-    else
-        printf '\n  %b%s  Subpath Reverse Proxy Setup%b\n' "$C_ACCENT" "$G_DIAMOND" "$C_RESET"
-        _info "Subpath: ${base_path}"
-
-        if [[ -n "$detected_port" ]]; then
-            read -r -p "     Ombi proxy port [${detected_port}]: " proxy_port
-            proxy_port="${proxy_port:-$detected_port}"
-        else
-            read -r -p "     Ombi proxy port (e.g. 5054): " proxy_port
-        fi
-
-        if [[ -z "$proxy_port" || ! "$proxy_port" =~ ^[0-9]+$ ]] || ((proxy_port < 1024 || proxy_port > 65535)); then
-            _fail "Valid unprivileged numeric proxy port (1024-65535) is required."
-        fi
-    fi
-
-    if pgrep -u "$(whoami)" -f 'Apps/Ombi/Ombi' >/dev/null 2>&1; then
-        _stop_and_disable_ombi "$proxy_port"
-    fi
-
-    target_port=""
-    if [[ -f "$SEERR_DIR/env.conf" ]]; then
-        target_port="$(grep -E '^PORT=' "$SEERR_DIR/env.conf" | head -n1 | cut -d'=' -f2 | tr -d '[:space:]')"
-    fi
-    if [[ -z "$target_port" || "$target_port" == "$proxy_port" ]]; then
-        target_port="$(_port 10000 18000 "$proxy_port")" || _fail "Could not find an available port in 10000-18000"
-    fi
-
-    # Update env.conf only if port/host actually changed (avoids ~60s Seerr reboot on proxy-only updates)
-    local prev_env=""
-    [[ -f "$SEERR_DIR/env.conf" ]] && prev_env="$(cat "$SEERR_DIR/env.conf")"
-    _env_conf_set "$target_port" "127.0.0.1" || _fail "Could not update $SEERR_DIR/env.conf"
-    local need_seerr_restart=0
-    if [[ "$prev_env" != "$(cat "$SEERR_DIR/env.conf")" ]]; then
-        need_seerr_restart=1
-    fi
-
-    _write_proxy_script
-
-    mkdir -p "$SYSTEMD_DIR" || _fail "Could not create $SYSTEMD_DIR"
-    cat > "$SYSTEMD_DIR/seerr-proxy.service" << EOF
-[Unit]
-Description=Seerr Subpath Proxy
-After=seerr.service
-Wants=seerr.service
-
-[Service]
-Environment=PROXY_PORT=${proxy_port}
-Environment=TARGET_PORT=${target_port}
-Environment=BASE_PATH=${base_path}
-Type=exec
-Restart=on-failure
-ExecStart=${node_bin} ${SEERR_DIR}/proxy.mjs
-StandardOutput=append:${LOG_DIR}/seerr-proxy.log
-StandardError=append:${LOG_DIR}/seerr-proxy.log
-
-[Install]
-WantedBy=default.target
-EOF
-
-    systemctl --user daemon-reload || _fail "systemctl --user daemon-reload failed — is the systemd user session available?"
-
-    # Run from the "Configure Subpath Proxy" action: install/reinstall already wrote these while
-    # Seerr was stopped. Seerr is stopped, and started again, only when settings.json has to change.
-    if [[ "$non_interactive" -eq 0 ]]; then
-        _settings_apply 1 0 || _warn "Could not update trustProxy/applicationUrl in settings.json"
-    fi
-
-    if [[ $need_seerr_restart -eq 1 ]] || ! systemctl --user is-active --quiet seerr; then
-        systemctl --user restart seerr
-        sleep 2
-    fi
-    systemctl --user enable seerr-proxy >/dev/null 2>&1 || _warn "Could not enable seerr-proxy.service to start automatically"
-    systemctl --user restart seerr-proxy
-    sleep 1
-
-    _save_ledger "1" "$target_port" "127.0.0.1" "$proxy_port" "$base_path"
-
-    if systemctl --user is-active --quiet seerr-proxy; then
-        _ok "Subpath proxy active: 127.0.0.1:${proxy_port} -> 127.0.0.1:${target_port}"
-        _step "Waiting for Seerr to answer on 127.0.0.1:${target_port} (a start can take a minute)..."
-        if _wait_for_seerr; then
-            printf '\n  %b%s  Ready:%b %bhttps://%s%s%b\n\n' \
-                "$C_GREEN" "$G_CHECK" "$C_RESET" "$C_CYAN" "$(hostname -f)" "$base_path" "$C_RESET"
-        else
-            _warn "Seerr is not answering on 127.0.0.1:${target_port}, so ${base_path} shows a proxy error until it does"
-            _warn "Last lines of $LOG_DIR/seerr-runtime.log:"
-            tail -n 20 "$LOG_DIR/seerr-runtime.log" 2>/dev/null || true
-        fi
-    else
-        _warn "seerr-proxy failed to start. Last proxy log lines:"
-        tail -n 10 "$LOG_DIR/seerr-proxy.log" 2>/dev/null || true
-    fi
-}
-
 _disable_proxy_service() {
     if [[ -f "$SYSTEMD_DIR/seerr-proxy.service" ]] || systemctl --user is-active --quiet seerr-proxy 2>/dev/null; then
         _step "Disabling subpath proxy service..."
         systemctl --user disable --now seerr-proxy 2>/dev/null || true
-        rm -f "$SYSTEMD_DIR/seerr-proxy.service" "$SEERR_DIR/proxy.mjs"
-        systemctl --user daemon-reload
+        if ! _unit_is_stopped seerr-proxy; then
+            _warn "seerr-proxy.service could not be stopped"
+            return 1
+        fi
+        if ! rm -f "$SYSTEMD_DIR/seerr-proxy.service" "$SEERR_DIR/proxy.mjs"; then
+            _warn "Could not remove $SYSTEMD_DIR/seerr-proxy.service and $SEERR_DIR/proxy.mjs"
+            return 1
+        fi
+        if ! systemctl --user daemon-reload; then
+            _warn "systemctl --user daemon-reload failed: is the systemd user session available?"
+            return 1
+        fi
     fi
 }
 
@@ -3398,7 +3575,7 @@ _apply_base_settings() {
     _settings_valid "$settings_file" || return 1
 
     local tmp_json
-    tmp_json="$(mktemp "$CONFIG_DIR/settings.work.XXXXXX")" || return 1
+    tmp_json="$(mktemp "$CONFIG_DIR/${WORK_PREFIX}settings.XXXXXX")" || return 1
     if ! { _base_settings_filter "$use_proxy" "$login_defaults" "$settings_file" > "$tmp_json" &&
         _settings_write "$tmp_json"; }; then
         rm -f "$tmp_json"
@@ -3552,13 +3729,12 @@ _json_same() {
 # Print one line for each value that differs, secrets masked  $1 = old file  $2 = new file
 _settings_diff_report() {
     local report
-    report="$(jq -r -s '
+    report="$(jq -r -s "$JQ_PATH_NAME"'
         def leaf: if type == "object" or type == "array" then length == 0 else true end;
         def filled: if type == "object" or type == "array" then length > 0 else false end;
         def leaves: . as $doc | [paths | select(. as $p | $doc | getpath($p) | leaf)];
-        def name: reduce .[] as $s ("";
-            if ($s | type) == "number" then . + "[\($s)]" elif . == "" then $s else . + "." + $s end);
-        def secret: [.[] | strings | test("apiKey|token|password|secret"; "i")] | any;
+        def secret: [.[] | strings |
+            test("apikey|token|password|secret|authpass|webhookurl|botapi|authheader|private"; "i")] | any;
         def shown($hidden):
             if . == "" then "\"\""
             elif $hidden then (tostring | if length > 8 then "****" + .[-4:] else "****" end)
@@ -3576,17 +3752,18 @@ _settings_diff_report() {
         # A container that gained or lost its content is reported by what is inside it
         select((($was | filled) or ($is | filled)) | not) |
         select($in_old[$id] != $in_new[$id] or $was != $is) |
-        "\($p | name): \(if $in_old[$id] then ($was | shown($hidden)) else "(not set)" end) \u2192 \(if $in_new[$id] then ($is | shown($hidden)) else "(not set)" end)"
+        "\($p | path_name): \(if $in_old[$id] then ($was | shown($hidden)) else "(not set)" end) \u2192 \(if $in_new[$id] then ($is | shown($hidden)) else "(not set)" end)"
         ' "$1" "$2")" || return 1
     printf '%s\n' "${report:-nothing to change}"
 }
 
-# Replace settings.json with the given file. The new file is written beside it first, so that
-# settings.json is never left half written. Status 1 leaves it untouched.
+# Replace settings.json with the given file. The new file is written beside it first, under a name
+# of this script's own, so that settings.json is never left half written. Status 1 leaves it
+# untouched.
 _settings_write() {
     local file="$CONFIG_DIR/settings.json" tmp
     [[ ! -d "$file" ]] || return 1
-    tmp="$(mktemp "$file.XXXXXX")" || return 1
+    tmp="$(mktemp "$CONFIG_DIR/${WORK_PREFIX}settings.XXXXXX")" || return 1
     if ! { cat "$1" > "$tmp" && _settings_valid "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$file"; }; then
         rm -f "$tmp"
         return 1
@@ -3629,7 +3806,7 @@ _settings_apply() {
         compute=1
     fi
 
-    if ! work="$(mktemp "$CONFIG_DIR/settings.work.XXXXXX")"; then
+    if ! work="$(mktemp "$CONFIG_DIR/${WORK_PREFIX}settings.XXXXXX")"; then
         _warn "Could not make a working copy of settings.json, so it was left unchanged"
         return 1
     fi
@@ -3662,6 +3839,8 @@ _settings_apply() {
             if ! systemctl --user stop seerr; then
                 rm -f "$work"
                 _warn "Could not stop Seerr, so settings.json was left unchanged"
+                # The stop may have taken effect all the same
+                systemctl --user start seerr || _warn "Could not start Seerr again. Check $LOG_DIR/seerr-runtime.log"
                 return 1
             fi
             stopped=1
@@ -3717,7 +3896,8 @@ _settings_apply() {
 
 # Link Radarr or Sonarr in a working copy of settings.json, from its config.xml. An entry for this
 # app (same API key, else its port at a local address) keeps the user's values: its connection is
-# replaced only when the stored one does not answer and the local one does. A new entry is added
+# replaced only when the stored one does not answer and the local one does. Either way the options it
+# lacks are filled in the same write, except the active* keys. A new entry is added
 # only when the app answers, and only then are a profile and a folder chosen. Status 1 when the copy
 # could not be edited.
 # $1 = radarr|sonarr  $2 = config.xml  $3 = the working copy
@@ -3849,15 +4029,17 @@ _configure_arr_app() {
            elif $app == "sonarr" then {activeDirectory: $dir, activeAnimeDirectory: $dir}
            else {activeDirectory: $dir} end)) as $defaults |
         (.[$app] // []) as $list |
+        # What the entry lacks; what it has wins. $defaults holds no active* key for an existing entry
+        def filled: [$list | keys[] as $k | select($k != $i) | $list[$k]] as $rest |
+          ($defaults + {id: ($rest | next_id), isDefault: ($rest | no_default)}) * .;
         if $mode == "add" then
           .[$app] = $list + [{id: ($list | next_id)} + $conn + $defaults + {isDefault: ($list | no_default)}]
         elif $mode == "repair" then
-          # The connection and nothing else. An empty URL base has to remove the old one, not keep it
-          .[$app][$i] |= ((. * $conn) | if $base == "" then del(.baseUrl) else . end)
+          # The connection goes on top. An empty URL base has to remove the old one, not keep it
+          .[$app][$i] |= ((filled * $conn) | if $base == "" then del(.baseUrl) else . end)
         else
-          [$list | keys[] as $k | select($k != $i) | $list[$k]] as $rest |
           # The link works, so nothing about its connection is added either
-          .[$app][$i] |= (($defaults + {id: ($rest | next_id), isDefault: ($rest | no_default)}) * .)
+          .[$app][$i] |= filled
         end
         ' "$settings_file")" || return 1
 
@@ -3882,28 +4064,6 @@ _configure_arr_app() {
             fi
             ;;
     esac
-}
-
-_apply_auto_config() {
-    local use_proxy="${1:-0}"
-    local restart_seerr="${2:-0}"
-
-    if [[ ! -d "$SEERR_DIR/dist" ]]; then
-        _fail "Seerr build ($SEERR_DIR/dist) not found. Install Seerr first."
-    fi
-
-    _settings_apply "$use_proxy" 1 || _fail "Failed to update settings.json"
-    chmod 600 "$CONFIG_DIR/settings.json" 2>/dev/null || true
-
-    if [[ "$restart_seerr" -eq 1 && "$SETTINGS_CHANGED" -eq 1 ]]; then
-        # A Seerr that _settings_apply stopped is running again. Start one that was not.
-        systemctl --user start seerr
-        if _wait_for_seerr; then
-            _ok "Seerr restarted with auto-configured settings"
-        else
-            _warn "Seerr is not answering after the restart — check $LOG_DIR/seerr-runtime.log"
-        fi
-    fi
 }
 
 # --- Checks ----------------------------------------------------------------
@@ -4005,13 +4165,29 @@ _chk_data_home() {
 }
 
 # The folder Seerr uses, as detected. Before a carry-over that can be the one inside the app folder.
+# Status 1 when seerr.service names a folder that cannot be read: no other folder stands in for it.
 _chk_data_dir() {
+    [[ "$DET_DATA_KIND" != "other" || -n "$DET_DATA_DIR" ]] || return 1
     printf '%s\n' "${DET_DATA_DIR:-$CONFIG_DIR}"
 }
 
+# Print the fix for settings or a database that is damaged or gone: "Restore Backup", which the menu
+# only offers when there is a backup, else what works without one.  $1 = what works without one
+_chk_fix_restore() {
+    if [[ -z "$1" || -n "$(_backup_list)" ]]; then
+        printf 'run "Restore Backup"\n'
+    else
+        printf 'there is no backup to restore: %s\n' "$1"
+    fi
+}
+
 _chk_settings() {
-    local dir file state=problem detail why="Seerr keeps its whole setup in this file."
-    dir="$(_chk_data_dir)"
+    local dir file state=problem detail why="Seerr keeps its whole setup in this file." without=""
+    if ! dir="$(_chk_data_dir)"; then
+        _chk_add settings seerr unknown 1 "the data folder could not be read" "$why" \
+            'check how seerr.service sets CONFIG_DIRECTORY'
+        return
+    fi
     file="$dir/settings.json"
     _path_state "$file"
     case $? in
@@ -4020,6 +4196,7 @@ _chk_settings() {
                 state=pass detail="valid" why=""
             else
                 detail="empty, unreadable or not a JSON object"
+                without='run "Reinstall / Update", which names the error and offers settings.old.json when that file is valid'
             fi
             ;;
         1)
@@ -4029,19 +4206,28 @@ _chk_settings() {
                 state=na detail="not set up yet" why=""
             else
                 detail="missing"
+                without="restart Seerr (systemctl --user restart seerr), which writes a new settings.json, then set Seerr up again in the browser"
             fi
             ;;
-        *) detail="cannot be read" ;;
+        *)
+            detail="cannot be read"
+            without="make $file readable, then open Status / Help again"
+            ;;
     esac
-    _chk_add settings seerr "$state" 1 "$detail" "$why" 'run "Restore Backup"'
+    _chk_add settings seerr "$state" 1 "$detail" "$why" "$(_chk_fix_restore "$without")"
 }
 
 _chk_database() {
-    local file state=problem detail why="Users and requests are kept in the database."
-    file="$(_chk_data_dir)/db/db.sqlite3"
+    local dir="" file state=problem detail why="Users and requests are kept in the database." without=""
+    local fresh="restart Seerr (systemctl --user restart seerr), which makes a new, empty database"
     if [[ "$(_env_conf_get DB_TYPE)" == "postgres" ]]; then
         state=na detail="Seerr uses PostgreSQL" why=""
+    elif ! dir="$(_chk_data_dir)"; then
+        _chk_add database seerr unknown 1 "the data folder could not be read" "$why" \
+            'check how seerr.service sets CONFIG_DIRECTORY'
+        return
     else
+        file="$dir/db/db.sqlite3"
         _path_state "$file"
         case $? in
             0)
@@ -4049,13 +4235,20 @@ _chk_database() {
                     state=pass detail="present" why=""
                 else
                     detail="empty or not a file"
+                    without="move $file out of the way, then $fresh"
                 fi
                 ;;
-            1) detail="missing" ;;
-            *) detail="cannot be read" ;;
+            1)
+                detail="missing"
+                without="$fresh"
+                ;;
+            *)
+                detail="cannot be read"
+                without="make $file readable, then open Status / Help again"
+                ;;
         esac
     fi
-    _chk_add database seerr "$state" 1 "$detail" "$why" 'run "Restore Backup"'
+    _chk_add database seerr "$state" 1 "$detail" "$why" "$(_chk_fix_restore "$without")"
 }
 
 _chk_env_conf() {
@@ -4125,7 +4318,7 @@ _chk_answers() {
 # one that was set up and no longer is. Only Seerr's own yes or no counts; anything else is asked
 # once more and then left unknown, as an error reply says nothing about the setup.
 _chk_initialized() {
-    local state=unknown detail why="" url attempt
+    local state=unknown detail why="" fix='run "Restore Backup"' url attempt
     HTTP_CODE=000 HTTP_BODY=""
     if [[ "$DET_PORT" =~ ^[0-9]+$ ]]; then
         url="$(_seerr_url)/api/v1/settings/public"
@@ -4142,9 +4335,14 @@ _chk_initialized() {
             fi
         done
     fi
-    [[ "$state" != "unknown" ]] || detail="no usable answer (HTTP $HTTP_CODE)"
     [[ "$state" == "pass" ]] || why="An install that was set up before and no longer is has lost its settings."
-    _chk_add initialized seerr "$state" 1 "$detail" "$why" 'run "Restore Backup"'
+    if [[ "$state" == "unknown" ]]; then
+        # Nothing was read, so nothing says that settings were lost
+        detail="no usable answer (HTTP $HTTP_CODE)"
+        why="Seerr gave no usable answer, so its setup state could not be read."
+        fix='start Seerr if it is not running (systemctl --user start seerr), then open Status / Help again'
+    fi
+    _chk_add initialized seerr "$state" 1 "$detail" "$why" "$fix"
 }
 
 _chk_linger() {
@@ -4161,17 +4359,20 @@ _chk_linger() {
 _chk_node() {
     local state=na detail="the Node version is not checked" why="" node range version=""
     if declare -F _semver_satisfies > /dev/null; then
-        node="$(_installed_node_bin)" && version="$("$node" -v 2>/dev/null)"
-        range="$(jq -r '.engines.node // empty' "$SEERR_DIR/package.json" 2>/dev/null)"
-        if [[ -z "$version" || -z "$range" ]]; then
-            detail="the Node version or the one the release asks for cannot be read"
+        if ! { node="$(_installed_node_bin)" && version="$("$node" -v 2>/dev/null)" && [[ -n "$version" ]]; }; then
+            state=unknown detail="the installed Node cannot be run"
         else
-            _semver_satisfies "$version" "$range"
-            case $? in
-                0) state=pass detail="$version fits $range" ;;
-                1) state=problem detail="$version does not fit $range" why="This release is not made for that Node." ;;
-                *) state=unknown detail="cannot compare $version with $range" ;;
-            esac
+            range="$(jq -r '.engines.node // empty' "$SEERR_DIR/package.json" 2>/dev/null)"
+            if [[ -z "$range" ]]; then
+                detail="the Node version the release asks for cannot be read"
+            else
+                _semver_satisfies "$version" "$range"
+                case $? in
+                    0) state=pass detail="$version fits $range" ;;
+                    1) state=problem detail="$version does not fit $range" why="This release is not made for that Node." ;;
+                    *) state=unknown detail="cannot compare $version with $range" ;;
+                esac
+            fi
         fi
     fi
     _chk_add node seerr "$state" 0 "$detail" "$why" 'run "Reinstall / Update"'
@@ -4192,7 +4393,8 @@ _chk_sqlite() {
 }
 
 # Say who listens on a port. PORT_HOLDER_STATE is free, ours (this script's proxy), other, hidden
-# (another account's process, which ss does not show) or unknown. PORT_HOLDER_NAME is the name ss
+# (another account's process, which ss does not show) or unknown. With listeners on several addresses
+# other comes before ours, and ours before hidden. PORT_HOLDER_NAME is the name ss
 # printed, empty when none. The proxy is known by its process id: ss prints the main thread's name,
 # which differs between Node versions.  $1 = port
 _port_holder() {
@@ -4225,19 +4427,20 @@ _port_holder() {
 
     if [[ -n "$other" ]]; then
         PORT_HOLDER_STATE=other PORT_HOLDER_NAME="$other"
-    elif [[ "$hidden" -eq 1 ]]; then
-        PORT_HOLDER_STATE=hidden
     elif [[ -n "$ours" ]]; then
         PORT_HOLDER_STATE=ours PORT_HOLDER_NAME="$ours"
+    elif [[ "$hidden" -eq 1 ]]; then
+        PORT_HOLDER_STATE=hidden
     else
         PORT_HOLDER_STATE=free
     fi
 }
 
-# Print the name of the process listening on a port, nothing when none is shown  $1 = port
-_port_owner() {
+# True when nothing listens on the port. A listener that cannot be named counts as one, and so does
+# a list of ports that cannot be read.  $1 = port
+_port_free() {
     _port_holder "$1"
-    [[ -z "$PORT_HOLDER_NAME" ]] || printf '%s\n' "$PORT_HOLDER_NAME"
+    [[ "$PORT_HOLDER_STATE" == "free" ]]
 }
 
 _ombi_running() {
@@ -4406,7 +4609,10 @@ _chk_port_owner() {
 }
 
 _chk_trust_proxy() {
-    if jq -e '.network.trustProxy == true' "$CONFIG_DIR/settings.json" > /dev/null 2>&1; then
+    local dir
+    if ! dir="$(_chk_data_dir)"; then
+        _chk_add trust_proxy proxy unknown 0 "the data folder could not be read" "" 'run "Configure Subpath Proxy"'
+    elif jq -e '.network.trustProxy == true' "$dir/settings.json" > /dev/null 2>&1; then
         _chk_add trust_proxy proxy pass 0 "on" "" 'run "Configure Subpath Proxy"'
     else
         _chk_add trust_proxy proxy problem 0 "network.trustProxy is not on" \
@@ -4462,11 +4668,18 @@ _chk_public_url() {
 }
 
 _chk_no_proxy_leftover() {
-    local detail="" file="$CONFIG_DIR/settings.json" present
-    _path_state "$file"
-    present=$?
+    local detail="" dir="" file present=1
+    if dir="$(_chk_data_dir)"; then
+        file="$dir/settings.json"
+        _path_state "$file"
+        present=$?
+    fi
     if [[ -f "$SYSTEMD_DIR/seerr-proxy.service" ]]; then
         detail="seerr-proxy.service is still there"
+    elif [[ -z "$dir" ]]; then
+        _chk_add no_proxy_leftover proxy unknown 0 "the data folder could not be read" \
+            "Whether it still has the proxy settings cannot be told." 'run "Reinstall / Update"'
+        return
     elif [[ "$present" -eq 2 ]] || { [[ "$present" -eq 0 ]] && ! _settings_valid "$file"; }; then
         _chk_add no_proxy_leftover proxy unknown 0 "settings.json could not be read" \
             "Whether it still has the proxy settings cannot be told." 'run "Reinstall / Update"'
@@ -4596,48 +4809,104 @@ WantedBy=default.target
 EOF
 }
 
+# Write seerr.service and env.conf, then enable and restart Seerr. It does not wait for Seerr to
+# answer: the caller does, and decides what a Seerr that stays silent means. Status 1, with a
+# message, when a step fails.
+# $1 = port, picked when empty  $2 = HOST address, "" for every interface  $3 = a port not to pick
 _service() {
-    local port="${1:-}"
-    local host="${2:-}"
-    local exclude_port="${3:-}"
+    local port="${1:-}" host="${2:-}" exclude_port="${3:-}" node_bin
 
-    mkdir -p "$SYSTEMD_DIR" "$INSTALL_DIR" "$CONFIG_DIR" || _fail "Could not create the service/config directories"
+    if ! mkdir -p "$SYSTEMD_DIR" "$INSTALL_DIR" "$CONFIG_DIR"; then
+        _warn "Could not create the service and config folders"
+        return 1
+    fi
     chmod 700 "$CONFIG_DIR" 2>/dev/null || true
 
-    local node_bin
     node_bin="${SEERR_NODE_BIN:-$(_installed_node_bin)}"
-    [[ -n "$node_bin" ]] || _fail "Node.js not found. Install Seerr first."
-
-    _write_seerr_unit "$node_bin" || _fail "Could not write $SYSTEMD_DIR/seerr.service"
-
-    if [[ -z "$port" ]]; then
-        port="$(_port 10000 18000 "$exclude_port")" || _fail "Could not find an available port in 10000-18000"
+    if [[ -z "$node_bin" ]]; then
+        _warn "Node.js was not found"
+        return 1
+    fi
+    if ! _write_seerr_unit "$node_bin"; then
+        _warn "Could not write $SYSTEMD_DIR/seerr.service"
+        return 1
+    fi
+    if [[ -z "$port" ]] && ! port="$(_port 10000 18000 "$exclude_port")"; then
+        _warn "Could not find an available port in 10000-18000"
+        return 1
+    fi
+    if ! _env_conf_set "$port" "$host"; then
+        _warn "Could not update $SEERR_DIR/env.conf"
+        return 1
     fi
 
-    _env_conf_set "$port" "$host" || _fail "Could not update $SEERR_DIR/env.conf"
-
     _step "Starting Seerr systemd service..."
-    systemctl --user daemon-reload || _fail "systemctl --user daemon-reload failed — is the systemd user session available?"
+    # Before the start: systemd would run the unit it read earlier
+    if ! systemctl --user daemon-reload; then
+        _warn "systemctl --user daemon-reload failed: is the systemd user session available?"
+        return 1
+    fi
     systemctl --user enable seerr >/dev/null 2>&1 || _warn "Could not enable seerr.service to start automatically"
-    systemctl --user restart seerr
+    # A unit that crashed over and over is refused a start until this. It fails for a unit that did not.
+    systemctl --user reset-failed seerr.service 2>/dev/null
+    if ! systemctl --user restart seerr; then
+        _warn "seerr.service could not be started"
+        return 1
+    fi
     touch "$INSTALL_DIR/.seerr.lock"
-    LAST_SEERR_PORT="$port"
-    LAST_SEERR_HOST="$host"
+}
 
-    _step "Waiting for Seerr to answer on ${host:-127.0.0.1}:${port} (a start can take a minute)..."
-    if _wait_for_seerr; then
-        if [[ "$host" != "127.0.0.1" ]]; then
-            _ok "Seerr is running"
-            printf '\n  %b%s  Ready:%b %bhttp://%s:%s%b\n\n' \
-                "$C_GREEN" "$G_CHECK" "$C_RESET" "$C_CYAN" "${host:-$(hostname -f)}" "$port" "$C_RESET"
-        else
-            _ok "Seerr backend running on http://${host}:${port}"
-        fi
-        _check_linger
+# Print where Seerr is reached  $1 = proxy mode (0|1)
+_print_ready() {
+    local use_proxy="${1:-0}" address host
+    if [[ "$use_proxy" -eq 1 ]]; then
+        address="https://$(hostname -f)${OMBI_BASE_PATH}"
     else
-        _warn "Seerr did not start answering on ${host:-127.0.0.1}:${port}. Last runtime log lines:"
-        tail -n 20 "$LOG_DIR/seerr-runtime.log" 2>/dev/null || true
-        exit 1
+        host="$(_env_conf_get HOST)"
+        address="http://${host:-$(hostname -f)}:$(_env_conf_get PORT)"
+    fi
+    printf '\n  %b%s  Ready:%b %b%s%b\n\n' "$C_GREEN" "$G_CHECK" "$C_RESET" "$C_CYAN" "$address" "$C_RESET"
+}
+
+# Write proxy.mjs and seerr-proxy.service and have systemd read them. Nothing is asked and nothing
+# is started. Status 1, with a message, when a step fails.
+# $1 = the port the proxy listens on (Ombi's)  $2 = Seerr's port  $3 = the node to run it with
+_proxy_write() {
+    local proxy_port="$1" target_port="$2" node_bin="$3"
+    if [[ ! "$proxy_port" =~ ^[0-9]+$ || ! "$target_port" =~ ^[0-9]+$ || -z "$node_bin" ]]; then
+        _warn "The proxy needs its port, Seerr's port and Node.js: one of them is not known"
+        return 1
+    fi
+    if ! { _write_proxy_script && [[ -s "$SEERR_DIR/proxy.mjs" ]]; }; then
+        _warn "Could not write $SEERR_DIR/proxy.mjs"
+        return 1
+    fi
+    if ! { mkdir -p "$SYSTEMD_DIR" && cat > "$SYSTEMD_DIR/seerr-proxy.service"; } << EOF
+[Unit]
+Description=Seerr Subpath Proxy
+After=seerr.service
+Wants=seerr.service
+
+[Service]
+Environment=PROXY_PORT=${proxy_port}
+Environment=TARGET_PORT=${target_port}
+Environment=BASE_PATH=${OMBI_BASE_PATH}
+Type=exec
+Restart=on-failure
+ExecStart=${node_bin} ${SEERR_DIR}/proxy.mjs
+StandardOutput=append:${LOG_DIR}/seerr-proxy.log
+StandardError=append:${LOG_DIR}/seerr-proxy.log
+
+[Install]
+WantedBy=default.target
+EOF
+    then
+        _warn "Could not write $SYSTEMD_DIR/seerr-proxy.service"
+        return 1
+    fi
+    if ! systemctl --user daemon-reload; then
+        _warn "systemctl --user daemon-reload failed: is the systemd user session available?"
+        return 1
     fi
 }
 
@@ -4671,10 +4940,8 @@ _confirm_ombi_disable() {
         "${C_TEXT}automatically stop and disable Ombi (it will show as${C_RESET}" \
         "${C_TEXT}disabled in your Swizzin panel while Seerr uses it).${C_RESET}"
     echo ""
-    local confirm_ombi=""
-    read -r -n 1 -p "  Accept that Ombi will be disabled and proceed? [y/N]: " confirm_ombi
-    echo ""
-    if [[ ! "$confirm_ombi" =~ ^[yY]$ ]]; then
+    # One whole line, and never without a terminal
+    if ! _confirm "Accept that Ombi will be disabled and proceed?"; then
         _warn "Aborted. Ombi was not modified."
         exit 1
     fi
@@ -4685,114 +4952,594 @@ _confirm_uninstall() {
     echo ""
     _draw_card "$C_RED" "$C_RED" "${G_WARN}  UNINSTALL SEERR" \
         "${C_TEXT}This removes Seerr together with its settings and database:${C_RESET}" \
-        "${C_MUTED}${G_BULLET} ~/seerr + ~/.config/seerr + systemd units + lock/runtime logs${C_RESET}"
+        "${C_MUTED}${G_BULLET} ~/seerr + ~/.config/seerr + systemd units + lock/runtime logs${C_RESET}" \
+        "${C_TEXT}A backup is kept in ~/.config/seerr-backups${C_RESET}" \
+        "${C_TEXT}An older app folder that holds settings or a database, and the${C_RESET}" \
+        "${C_TEXT}folders that earlier runs left, are kept and named afterwards.${C_RESET}"
     echo ""
-    local confirm_remove=""
-    read -r -n 1 -p "  Uninstall Seerr and delete its settings? [y/N]: " confirm_remove
-    echo ""
-    [[ "$confirm_remove" =~ ^[yY]$ ]]
+    _confirm "Uninstall Seerr and delete its settings?"
 }
 
-_reinstall() {
-    local requested_proxy="${1:-}"
-    local requested_auto="${2:-}"
-    local preserved_port=""
-    local preserved_host=""
-    local use_proxy=0
-    local auto_apps=0
-    local current_tag=""
-    local latest_tag=""
+# --- Install and Reinstall / Update -----------------------------------------
+# An existing install is changed between _txn_begin and _txn_commit: its data is backed up, data kept
+# in the app folder is carried to ~/.config/seerr before the build replaces that folder, and a new
+# version that does not start is undone together with its database. A first install has nothing to
+# go back to, so it only takes the lock.
 
-    _recover_interrupted_install
+# Set by _action_pick_port
+ACTION_PORT=""
 
-    if [[ -f "$SEERR_DIR/committag.json" ]]; then
-        current_tag="$(jq -r '.commitTag // empty' "$SEERR_DIR/committag.json" 2>/dev/null || true)"
-    fi
-    _resolve_latest_tag || true
-    latest_tag="$LATEST_RELEASE_TAG"
+# Before anything is changed: a settings.json that is not valid would only be found by the new
+# version, after the build. The error is shown, and a valid settings.old.json beside it is offered in
+# its place: _settings_apply then starts from that file, once the broken one is in the backup. With
+# no file to use the action ends here, and names only the ways out that work: Restore Backup is
+# refused while Seerr keeps its data in the app folder. Needs _detect. Sets SETTINGS_USE_OLD.
+_settings_precheck() {
+    local dir="$DET_DATA_DIR" file error="" way_out=""
+    SETTINGS_USE_OLD=0
+    [[ -n "$dir" ]] || return 0
+    file="$dir/settings.json"
+    # Seerr makes a missing one itself
+    [[ -e "$file" || -L "$file" ]] || return 0
+    ! _settings_valid "$file" || return 0
 
-    _load_ledger
-    if [[ -n "$LEDGER_USE_OMBI_PROXY" ]]; then
-        use_proxy="$LEDGER_USE_OMBI_PROXY"
-        preserved_port="$LEDGER_SEERR_PORT"
-        preserved_host="$LEDGER_SEERR_HOST"
+    if [[ ! -s "$file" ]]; then
+        error="the file is empty or cannot be read"
     else
-        if [[ -f "$SEERR_DIR/env.conf" ]]; then
-            preserved_port="$(grep -E '^PORT=' "$SEERR_DIR/env.conf" | head -n 1 | cut -d'=' -f2 | tr -d '[:space:]')"
-            preserved_host="$(grep -E '^HOST=' "$SEERR_DIR/env.conf" | head -n 1 | cut -d'=' -f2 | tr -d '[:space:]')"
+        # jq names the place of an error, never a value
+        error="$(jq . "$file" 2>&1 > /dev/null)"
+        error="${error%%$'\n'*}"
+        error="${error:-it does not hold a JSON object}"
+    fi
+    _warn "$file is not valid, so Seerr cannot read its settings: $error"
+    if _settings_valid "$dir/settings.old.json"; then
+        _info "$dir/settings.old.json is valid. It can be older than the settings you had."
+        if _confirm "Use settings.old.json instead?"; then
+            SETTINGS_USE_OLD=1
+            _info "The broken settings.json is kept in the backup this action takes."
+            return 0
         fi
-        if [[ -f "$SYSTEMD_DIR/seerr-proxy.service" ]]; then
-            use_proxy=1
+        way_out=", or run this again at a terminal and accept $dir/settings.old.json in its place"
+    fi
+    if [[ "$DET_DATA_KIND" != "legacy" && -n "$(_backup_list)" ]]; then
+        way_out+=', or use "Restore Backup" to bring back an earlier one'
+    fi
+    _fail "settings.json is not valid. Repair ${file} by hand${way_out}, then run this again. Nothing was changed."
+}
+
+# Serving Seerr at the Ombi route turns Ombi off, which needs a yes. Without a terminal there is
+# nobody to give it, so nothing is asked and the action ends.
+_action_confirm_ombi() {
+    _can_ask ||
+        _fail "Serving Seerr at ${OMBI_BASE_PATH} stops and disables Ombi, which has to be accepted at a terminal. Run this script directly in one (./seerr.sh) to accept it. Nothing was changed."
+    _confirm_ombi_disable
+}
+
+# Set ACTION_PORT to the port Seerr will listen on: the one it has, unless that is not a port, is the
+# proxy's own or is taken. Seerr is stopped by now, so a port it held itself is free. When the
+# listening ports cannot be read, nothing says that the port is taken: it is kept, and that is said.
+# Status 1 when no port can be found.  $1 = the proxy's port, "" without the proxy
+_action_pick_port() {
+    local avoid="$1" port="$DET_PORT"
+    ACTION_PORT=""
+    if [[ "$port" =~ ^[0-9]+$ && "$port" != "$avoid" ]]; then
+        if _port_free "$port"; then
+            ACTION_PORT="$port"
+            return 0
+        fi
+        if [[ "$PORT_HOLDER_STATE" == "unknown" ]]; then
+            ACTION_PORT="$port"
+            _warn "Whether port $port is free could not be checked, as the listening ports could not be read. Seerr keeps port $port"
+            return 0
         fi
     fi
-    if [[ -n "$LEDGER_AUTO_CONFIG_APPS" ]]; then
-        auto_apps="$LEDGER_AUTO_CONFIG_APPS"
+    ACTION_PORT="$(_port 10000 18000 "$avoid")" || return 1
+    if [[ "$port" =~ ^[0-9]+$ && "$port" == "$avoid" ]]; then
+        _warn "Port $port is the one the proxy listens on, so Seerr moves to port $ACTION_PORT"
+    elif [[ "$port" =~ ^[0-9]+$ ]]; then
+        _warn "Port $port is not free${PORT_HOLDER_NAME:+: $PORT_HOLDER_NAME holds it}, so Seerr moves to port $ACTION_PORT"
     fi
-    if [[ -n "$requested_auto" ]]; then
-        auto_apps="$requested_auto"
-    fi
-    AUTO_CONFIG_APPS="$auto_apps"
+}
 
-    local mode_changed=0
-    if [[ -n "$requested_proxy" && "$requested_proxy" != "$use_proxy" ]]; then
-        use_proxy="$requested_proxy"
-        mode_changed=1
+# A release ships no env.conf, so the one in the app folder that the build moved aside is copied into
+# the new one: the lines the user added stay. Status 1 when it cannot be copied.
+_action_carry_env_conf() {
+    local old="$SEERR_PREVIOUS_DIR/env.conf" new="$SEERR_DIR/env.conf"
+    [[ -f "$old" && ! -e "$new" && ! -L "$new" ]] || return 0
+    cp -p "$old" "$new" && cmp -s "$old" "$new"
+}
+
+# What follows a build: settings.json, the service, the proxy and the ledger. A step that fails ends
+# the action, which undoes the change when one is in progress.
+# $1 = proxy mode (0|1)  $2 = link the apps (0|1)  $3 = Seerr's port  $4 = HOST address, "" for every
+# interface  $5 = the proxy's port  $6 = 1 when every interface was chosen, not fallen back to
+_action_configure() {
+    local use_proxy="$1" auto_apps="$2" port="$3" host="$4" proxy_port="$5" listen_all="$6" base_path=""
+
+    # The unit first: a settings.json that has to be made is made by the Node the unit names, which
+    # has to be the one this release needs
+    _write_seerr_unit "$SEERR_NODE_BIN" || _fail "Could not write $SYSTEMD_DIR/seerr.service"
+    _settings_apply "$use_proxy" "$auto_apps" || _fail "settings.json could not be brought up to date"
+    _service "$port" "$host" || _fail "The Seerr service could not be set up and started"
+
+    if [[ "$use_proxy" -eq 1 ]]; then
+        base_path="$OMBI_BASE_PATH"
+        _step "Writing proxy.mjs and seerr-proxy.service..."
+        _proxy_write "$proxy_port" "$port" "$SEERR_NODE_BIN" || _fail "The subpath proxy could not be set up"
+        systemctl --user enable seerr-proxy > /dev/null 2>&1 ||
+            _warn "Could not enable seerr-proxy.service to start automatically"
+        systemctl --user reset-failed seerr-proxy.service 2>/dev/null
+        systemctl --user restart seerr-proxy || _fail "seerr-proxy.service could not be started"
+    else
+        proxy_port=""
+        _disable_proxy_service || _fail "The subpath proxy could not be turned off"
+    fi
+    _save_ledger "$use_proxy" "$port" "$host" "$proxy_port" "$base_path" "$auto_apps" "$listen_all" ||
+        _fail "Could not write $LEDGER_FILE"
+}
+
+# The EXIT trap as it was before _install_watch_ombi added to it
+INSTALL_EXIT_TRAP=""
+
+# A first install has no rollback to say that Ombi was left off. So from here until
+# _install_unwatch_ombi, whatever ends the run (a step that fails, an interrupt) first says so, with
+# the commands that turn Ombi on again, when this run has turned it off by then.
+_install_watch_ombi() {
+    local -a words=()
+    INSTALL_EXIT_TRAP="$(trap -p EXIT)"
+    # trap -p prints: trap -- '<commands>' EXIT, quoted for the shell to read back
+    [[ -z "$INSTALL_EXIT_TRAP" ]] || eval "words=(${INSTALL_EXIT_TRAP#trap -- })"
+    # shellcheck disable=SC2064 # the commands as they are now are wanted: they are run after the note
+    trap "_txn_ombi_left_off; ${words[0]:-}" EXIT
+}
+
+# The install is in place, behind the proxy that Ombi made way for: the EXIT trap is as it was again
+_install_unwatch_ombi() {
+    if [[ -n "$INSTALL_EXIT_TRAP" ]]; then
+        eval "$INSTALL_EXIT_TRAP"
+    else
+        trap - EXIT
+    fi
+    INSTALL_EXIT_TRAP=""
+}
+
+# Install where nothing is installed. There is nothing to back up and nothing to go back to, so a
+# step that fails ends the run. Needs _txn_prepare, which takes the lock.
+# $1 = proxy mode (0|1)  $2 = link the apps (0|1)
+_install_first() {
+    local use_proxy="$1" auto_apps="$2" host="" proxy_port=""
+
+    # Ask and check before anything is touched
+    _env_conf_editable || _fail "$SEERR_DIR/env.conf cannot be edited. Nothing was changed."
+    if [[ "$use_proxy" -eq 1 ]]; then
+        _action_confirm_ombi
+    else
+        echo ""
+        _step "Installing Seerr standalone (direct URL:port, no Ombi/proxy steps)..."
     fi
 
-    if [[ $mode_changed -eq 0 && -n "$current_tag" && -n "$latest_tag" ]]; then
-        _info "Installed: ${current_tag}  |  Latest release: ${latest_tag}"
-        if [[ "$current_tag" == "$latest_tag" ]]; then
-            local force_reinstall=""
-            read -r -n 1 -p "  Already on latest release (${latest_tag}). Reinstall anyway? [y/N]: " force_reinstall
-            echo ""
-            if [[ ! "$force_reinstall" =~ ^[yY]$ ]]; then
+    # Prepare: a failure here has changed nothing
+    _release_fetch
+    _deps
+    if [[ "$use_proxy" -eq 1 ]]; then
+        _resolve_subnet_ip > /dev/null 2>&1 # not used behind the proxy, only recorded in the ledger
+        host="127.0.0.1"
+    else
+        _resolve_subnet_ip
+        [[ -n "$SUBNET_IP" ]] || _warn "Seerr will listen on all interfaces"
+        host="$SUBNET_IP"
+    fi
+
+    # The build removes ~/seerr.previous: one that holds data is kept under another name
+    _txn_clear_previous || _fail "Could not clear the way for a new build. Nothing was changed."
+    # Only now, with everything downloaded, is Ombi turned off
+    if [[ "$use_proxy" -eq 1 ]]; then
+        _install_watch_ombi
+        _ensure_ombi_route
+        proxy_port="$(_detect_ombi_port)"
+        [[ "$proxy_port" =~ ^[0-9]+$ ]] || _fail "Could not read Ombi's port from $INSTALL_DIR/.ombi.lock"
+    fi
+    # Nothing is installed, but a unit left behind may still run
+    systemctl --user stop seerr-proxy.service seerr.service 2>/dev/null
+    _seerr_build
+    _action_carry_env_conf || _fail "Could not copy env.conf into the new build"
+    _action_pick_port "$proxy_port" || _fail "Could not find an available port in 10000-18000"
+    _action_configure "$use_proxy" "$auto_apps" "$ACTION_PORT" "$host" "$proxy_port" 0
+    [[ "$use_proxy" -ne 1 ]] || _install_unwatch_ombi
+    _txn_remove_previous
+
+    _step "Waiting for Seerr to answer on ${host:-127.0.0.1}:${ACTION_PORT} (a start can take a minute)..."
+    if ! _wait_for_seerr; then
+        _warn "Seerr did not start answering on ${host:-127.0.0.1}:${ACTION_PORT}. Last runtime log lines:"
+        tail -n 20 "$LOG_DIR/seerr-runtime.log" 2>/dev/null
+        _lock_release
+        return 1
+    fi
+    if [[ "$use_proxy" -eq 1 ]]; then
+        # The same check as after an update: an answer through the proxy. A proxy unit that runs is
+        # not yet an address that leads to Seerr.
+        _chk_reset
+        _chk_proxy_answers
+        if [[ "$(_chk_state proxy_answers)" != "pass" ]]; then
+            _warn "Seerr does not answer at ${OMBI_BASE_PATH} through the proxy, so that address is not ready. Last proxy log lines:"
+            tail -n 10 "$LOG_DIR/seerr-proxy.log" 2>/dev/null
+            _lock_release
+            return 1
+        fi
+    fi
+    _ok "Seerr is running"
+    _print_ready "$use_proxy"
+    _check_linger
+    _lock_release
+}
+
+# Install Seerr. An install that is already there keeps its settings and database: it is updated.
+# $1 = proxy mode (0|1)  $2 = link the apps (0|1)
+_action_install() {
+    local use_proxy="${1:-0}" auto_apps="${2:-0}"
+    _detect
+    if [[ "$DET_INSTALLED" -eq 0 ]]; then
+        # The lock, what a killed run left behind, and data kept where this script does not manage it
+        _txn_prepare install "$use_proxy"
+    fi
+    # Also when the recovery of a killed run has just brought an install back
+    if [[ "$DET_INSTALLED" -eq 1 ]]; then
+        _info "An existing Seerr install was found. Its settings and database are kept."
+        _action_update "$use_proxy" "$auto_apps" 1
+        return
+    fi
+    _install_first "$use_proxy" "$auto_apps"
+}
+
+# Build the latest release in place of the installed one, as a change that is undone when the new
+# version does not start. Data in the app folder is carried to ~/.config/seerr first, as the build
+# replaces that folder. The port is kept unless it is taken.
+# $1 = proxy mode to end in (0|1)  $2 = link the apps (0|1)  $3 = 1 to build without asking when the
+# latest release is the one installed
+_action_update() {
+    local use_proxy="${1:-0}" auto_apps="${2:-0}" force="${3:-0}" host="" proxy_port="" listen_all=0
+
+    _txn_prepare update "$use_proxy"
+    TXN_OMBI_TURNING_OFF=0
+    if [[ "$DET_INSTALLED" -eq 0 ]]; then
+        _info "No Seerr install was found, so this is a first install."
+        _install_first "$use_proxy" "$auto_apps"
+        return
+    fi
+
+    # Ask and check, before anything is touched. Data waiting in the app folder and a change of mode
+    # are reasons to go on whatever the version.
+    if [[ "$force" -ne 1 && "$DET_MODE" == "$use_proxy" && "$DET_LEGACY_HAS_DATA" -ne 1 ]]; then
+        # No answer means no question: the download step says so when the release cannot be found
+        _resolve_latest_tag
+        if [[ -n "$DET_VERSION" && -n "$LATEST_RELEASE_TAG" ]]; then
+            _info "Installed: ${DET_VERSION}  |  Latest release: ${LATEST_RELEASE_TAG}"
+            if [[ "$DET_VERSION" == "$LATEST_RELEASE_TAG" ]] &&
+                ! _confirm "Already on latest release (${LATEST_RELEASE_TAG}). Reinstall anyway?"; then
                 _info "Skipping reinstall."
+                _lock_release
                 return 0
             fi
         fi
     fi
-
-    local ombi_port=""
-    if [[ "$use_proxy" -eq 1 ]]; then
-        if [[ $mode_changed -eq 1 ]]; then
-            _confirm_ombi_disable
-        fi
-        _ensure_ombi_route
-        ombi_port="$(_detect_ombi_port)"
-        if [[ -n "$ombi_port" && "$preserved_port" == "$ombi_port" ]]; then
-            preserved_port=""
-        fi
-        preserved_host="127.0.0.1"
-        _resolve_subnet_ip >/dev/null 2>&1 # not used in proxy mode, only recorded in the ledger
-    else
-        _resolve_subnet_ip
-        if [[ -z "$SUBNET_IP" ]]; then
-            _warn "Seerr will listen on all interfaces"
-        fi
-        preserved_host="$SUBNET_IP"
+    # Serving Seerr at the Ombi route turns Ombi off. That is asked when the install moves behind the
+    # proxy, and whenever Ombi itself is enabled or running, whatever mode is recorded: an
+    # install.conf that an earlier install left can say "behind the proxy" of an install that is not.
+    if [[ "$use_proxy" -eq 1 ]] &&
+        [[ "$DET_MODE" -ne 1 || "$TXN_OMBI_WAS_ENABLED" == "1" || "$TXN_OMBI_WAS_RUNNING" == "1" ]]; then
+        _action_confirm_ombi
     fi
+    _settings_precheck
+    _env_conf_editable || _fail "$SEERR_DIR/env.conf cannot be edited. Nothing was changed."
 
+    # Prepare: a failure here leaves Seerr running
     _release_fetch
     _deps
-    systemctl --user stop seerr-proxy.service seerr.service 2>/dev/null || true
-    _seerr_build
-    if [[ "$auto_apps" -eq 1 ]]; then
-        _apply_auto_config "$use_proxy" 0
-    else
-        _apply_base_settings "$use_proxy" 0 || _fail "Failed to update proxy settings in settings.json"
-    fi
-    _service "$preserved_port" "$preserved_host" "$ombi_port"
-
     if [[ "$use_proxy" -eq 1 ]]; then
-        _step "Repairing proxy.mjs and seerr-proxy.service..."
-        _proxy_setup 1
+        _resolve_subnet_ip > /dev/null 2>&1 # not used behind the proxy, only recorded in the ledger
     else
-        _disable_proxy_service
-        _save_ledger "0" "$LAST_SEERR_PORT" "$LAST_SEERR_HOST" "" "" "$auto_apps"
+        _resolve_subnet_ip
+    fi
+
+    # Stop and back up. From here a failure or an interrupt undoes everything. Undoing a build has to
+    # know whether there was an app folder to put back: afterwards there is one either way.
+    TXN_APP_BEFORE=0
+    [[ ! -e "$SEERR_DIR" && ! -L "$SEERR_DIR" ]] || TXN_APP_BEFORE=1
+    _txn_begin full 1
+    if [[ "$use_proxy" -eq 1 ]]; then
+        # Recorded before Ombi is touched: a run that is killed cannot say afterwards that it turned
+        # Ombi off, and the next run then says how to turn it on again
+        TXN_OMBI_TURNING_OFF=1
+        _marker_write changing || _fail "Could not record the change in $MARKER_FILE"
+        _ensure_ombi_route
+        proxy_port="$(_detect_ombi_port)"
+        [[ "$proxy_port" =~ ^[0-9]+$ ]] || _fail "Could not read Ombi's port from $INSTALL_DIR/.ombi.lock"
+    fi
+
+    # Before the build, which moves ~/seerr, and the data in it, aside
+    _adopt_legacy "$use_proxy" "$SEERR_NODE_BIN" ||
+        _fail "The data in $LEGACY_CONFIG_DIR could not be carried over to $CONFIG_DIR"
+    if [[ "$use_proxy" -eq 1 ]]; then
+        # Also for an install that listened on every interface: the proxy connects to this address
+        host="127.0.0.1"
+    else
+        _load_ledger
+        if [[ "$LEDGER_LISTEN_ALL" == "1" || "$ADOPT_LISTEN_ALL" == "1" ]]; then
+            listen_all=1
+        else
+            host="$SUBNET_IP"
+            [[ -n "$host" ]] || _warn "Seerr will listen on all interfaces"
+        fi
+    fi
+
+    _seerr_build
+    _action_carry_env_conf || _fail "Could not copy env.conf into the new build"
+    _action_pick_port "$proxy_port" || _fail "Could not find an available port in 10000-18000"
+    _action_configure "$use_proxy" "$auto_apps" "$ACTION_PORT" "$host" "$proxy_port" "$listen_all"
+
+    # Keeps the change, or undoes it and ends the run
+    _txn_commit
+    _ok "Seerr is running"
+    # A proxy that did not answer before the update either is no reason to undo it, and no reason to
+    # call an address ready that leads nowhere
+    if [[ "$use_proxy" -eq 1 && "$(_chk_state proxy_answers)" != "pass" ]]; then
+        _warn "Seerr does not answer at ${OMBI_BASE_PATH} through the proxy. What is wrong, and its fix, is listed above."
+        return 1
+    fi
+    _print_ready "$use_proxy"
+}
+
+# --- Configure Subpath Proxy and Auto-Configure Apps -------------------------
+# Both change an install without building it, each as one change between _txn_begin and _txn_commit:
+# what they rewrite is backed up first, data kept in the app folder is carried to ~/.config/seerr, and
+# a change that leaves Seerr worse is undone.
+
+# Set by _action_ask_proxy_port
+ACTION_PROXY_PORT=""
+
+# True when the text is a port an ordinary user may listen on
+_action_port_valid() {
+    [[ "$1" =~ ^[1-9][0-9]{3,4}$ ]] && ((10#$1 >= 1024 && 10#$1 <= 65535))
+}
+
+# Set ACTION_PROXY_PORT to the port the proxy listens on, which is Ombi's: the host's web server
+# sends the route there. It is read from what the host recorded. At a terminal it can be changed, and
+# Enter keeps it; without one nothing is asked. With no usable port the action ends. Called before
+# anything is changed.
+_action_ask_proxy_port() {
+    local detected
+    ACTION_PROXY_PORT=""
+    detected="$(_detect_ombi_port)"
+    _action_port_valid "$detected" || detected=""
+    if _can_ask; then
+        printf '\n  %b%s  Subpath Reverse Proxy Setup%b\n' "$C_ACCENT" "$G_DIAMOND" "$C_RESET"
+        _info "Subpath: ${OMBI_BASE_PATH}"
+        if [[ -n "$detected" ]]; then
+            printf '     Ombi proxy port [%s]: ' "$detected"
+        else
+            printf '     Ombi proxy port (e.g. 5054): '
+        fi
+        _read_answer || _fail "No proxy port was given. Nothing was changed."
+        ACTION_PROXY_PORT="${ANSWER:-$detected}"
+    elif [[ -n "$detected" ]]; then
+        ACTION_PROXY_PORT="$detected"
+    else
+        _fail "Ombi's port could not be read from $INSTALL_DIR/.ombi.lock. Run this at a terminal to enter it. Nothing was changed."
+    fi
+    _action_port_valid "$ACTION_PROXY_PORT" ||
+        _fail "Valid unprivileged numeric proxy port (1024-65535) is required. Nothing was changed."
+}
+
+# Turn Ombi off, as the proxy takes its port, making the host's route for it first when there is
+# none. Then make sure that it is off: box can report success for a service that stays on. A failure
+# ends the action, which undoes the change.  $1 = the proxy's port, "" while there is no route
+_action_ombi_off() {
+    if [[ ! -f "$INSTALL_DIR/.ombi.lock" ]]; then
+        _ensure_ombi_route
+    else
+        _stop_and_disable_ombi "$1"
+    fi
+    _ombi_state
+    if [[ "$OMBI_ENABLED" == "1" || "$OMBI_ACTIVE" == "1" ]]; then
+        _fail "Ombi is still enabled or running after it was turned off. Disable it in your Swizzin panel, then run this again."
     fi
 }
 
+# Serve Seerr at the Ombi route: env.conf, settings.json, the proxy and its unit, as one change that
+# is undone when it leaves Seerr worse. An install made by the original script is taken over without
+# a build: its data is carried to ~/.config/seerr first. Ombi is turned off only after a yes at a
+# terminal, and only once nothing that is asked or checked can still end the action. Seerr is
+# restarted only when what it reads at its start has changed. Status 1 when Seerr does not answer
+# through the proxy afterwards.
+_action_proxy() {
+    local node_bin="" proxy_port="" target_port="" has_route=1 ombi_off=0 env_before="" restart=0
+
+    _txn_prepare proxy 1
+    [[ -d "$SEERR_DIR/dist" ]] || _fail "Seerr is not built ($SEERR_DIR/dist is missing). Install Seerr first."
+    node_bin="$(_installed_node_bin)"
+    [[ -n "$node_bin" ]] ||
+        _fail "Node.js was not found. Run \"Reinstall / Update\", which installs it. Nothing was changed."
+
+    # Ask and check, before anything is touched
+    _env_conf_editable || _fail "$SEERR_DIR/env.conf cannot be edited. Nothing was changed."
+    [[ -f "$INSTALL_DIR/.ombi.lock" ]] || has_route=0
+    # Whatever mode is recorded: Ombi can have been turned on again since
+    if [[ "$has_route" -eq 0 ]] || _ombi_is_back; then
+        ombi_off=1
+        _action_confirm_ombi
+    fi
+    # Without a route there is no port to ask about yet: making the route names it
+    if [[ "$has_route" -eq 1 ]]; then
+        _action_ask_proxy_port
+        proxy_port="$ACTION_PROXY_PORT"
+    fi
+    _settings_precheck
+    [[ ! -f "$SEERR_DIR/env.conf" ]] || env_before="$(cksum < "$SEERR_DIR/env.conf")"
+
+    # Back up. From here a failure or an interrupt undoes everything. Data in the app folder makes
+    # the backup a full one, for which Seerr is stopped.
+    _txn_begin settings 0
+    if [[ "$ombi_off" -eq 1 ]]; then
+        _action_ombi_off "$proxy_port"
+        if [[ "$has_route" -eq 0 ]]; then
+            proxy_port="$(_detect_ombi_port)"
+            _action_port_valid "$proxy_port" || _fail "Could not read Ombi's port from $INSTALL_DIR/.ombi.lock"
+        fi
+    fi
+
+    _adopt_legacy 1 "$node_bin" ||
+        _fail "The data in $LEGACY_CONFIG_DIR could not be carried over to $CONFIG_DIR"
+    # Seerr keeps its port, unless it has none or has the one the proxy listens on
+    target_port="$(_env_conf_get PORT)"
+    if [[ ! "$target_port" =~ ^[0-9]+$ || "$target_port" == "$proxy_port" ]]; then
+        target_port="$(_port 10000 18000 "$proxy_port")" || _fail "Could not find an available port in 10000-18000"
+    fi
+    # The proxy connects to this address, also for an install that listened on every interface
+    _env_conf_set "$target_port" 127.0.0.1 || _fail "Could not update $SEERR_DIR/env.conf"
+    [[ -f "$SEERR_DIR/env.conf" && "$(cksum < "$SEERR_DIR/env.conf")" == "$env_before" ]] || restart=1
+
+    # Seerr reads env.conf only when it starts, so a new one takes a restart. It is stopped here and
+    # started below, once: _settings_apply would stop and start a running Seerr for its own write,
+    # only for it to be restarted again.
+    if [[ "$restart" -eq 1 ]] && ! _seerr_is_stopped; then
+        _step "Stopping Seerr, which moves to 127.0.0.1:${target_port}..."
+        systemctl --user stop seerr 2>/dev/null
+        _seerr_is_stopped || _fail "Seerr could not be stopped"
+    fi
+    # Before Seerr is started: it reads settings.json at its start and writes it itself
+    _settings_apply 1 0 || _fail "settings.json could not be brought up to date"
+    _step "Writing proxy.mjs and seerr-proxy.service..."
+    _proxy_write "$proxy_port" "$target_port" "$node_bin" || _fail "The subpath proxy could not be set up"
+    _save_ledger 1 "$target_port" 127.0.0.1 "$proxy_port" "$OMBI_BASE_PATH"
+    _load_ledger
+    [[ "$LEDGER_USE_OMBI_PROXY" == "1" && "$LEDGER_SEERR_PORT" == "$target_port" ]] ||
+        _fail "Could not record the proxy setup in $LEDGER_FILE"
+
+    # Down when it was stopped above or for a full backup, or was not running before
+    if ! systemctl --user is-active --quiet seerr; then
+        _step "Starting Seerr..."
+        # A unit that crashed over and over is refused a start until this. It fails for a unit that did not.
+        systemctl --user reset-failed seerr.service 2>/dev/null
+        systemctl --user restart seerr || _fail "seerr.service could not be started"
+    fi
+    systemctl --user enable seerr-proxy > /dev/null 2>&1 ||
+        _warn "Could not enable seerr-proxy.service to start automatically"
+    systemctl --user reset-failed seerr-proxy.service 2>/dev/null
+    systemctl --user restart seerr-proxy || _fail "seerr-proxy.service could not be started"
+
+    # Keeps the change, or undoes it and ends the run
+    _txn_commit
+    _ok "Subpath proxy: 127.0.0.1:${proxy_port} -> 127.0.0.1:${target_port}"
+    # A proxy that did not answer before either is no reason to undo the change, and no reason to call
+    # an address ready that leads nowhere
+    if [[ "$(_chk_state proxy_answers)" != "pass" ]]; then
+        _warn "Seerr does not answer at ${OMBI_BASE_PATH} through the proxy. What is wrong, and its fix, is listed above."
+        return 1
+    fi
+    _print_ready 1
+}
+
+# Work out on a copy whether _settings_apply would change settings.json, changing nothing. Fills
+# AUTO_NOTES. Status 0 when it would not, 1 when it would and 2 when that could not be worked out.
+# $1 = proxy mode (0|1)  $2 = link the apps (0|1)
+_action_settings_same() {
+    local file="$CONFIG_DIR/settings.json" work rc=1
+    # Beside settings.json: the copy holds the same API keys, and is as private there
+    work="$(mktemp "$CONFIG_DIR/.seerr-work.XXXXXX")" || return 2
+    if ! _auto_config_compute "$1" "$2" "$file" "$work"; then
+        rc=2
+    elif _json_same "$file" "$work"; then
+        rc=0
+    fi
+    rm -f "$work" || _warn "Could not remove $work, which can hold API keys"
+    return "$rc"
+}
+
+# Link Radarr, Sonarr and Tautulli in settings.json by the rules of _settings_apply, as one change
+# that is undone when it leaves Seerr worse. When nothing would change it says so, takes no backup
+# and stops nothing. Data in the app folder that Seerr uses is carried to ~/.config/seerr first, as
+# that is where the settings are written. The mode is the one the install is in.
+_action_auto_config() {
+    local mode node_bin="" same=1 proxy_port="" base_path="" listen_all=""
+
+    _detect
+    _txn_prepare auto-config "$DET_MODE"
+    # A recovery on the way can have changed the mode
+    TXN_MODE="$DET_MODE"
+    mode="$DET_MODE"
+    [[ -d "$SEERR_DIR/dist" ]] || _fail "Seerr is not built ($SEERR_DIR/dist is missing). Install Seerr first."
+    node_bin="$(_installed_node_bin)"
+
+    # Ask and check, before anything is touched
+    _settings_precheck
+    if [[ "$DET_DATA_KIND" == "legacy" ]]; then
+        # Seerr reads its settings from the app folder. Without any there, nothing can be linked, and
+        # a file written to ~/.config/seerr would not be read.
+        [[ "$DET_LEGACY_HAS_DATA" -eq 1 ]] ||
+            _fail "Seerr keeps its data in $LEGACY_CONFIG_DIR and has no settings there yet. Run \"Reinstall / Update\" first, which moves it to $CONFIG_DIR. Nothing was changed."
+        # The data is carried over, which needs these two
+        [[ -n "$node_bin" ]] ||
+            _fail "Node.js was not found. Run \"Reinstall / Update\", which installs it. Nothing was changed."
+        _env_conf_editable || _fail "$SEERR_DIR/env.conf cannot be edited. Nothing was changed."
+    elif [[ "$SETTINGS_USE_OLD" -ne 1 && -e "$CONFIG_DIR/settings.json" ]]; then
+        _action_settings_same "$mode" 1
+        same=$?
+        if [[ "$same" -eq 2 ]]; then
+            _fail "The new settings could not be worked out from $CONFIG_DIR/settings.json. Nothing was changed."
+        elif [[ "$same" -eq 0 ]]; then
+            _settings_notes
+            _info "nothing to change"
+            _lock_release
+            return 0
+        fi
+    fi
+
+    # Back up. From here a failure or an interrupt undoes everything. Data in the app folder makes
+    # the backup a full one, for which Seerr and the proxy are stopped.
+    _txn_begin settings 0
+    _adopt_legacy "$mode" "$node_bin" ||
+        _fail "The data in $LEGACY_CONFIG_DIR could not be carried over to $CONFIG_DIR"
+    # A running Seerr is stopped for the write and started again by this
+    _settings_apply "$mode" 1 || _fail "settings.json could not be brought up to date"
+    if [[ "$ADOPT_RESULT" == "carried" ]]; then
+        # An install of the original script listens on every interface: recorded, so that an update
+        # keeps it so. Anything else about listening stays as it is recorded.
+        [[ "$ADOPT_LISTEN_ALL" != "1" ]] || listen_all=1
+        if [[ "$mode" -eq 1 ]]; then
+            proxy_port="$(_detect_ombi_port)"
+            base_path="$OMBI_BASE_PATH"
+        fi
+        _save_ledger "$mode" "$(_env_conf_get PORT)" "$(_env_conf_get HOST)" "$proxy_port" "$base_path" \
+            "${AUTO_CONFIG_APPS:-0}" "$listen_all"
+        [[ -s "$LEDGER_FILE" ]] || _fail "Could not write $LEDGER_FILE"
+        # The carry-over wrote seerr.service anew
+        systemctl --user daemon-reload ||
+            _fail "systemctl --user daemon-reload failed: is the systemd user session available?"
+    fi
+
+    # Started when a full backup stopped it or its own start after the write failed, and when it was
+    # down before and what it reads at its start has changed. A Seerr that was down and has nothing
+    # new to read is left as it was.
+    if ! systemctl --user is-active --quiet seerr &&
+        [[ "$TXN_SEERR_WAS_ACTIVE" == "1" || "$SETTINGS_CHANGED" -eq 1 || "$ADOPT_RESULT" == "carried" ]]; then
+        _step "Starting Seerr..."
+        # A unit that crashed over and over is refused a start until this. It fails for a unit that did not.
+        systemctl --user reset-failed seerr.service 2>/dev/null
+        systemctl --user start seerr || _fail "seerr.service could not be started"
+    fi
+    if [[ "$TXN_PROXY_WAS_ACTIVE" == "1" ]] && ! systemctl --user is-active --quiet seerr-proxy; then
+        systemctl --user reset-failed seerr-proxy.service 2>/dev/null
+        systemctl --user start seerr-proxy || _fail "seerr-proxy.service could not be started"
+    fi
+
+    # Keeps the change, or undoes it and ends the run
+    _txn_commit
+    [[ "$(_chk_state service)" != "pass" ]] || _ok "Seerr is running"
+}
+
 _remove() {
+    # Every path removed here is under HOME
+    [[ -n "$HOME" && "$HOME" != "/" ]] || _fail "HOME does not name a home folder, so nothing was removed."
     _step "Stopping and disabling Seerr services..."
     systemctl --user disable --now seerr-proxy 2>/dev/null || true
     systemctl --user disable --now seerr 2>/dev/null || true
@@ -4824,30 +5571,54 @@ _remove() {
 }
 
 _clean_start() {
-    local purge_ombi="${1:-0}"
+    local purge_ombi="${1:-0}" dir question
+    local -a found=() backups=() folders=() leftovers=()
+    [[ -n "$HOME" && "$HOME" != "/" ]] || _fail "HOME does not name a home folder, so nothing was removed."
+
+    # What earlier runs left beside the app goes too: each folder can hold a database and API keys.
+    # The card names every one, and only those it named are removed.
+    [[ ! -e "$SEERR_PREVIOUS_DIR" && ! -L "$SEERR_PREVIOUS_DIR" ]] ||
+        folders+=("${C_MUTED}${G_BULLET} ~/seerr.previous (an older app folder)${C_RESET}")
+    _leftovers_find
+    for dir in ${LEFTOVER_DIRS[@]+"${LEFTOVER_DIRS[@]}"}; do
+        leftovers+=("$dir")
+        folders+=("${C_MUTED}${G_BULLET} $(_leftover_describe "$dir")${C_RESET}")
+    done
+
+    # The backups go too, so the card names every one of them
+    while IFS= read -r dir; do
+        [[ -z "$dir" ]] || found+=("${C_MUTED}${G_BULLET} $(_backup_describe "$dir")${C_RESET}")
+    done < <(_backup_list)
+    while IFS= read -r dir; do
+        [[ -z "$dir" ]] || found+=("${C_MUTED}${G_BULLET} files set aside by a recovery: ${dir##*/}${C_RESET}")
+    done < <(_replaced_dirs)
+    ((${#found[@]} == 0)) || backups=("${C_TEXT}These backups are removed as well:${C_RESET}" "${found[@]}")
+
     echo ""
     if [[ "$purge_ombi" -eq 1 ]]; then
         _draw_card "$C_RED" "$C_RED" "${G_WARN}  CLEAN START — PURGE OMBI & SEERR" \
             "${C_TEXT}This will completely remove BOTH Ombi AND Seerr:${C_RESET}" \
             "${C_MUTED}${G_BULLET} sudo box remove ombi + ~/Apps/Ombi + ~/.config/ombi${C_RESET}" \
-            "${C_MUTED}${G_BULLET} ~/seerr + ~/.config/seerr + systemd units + locks/logs${C_RESET}"
-        echo ""
-        local confirm_clean=""
-        read -r -n 1 -p "  Purge both Ombi and Seerr permanently? [y/N]: " confirm_clean
+            "${C_MUTED}${G_BULLET} ~/seerr + ~/.config/seerr + systemd units + locks/logs${C_RESET}" \
+            ${folders[@]+"${folders[@]}"} \
+            ${backups[@]+"${backups[@]}"}
+        question="Purge both Ombi and Seerr permanently?"
     else
         _draw_card "$C_RED" "$C_RED" "${G_WARN}  CLEAN START — PURGE SEERR" \
             "${C_TEXT}This will completely purge all Seerr files & logs (Ombi untouched):${C_RESET}" \
-            "${C_MUTED}${G_BULLET} ~/seerr + ~/.config/seerr + systemd units + locks/logs${C_RESET}"
-        echo ""
-        local confirm_clean=""
-        read -r -n 1 -p "  Purge all Seerr files and logs permanently? [y/N]: " confirm_clean
+            "${C_MUTED}${G_BULLET} ~/seerr + ~/.config/seerr + systemd units + locks/logs${C_RESET}" \
+            ${folders[@]+"${folders[@]}"} \
+            ${backups[@]+"${backups[@]}"}
+        question="Purge all Seerr files and logs permanently?"
     fi
     echo ""
-    if [[ ! "$confirm_clean" =~ ^[yY]$ ]]; then
+    if ! _confirm "$question"; then
         _info "Aborted. Nothing was removed."
         return 0
     fi
     echo ""
+    # A change running in another copy depends on the backups this removes
+    _action_lock
 
     if [[ "$purge_ombi" -eq 1 ]]; then
         _step "Running 'sudo box remove ombi'..."
@@ -4876,7 +5647,15 @@ _clean_start() {
     fi
 
     _remove
+    for dir in ${leftovers[@]+"${leftovers[@]}"}; do
+        _leftover_remove "$dir"
+    done
     rm -f "$LOG_DIR/seerr.log" "$LOG_DIR/seerr.log.1" 2>/dev/null || true
+    # The lock goes with it
+    if [[ "$BACKUP_ROOT" == "$HOME/.config/seerr-backups" ]]; then
+        rm -rf "$BACKUP_ROOT" 2>/dev/null || true
+    fi
+    [[ ! -e "$BACKUP_ROOT" ]] || _warn "Could not remove $BACKUP_ROOT, which can hold API keys"
     if [[ "$purge_ombi" -eq 1 ]]; then
         _ok "Clean start complete: both Ombi and Seerr have been purged"
     else
@@ -4903,6 +5682,520 @@ _status_summary() {
     else
         STATUS_PROXY="${C_MUTED}${G_RING} Inactive${C_RESET}"
     fi
+}
+
+# --- Status / Help ---------------------------------------------------------
+# Only reads: it takes no lock, leaves an unfinished change alone and starts or stops nothing.
+
+# Print the folders of files that a recovery set aside, oldest first. They are not backups.
+_replaced_dirs() {
+    local dir
+    for dir in "$BACKUP_ROOT"/replaced-*; do
+        [[ ! -d "$dir" || -L "$dir" ]] || printf '%s\n' "$dir"
+    done | sort -V
+}
+
+# Print what Status / Help calls a check  $1 = id
+_status_label() {
+    case "$1" in
+        app) printf 'App' ;;
+        data_home) printf 'Data folder' ;;
+        settings) printf 'Settings' ;;
+        database) printf 'Database' ;;
+        env_conf) printf 'env.conf' ;;
+        service) printf 'Service' ;;
+        answers) printf 'Answering' ;;
+        initialized) printf 'Setup' ;;
+        linger) printf 'Lingering' ;;
+        node) printf 'Node.js' ;;
+        sqlite) printf 'sqlite3' ;;
+        ombi_route) printf 'Ombi route' ;;
+        ombi_stopped) printf 'Ombi' ;;
+        proxy_service) printf 'Proxy service' ;;
+        proxy_config) printf 'Proxy settings' ;;
+        port_owner) printf 'Proxy port' ;;
+        trust_proxy) printf 'Trust proxy' ;;
+        proxy_answers) printf 'Through the proxy' ;;
+        public_url) printf 'Public address' ;;
+        no_proxy_leftover) printf 'Proxy leftovers' ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+# Print one line per check, the proxy's under a heading of their own in proxy mode. A problem and an
+# unknown also get their reason and fix.
+_status_print_checks() {
+    local i color mark headed=0
+    printf '  %bSEERR%b\n' "$C_BOLD" "$C_RESET"
+    for ((i = 0; i < ${#CHK_ID[@]}; i++)); do
+        if [[ "$CHK_MODE" -eq 1 && "${CHK_GROUP[i]}" == "proxy" && "$headed" -eq 0 ]]; then
+            printf '\n  %bSUBPATH PROXY%b\n' "$C_BOLD" "$C_RESET"
+            headed=1
+        fi
+        case "${CHK_STATE[i]}" in
+            pass) color="$C_GREEN" mark="$G_CHECK" ;;
+            problem) color="$C_RED" mark="$G_CROSS" ;;
+            unknown) color="$C_AMBER" mark="?" ;;
+            *) color="$C_MUTED" mark="-" ;;
+        esac
+        printf '  %b%s%b  %-20s %s\n' "$color" "$mark" "$C_RESET" "$(_status_label "${CHK_ID[i]}")" "${CHK_DETAIL[i]}"
+        [[ "${CHK_STATE[i]}" == "problem" || "${CHK_STATE[i]}" == "unknown" ]] || continue
+        [[ -z "${CHK_WHY[i]}" ]] || printf '       Why:  %s\n' "${CHK_WHY[i]}"
+        [[ -z "${CHK_FIX[i]}" ]] || printf '       Fix:  %s\n' "${CHK_FIX[i]}"
+    done
+}
+
+# What to do about the results: where to start and every fix once, or where Seerr is
+_status_print_guidance() {
+    local i n=0 first="" critical="" fixes="" fix host
+    for ((i = 0; i < ${#CHK_ID[@]}; i++)); do
+        [[ "${CHK_STATE[i]}" == "problem" ]] || continue
+        n=$((n + 1))
+        first="${first:-${CHK_FIX[i]}}"
+        [[ "${CHK_CRITICAL[i]}" != "1" ]] || critical="${critical:-${CHK_FIX[i]}}"
+        _has_line "$fixes" "${CHK_FIX[i]}" || fixes+="${CHK_FIX[i]}"$'\n'
+    done
+    host="$(hostname -f 2>/dev/null)" || host=""
+
+    if ((n > 0)); then
+        printf '\n  %s problem(s) found. Start with: %s\n' "$n" "${critical:-$first}"
+        while IFS= read -r fix; do
+            [[ -z "$fix" ]] || printf '     - %s\n' "$fix"
+        done <<< "$fixes"
+    elif [[ "$CHK_MODE" -eq 1 ]]; then
+        printf '\n  Seerr: https://%s%s\n' "$host" "$OMBI_BASE_PATH"
+        printf '  %s\n' "If your browser still shows a proxy error, clear its cache and cookies for this site or try a private window. Browsers keep pages from Ombi and from the moments Seerr was still starting."
+    fi
+
+    if [[ "$(_chk_state proxy_answers)" == "pass" && "$(_chk_state public_url)" == "problem" ]]; then
+        printf '\n  %s\n' "Seerr and its proxy work on this machine, but the public address does not reach them. That route belongs to the host's web server, and this script cannot repair it. Contact your host's support and give them: https://${host}${OMBI_BASE_PATH} should lead to port $(_detect_ombi_port)."
+    fi
+}
+
+# What is shown with or without an install: an unfinished change, set-aside files, logs and backups
+_status_print_notes() {
+    local aside newest
+    printf '\n'
+    [[ ! -f "$MARKER_FILE" ]] ||
+        _warn "An earlier change was not finished. The next action you run deals with it first."
+    aside="$(_replaced_dirs | tail -n 1)"
+    [[ -z "$aside" ]] || printf '  Files set aside by an earlier recovery are kept in %s\n' "$aside"
+    printf '  Logs: ~/.logs/seerr.log, ~/.logs/seerr-runtime.log, ~/.logs/seerr-proxy.log\n'
+    newest="$(_backup_list | head -n 1)"
+    printf '  Newest backup: %s\n' "${newest:-none}"
+}
+
+# Run every check and explain the result
+_action_status() {
+    _detect
+    printf '\n'
+    # Data that cannot be read can look like none, so that is left to the checks
+    if [[ "$DET_INSTALLED" -ne 1 && -z "$DET_UNREADABLE" ]]; then
+        _info 'Seerr is not installed. Run "Install Seerr" to install it.'
+    else
+        _resolve_latest_tag || true
+        _run_checks "$DET_MODE" full
+        _status_print_checks
+        _status_print_guidance
+    fi
+    _status_print_notes
+}
+
+# Status 0 when the menu should point to Status / Help: a quick check is a problem or an earlier
+# change was not finished. It makes no network request and prints nothing. Sets the DET_* facts.
+_status_quick_problem() {
+    local i
+    _detect > /dev/null 2>&1
+    [[ ! -f "$MARKER_FILE" ]] || return 0
+    _run_checks "$DET_MODE" quick > /dev/null 2>&1
+    for ((i = 0; i < ${#CHK_ID[@]}; i++)); do
+        [[ "${CHK_STATE[i]}" != "problem" ]] || return 0
+    done
+    return 1
+}
+
+# --- Restore Backup and Uninstall -------------------------------------------
+
+# Take the lock for an action, or end it
+_action_lock() {
+    _lock_acquire
+    case $? in
+        0) ;;
+        2) _fail "The lock file $LOCK_FILE could not be created: check that $BACKUP_ROOT can be written to and is on a filesystem with hard links. Nothing was changed." ;;
+        *) _fail "Another copy of seerr.sh is changing this install. Try again when it has finished." ;;
+    esac
+}
+
+# Read one whole line as the answer to a question and set ANSWER to it, without the spaces around
+# it. A single key would leave the Enter typed after it to answer the next question. Status 1 at the
+# end of the input, with ANSWER empty: a line that was not ended with Enter is no answer.
+_read_answer() {
+    ANSWER=""
+    if ! read -r ANSWER; then
+        ANSWER=""
+        # The prompt's line was not ended by an Enter
+        echo ""
+        return 1
+    fi
+}
+
+# Ask a question whose default answer is no. Only y or yes counts, and never without a terminal.
+# $1 = question
+_confirm() {
+    _can_ask || return 1
+    printf '  %s [y/N]: ' "$1"
+    _read_answer || return 1
+    [[ "$ANSWER" == [yY] || "$ANSWER" == [yY][eE][sS] ]]
+}
+
+# Set LEFTOVER_DIRS to the folders that earlier runs left beside the app: an older app folder that
+# was kept (~/seerr.previous.kept-<time>) and a build that failed (~/seerr.failed-<time>). Each can
+# hold settings and a database. Only real folders directly in HOME count.
+_leftovers_find() {
+    local dir
+    LEFTOVER_DIRS=()
+    for dir in "$SEERR_PREVIOUS_DIR".kept-* "$SEERR_DIR".failed-*; do
+        [[ ! -d "$dir" || -L "$dir" ]] || LEFTOVER_DIRS+=("$dir")
+    done
+}
+
+# Print what Clean Start's card says about one of those folders  $1 = folder
+_leftover_describe() {
+    local name="${1##*/}" kind="an older app folder"
+    [[ "$name" != "${SEERR_DIR##*/}".failed-* ]] || kind="a build that failed"
+    # shellcheck disable=SC2088 # text for the user, not a path to expand
+    printf '~/%s (%s)\n' "$name" "$kind"
+}
+
+# Remove one of those folders. The path is checked again here, so that nothing else can ever be
+# removed: it has to be a real folder directly in HOME with one of the two names. Status 1 when it
+# is refused.  $1 = folder
+_leftover_remove() {
+    local dir="$1" name="${1##*/}"
+    if [[ -z "$HOME" || "$HOME" == "/" || -z "$name" || "$dir" != "$HOME/$name" ]] ||
+        [[ "$dir" != "$SEERR_PREVIOUS_DIR".kept-* && "$dir" != "$SEERR_DIR".failed-* ]] || [[ -L "$dir" ]]; then
+        _warn "Not removed, as it is not a folder this script left: $dir"
+        return 1
+    fi
+    [[ -d "$dir" ]] || return 0
+    rm -rf "$dir" 2>/dev/null
+    [[ ! -e "$dir" ]] || _warn "Could not remove $dir, which can hold API keys"
+}
+
+# True when a backup holds at least one file besides its manifest  $1 = backup folder
+_backup_holds_a_file() {
+    local part
+    for part in config-home app-config app units; do
+        [[ ! -d "$1/$part" ]] || return 0
+    done
+    return 1
+}
+
+# Take ~/seerr.previous out of the way of a removal when it holds settings or a database, or when
+# that cannot be told. A build moved that app folder aside, so it can hold the only copy of them,
+# and no backup takes it. Sets KEPT_PREVIOUS to where it is now, empty when it was left alone.
+# Status 1 when it could not be moved.
+_keep_previous_data() {
+    local state base n=2
+    KEPT_PREVIOUS=""
+    [[ -e "$SEERR_PREVIOUS_DIR" || -L "$SEERR_PREVIOUS_DIR" ]] || return 0
+    _data_state "$SEERR_PREVIOUS_DIR/config" > /dev/null
+    state=$?
+    [[ "$state" -ne 1 ]] || return 0
+    base="$SEERR_PREVIOUS_DIR.kept-$(date +%Y%m%d-%H%M%S)"
+    KEPT_PREVIOUS="$base"
+    # mv would put the folder inside one that is already there
+    while [[ -e "$KEPT_PREVIOUS" || -L "$KEPT_PREVIOUS" ]]; do
+        KEPT_PREVIOUS="$base-$n"
+        n=$((n + 1))
+    done
+    mv -T "$SEERR_PREVIOUS_DIR" "$KEPT_PREVIOUS"
+}
+
+# Print one line about a backup  $1 = backup folder
+_backup_describe() {
+    local dir="$1" version used contents="settings only"
+    version="$(_manifest_get "$dir" VERSION)"
+    used="$(_manifest_get "$dir" DATA_IN_USE)"
+    case "$used" in
+        config-home | app-config) [[ ! -f "$dir/$used/db/db.sqlite3" ]] || contents="with database" ;;
+        *)
+            [[ ! -f "$dir/config-home/db/db.sqlite3" && ! -f "$dir/app-config/db/db.sqlite3" ]] ||
+                contents="with database"
+            ;;
+    esac
+    printf '%s  %s  Seerr %s  %s' "$(_backup_time "$dir")" "$(_manifest_get "$dir" ACTION)" \
+        "${version:-unknown}" "$contents"
+    [[ "$(_manifest_get "$dir" HAS_UNUSED_DATA)" != "1" ]] || printf '  + data that was not in use'
+    printf '\n'
+}
+
+# True when a folder is a backup that holds everything its manifest accounts for
+_restore_usable() {
+    local parts
+    _is_backup "$1" && parts="$(_backup_parts "$1")" && _backup_is_complete "$1" "$parts" > /dev/null 2>&1
+}
+
+# Set RESTORE_BACKUP to the backup to restore: the one given, or one picked from the list. Status 1
+# when it cannot be restored or none was picked.  $1 = backup folder, "" to pick
+_restore_choose_backup() {
+    local dir number=""
+    local -a choices=()
+    RESTORE_BACKUP="$1"
+    if [[ -n "$RESTORE_BACKUP" ]]; then
+        _restore_usable "$RESTORE_BACKUP" && return 0
+        _warn "This backup is damaged or incomplete and cannot be restored: $RESTORE_BACKUP"
+        return 1
+    fi
+
+    printf '  Backups, newest first:\n'
+    while IFS= read -r dir; do
+        [[ -n "$dir" ]] || continue
+        if _restore_usable "$dir"; then
+            choices+=("$dir")
+            printf '  %d) %s\n' "${#choices[@]}" "$(_backup_describe "$dir")"
+        else
+            printf '  -  damaged, cannot be restored: %s\n' "$dir"
+        fi
+    done < <(_backup_list)
+    if ((${#choices[@]} == 0)); then
+        _info "There is no backup that can be restored."
+        return 1
+    fi
+
+    if _can_ask; then
+        printf '  Type the number of the backup to restore, or press Enter to cancel: '
+        read -r number || number=""
+    fi
+    [[ "$number" =~ ^[1-9][0-9]{0,3}$ ]] && ((number <= ${#choices[@]})) || return 1
+    RESTORE_BACKUP="${choices[number - 1]}"
+}
+
+# Set RESTORE_PART to the data of a backup to restore, asking when it holds two sets. Status 1 when
+# it holds none or none was picked.  $1 = backup folder  $2 = config-home|app-config, "" to pick
+_restore_choose_part() {
+    local backup="$1" wanted="$2" used other part
+    local -a parts=() names=()
+    RESTORE_PART=""
+    used="$(_manifest_get "$backup" DATA_IN_USE)"
+    case "$used" in
+        config-home | app-config)
+            other="app-config"
+            [[ "$used" != "app-config" ]] || other="config-home"
+            if _holds_data "$backup/$used"; then
+                parts+=("$used") names+=("the data Seerr was using")
+            fi
+            if [[ "$(_manifest_get "$backup" HAS_UNUSED_DATA)" == "1" ]] && _holds_data "$backup/$other"; then
+                parts+=("$other") names+=("the data that was not in use")
+            fi
+            ;;
+        *)
+            # Neither was in use, so each is named by where it was
+            if _holds_data "$backup/config-home"; then
+                parts+=(config-home) names+=("the data that was in ~/.config/seerr")
+            fi
+            if _holds_data "$backup/app-config"; then
+                parts+=(app-config) names+=("the data that was in ~/seerr/config")
+            fi
+            ;;
+    esac
+
+    if [[ -n "$wanted" ]]; then
+        for part in ${parts[@]+"${parts[@]}"}; do
+            [[ "$part" == "$wanted" ]] || continue
+            RESTORE_PART="$part"
+            return 0
+        done
+        _warn "This backup holds no data in $wanted, so there is nothing to restore"
+        return 1
+    fi
+    case ${#parts[@]} in
+        0)
+            _warn "This backup holds no settings or database, so there is nothing to restore"
+            return 1
+            ;;
+        1)
+            RESTORE_PART="${parts[0]}"
+            return 0
+            ;;
+    esac
+    printf '  This backup holds two sets of data:\n'
+    printf '    1) %s\n    2) %s\n' "${names[0]}" "${names[1]}"
+    ANSWER=""
+    if _can_ask; then
+        printf '  Which one? [1/2, anything else cancels]: '
+        _read_answer || return 1
+    fi
+    [[ "$ANSWER" == [12] ]] || return 1
+    RESTORE_PART="${parts[ANSWER - 1]}"
+}
+
+# An unfinished earlier change is finished before anything else, unless the user sets it aside to
+# restore a backup of their choice: the way past one whose own backup cannot be put back. Status 0
+# to set it aside.
+_restore_ask_set_aside() {
+    _warn "An earlier change was not finished."
+    _can_ask || return 1
+    printf '  Finish the earlier change first (recommended), or set it aside and restore the backup you choose? [F/s]: '
+    _read_answer || return 1
+    [[ "$ANSWER" == [sS] ]]
+}
+
+# A restore puts data into ~/.config/seerr, so it is refused while Seerr keeps its data elsewhere
+_restore_refuse() {
+    _refuse_other_data_dir
+    [[ "$DET_DATA_KIND" != "legacy" ]] ||
+        _fail "Seerr still keeps its data in $LEGACY_CONFIG_DIR, and a restore puts data into $CONFIG_DIR. Run \"Reinstall / Update\" first, which moves the data there, and then restore the backup."
+}
+
+# Put the data of a backup back into ~/.config/seerr, as a change that is undone when it leaves Seerr
+# worse. The mode, the port and the service units stay as they are. Status 1 when nothing was
+# restored.  $1 = backup folder, picked from a list when not given  $2 = config-home|app-config,
+# asked for when there are two
+_action_restore() {
+    local wanted="${1:-}" part="${2:-}" aside="" prepared=0 seerr_ran=0 proxy_ran=0 description version
+
+    _action_lock
+    _detect
+    if [[ -f "$MARKER_FILE" ]]; then
+        if _restore_ask_set_aside; then
+            aside="$BACKUP_ROOT/$(_marker_get BACKUP)"
+        else
+            _txn_prepare restore "$DET_MODE"
+            prepared=1
+        fi
+    fi
+    _restore_refuse
+
+    if ! { _restore_choose_backup "$wanted" && _restore_choose_part "$RESTORE_BACKUP" "$part"; }; then
+        _info "Cancelled."
+        _lock_release
+        return 1
+    fi
+    description="$(_backup_describe "$RESTORE_BACKUP")"
+    version="$(_manifest_get "$RESTORE_BACKUP" VERSION)"
+    if [[ -n "$version" && -n "$DET_VERSION" && "$version" != "$DET_VERSION" &&
+        "$(printf '%s\n%s\n' "$DET_VERSION" "$version" | sort -V | tail -n 1)" == "$version" ]]; then
+        _warn "This backup was made by a newer Seerr ($version). Its database may not open in $DET_VERSION."
+        if ! _confirm "Restore anyway?"; then
+            _info "Cancelled."
+            _lock_release
+            return 1
+        fi
+    fi
+    if ! _confirm "Restore the data from $description? Your current data is backed up first."; then
+        _info "Cancelled."
+        _lock_release
+        return 1
+    fi
+
+    # Only now, with the restore confirmed: cancelling leaves the earlier change to be finished
+    if [[ -n "$aside" ]]; then
+        [[ "$(_manifest_get "$aside" SEERR_ACTIVE)" != "1" ]] || seerr_ran=1
+        [[ "$(_manifest_get "$aside" PROXY_ACTIVE)" != "1" ]] || proxy_ran=1
+        _marker_clear || _fail "Could not remove $MARKER_FILE. Nothing was changed."
+        # What a build had moved aside may be the last app that worked
+        [[ ! -e "$SEERR_PREVIOUS_DIR" ]] || TXN_KEEP_PREVIOUS=1
+        if _restore_usable "$aside"; then
+            _info "The unfinished change was set aside. The backup from before it is still in $aside"
+        elif _is_backup "$aside"; then
+            _info "The unfinished change was set aside. The backup of the earlier change is no longer there in full: what is left of it is in $aside"
+        else
+            _info "The unfinished change was set aside. The backup of the earlier change is no longer there."
+        fi
+    fi
+    [[ "$prepared" -eq 1 ]] || _txn_prepare restore "$DET_MODE"
+    # A recovery on the way can have changed the mode or the data folder
+    TXN_MODE="$DET_MODE"
+    _restore_refuse
+
+    _txn_begin full 0
+    _step "Restoring the data..."
+    _backup_restore_data "$RESTORE_BACKUP" "$RESTORE_PART" || _fail "The data could not be restored"
+    _settings_apply "$TXN_MODE" 0 || _fail "The restored settings.json could not be adjusted for this install"
+
+    if [[ ! -e "$SEERR_DIR/dist" ]]; then
+        TXN_ACTIVE=0
+        _marker_clear || _warn "Could not remove $MARKER_FILE"
+        _lock_release
+        _ok 'The data is restored. Run "Install Seerr" to build the app.'
+        _info "What was there before the restore is in $BACKUP_DIR"
+        return 0
+    fi
+
+    systemctl --user reset-failed seerr.service seerr-proxy.service 2>/dev/null
+    if [[ "$TXN_SEERR_WAS_ACTIVE" == "1" || "$seerr_ran" -eq 1 ]]; then
+        _step "Starting Seerr..."
+        systemctl --user start seerr || _warn "Could not start Seerr: check $LOG_DIR/seerr-runtime.log"
+    else
+        _info "Seerr was not running, so it was not started. To start it: systemctl --user start seerr"
+    fi
+    if [[ "$TXN_PROXY_WAS_ACTIVE" == "1" || "$proxy_ran" -eq 1 ]]; then
+        systemctl --user start seerr-proxy || _warn "Could not start the proxy: run 'systemctl --user start seerr-proxy'"
+    fi
+    _txn_commit
+    _ok "Restored the data from $description"
+    _info "What was there before the restore is in $BACKUP_DIR"
+}
+
+# Uninstall with a backup kept. Nothing is removed while Seerr still runs, or without a backup unless
+# the user says so. No checks and no record of a change in progress. An older app folder that holds
+# data is kept under another name, and so is everything else earlier runs left beside the app: each
+# is named, as it can hold API keys.
+_action_uninstall() {
+    local stopped="" dir
+    if ! _confirm_uninstall; then
+        _info "Aborted. Nothing was removed."
+        return 0
+    fi
+    echo ""
+    _action_lock
+    _detect
+    # What a killed run had stopped counts as running
+    stopped="$(cat "$STOPPED_FILE" 2>/dev/null)"
+    TXN_SEERR_WAS_ACTIVE=0 TXN_PROXY_WAS_ACTIVE=0
+    ! { _txn_unit_running seerr || _has_line "$stopped" seerr; } || TXN_SEERR_WAS_ACTIVE=1
+    ! { _txn_unit_running seerr-proxy || _has_line "$stopped" seerr-proxy; } || TXN_PROXY_WAS_ACTIVE=1
+    # Written down first, so that the run after one killed here starts them again
+    _txn_record_stop || _fail "Could not write $STOPPED_FILE. Nothing was removed."
+    TXN_STOPPED=1
+    _step "Stopping Seerr to back up its data..."
+    systemctl --user stop seerr-proxy 2>/dev/null
+    systemctl --user stop seerr 2>/dev/null
+    if ! _seerr_is_stopped; then
+        _txn_restart_stopped
+        _fail "Seerr could not be stopped. Nothing was removed."
+    fi
+    BACKUP_DIR=""
+    # Always, whatever looks installed: what is left of an install (a settings.old.json, the
+    # installer's own record) is removed below as well
+    if ! _backup_create uninstall full && ! _confirm "No backup could be made. Uninstall anyway?"; then
+        _txn_restart_stopped
+        _info "Nothing was removed."
+        _lock_release
+        return 1
+    fi
+    # A backup that holds no file would only be offered for a restore later
+    if [[ -n "$BACKUP_DIR" ]] && ! _backup_holds_a_file "$BACKUP_DIR"; then
+        _backup_remove "$BACKUP_DIR"
+        BACKUP_DIR=""
+    fi
+    if ! _keep_previous_data; then
+        _txn_restart_stopped
+        _fail "Could not move $SEERR_PREVIOUS_DIR, which holds settings or a database that are in no backup, to $KEPT_PREVIOUS. Nothing was removed."
+    fi
+    TXN_STOPPED=0
+    _remove
+    # Either record would have the next run bring back what was just removed
+    _marker_clear || _warn "Could not remove $MARKER_FILE"
+    rm -f "$STOPPED_FILE"
+    [[ -z "$BACKUP_DIR" ]] || _ok "Backup kept at: $BACKUP_DIR"
+    [[ -z "$KEPT_PREVIOUS" ]] || _ok "An older app folder with data in it was kept at: $KEPT_PREVIOUS"
+    _leftovers_find
+    for dir in ${LEFTOVER_DIRS[@]+"${LEFTOVER_DIRS[@]}"}; do
+        [[ "$dir" == "$KEPT_PREVIOUS" ]] || _info "Kept, remove by hand if you no longer need it: $dir"
+    done
+    _lock_release
 }
 
 _menu() {
@@ -4934,6 +6227,12 @@ _menu() {
     [[ -d "$SEERR_DIR/dist" ]] && seerr_installed=1
 
     _status_summary
+    local problems=0
+    if _status_quick_problem && [[ "$DET_INSTALLED" -eq 1 ]]; then
+        problems=1
+    fi
+    local has_backups=0
+    [[ -z "$(_backup_list)" ]] || has_backups=1
 
     tput civis 2>/dev/null || true
     printf '\033[2J\033[H'
@@ -4966,6 +6265,16 @@ _menu() {
             actions+=("auto_config")
         fi
 
+        titles+=("Status / Help")
+        descs+=("Check every part and explain any problem")
+        actions+=("status")
+
+        if [[ $has_backups -eq 1 ]]; then
+            titles+=("Restore Backup")
+            descs+=("Restore settings and data from a backup")
+            actions+=("restore")
+        fi
+
         if [[ $checked -eq 1 ]]; then
             titles+=("Uninstall Seerr" "Clean Start" "Exit")
             descs+=(
@@ -4993,8 +6302,9 @@ _menu() {
         printf '\033[H\033[K\n'
 
         # 1. Header Card with live service telemetry
-        _draw_card "$C_BORDER" "$C_ACCENT" "${G_DIAMOND}  SEERR INSTALLER" \
-            "${C_TEXT}Seerr:${C_RESET} ${STATUS_SEERR}     ${C_TEXT}Proxy:${C_RESET} ${STATUS_PROXY}     ${C_MUTED}User: ${user_name}${C_RESET}"
+        local header=("${C_TEXT}Seerr:${C_RESET} ${STATUS_SEERR}     ${C_TEXT}Proxy:${C_RESET} ${STATUS_PROXY}     ${C_MUTED}User: ${user_name}${C_RESET}")
+        [[ $problems -eq 0 ]] || header+=("${C_AMBER}Problems found: open Status / Help${C_RESET}")
+        _draw_card "$C_BORDER" "$C_ACCENT" "${G_DIAMOND}  SEERR INSTALLER" "${header[@]}"
         printf '\033[K\n'
 
         # 2. Disclaimer / Warning Card (adapts dynamically to Ombi toggle)
@@ -5108,8 +6418,6 @@ _menu() {
 }
 
 _main() {
-    local ombi_port
-
     if [[ ! -t 0 ]]; then
         printf '%s\n' "seerr.sh is interactive and needs a terminal on stdin. Run it directly: ./seerr.sh" >&2
         exit 1
@@ -5122,69 +6430,35 @@ _main() {
         "install")
             printf '\033[2J\033[H'
             _start_log
-            if [[ "$USE_OMBI_PROXY" -eq 1 ]]; then
-                _confirm_ombi_disable
-                _ensure_ombi_route
-                ombi_port="$(_detect_ombi_port)"
-                _recover_interrupted_install
-                _release_fetch
-                _deps
-                systemctl --user stop seerr-proxy.service seerr.service 2>/dev/null || true
-                _seerr_build
-                if [[ "$AUTO_CONFIG_APPS" -eq 1 ]]; then
-                    _apply_auto_config 1 0
-                else
-                    _apply_base_settings 1 0 || _fail "Failed to update proxy settings in settings.json"
-                fi
-                _service "" "127.0.0.1" "$ombi_port"
-                _resolve_subnet_ip >/dev/null 2>&1 # not used in proxy mode, only recorded in the ledger
-                _proxy_setup 1
-            else
-                echo ""
-                _step "Installing Seerr standalone (direct URL:port, no Ombi/proxy steps)..."
-                _recover_interrupted_install
-                _release_fetch
-                _deps
-                systemctl --user stop seerr-proxy.service seerr.service 2>/dev/null || true
-                _seerr_build
-                if [[ "$AUTO_CONFIG_APPS" -eq 1 ]]; then
-                    _apply_auto_config 0 0
-                else
-                    _apply_base_settings 0 0 || _fail "Failed to update proxy settings in settings.json"
-                fi
-                _resolve_subnet_ip
-                if [[ -z "$SUBNET_IP" ]]; then
-                    _warn "Seerr will listen on all interfaces"
-                fi
-                _service "" "$SUBNET_IP"
-                _disable_proxy_service
-                _save_ledger "0" "$LAST_SEERR_PORT" "$LAST_SEERR_HOST" "" "" "$AUTO_CONFIG_APPS"
-            fi
+            _action_install "$USE_OMBI_PROXY" "$AUTO_CONFIG_APPS" || exit 1
             ;;
         "reinstall")
             printf '\033[2J\033[H\n'
             _start_log
-            _reinstall "$USE_OMBI_PROXY" "$AUTO_CONFIG_APPS"
+            _action_update "$USE_OMBI_PROXY" "$AUTO_CONFIG_APPS" 0 || exit 1
             ;;
         "proxy")
             printf '\033[2J\033[H\n'
             _start_log
-            _proxy_setup 0
+            _action_proxy || exit 1
             ;;
         "auto_config")
             printf '\033[2J\033[H\n'
             _start_log
-            # Use the mode Seerr is actually installed in, not the on-screen proxy toggle
-            _apply_auto_config "$(_installed_proxy_mode)" 1
+            # In the mode Seerr is installed in, not the one the on-screen proxy toggle shows
+            _action_auto_config || exit 1
+            ;;
+        "status")
+            printf '\033[2J\033[H'
+            _action_status
+            ;;
+        "restore")
+            printf '\033[2J\033[H\n'
+            _action_restore
             ;;
         "uninstall")
             printf '\033[2J\033[H'
-            if _confirm_uninstall; then
-                echo ""
-                _remove
-            else
-                _info "Aborted. Nothing was removed."
-            fi
+            _action_uninstall
             ;;
         "clean_start")
             printf '\033[2J\033[H'

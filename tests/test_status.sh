@@ -1,0 +1,243 @@
+#!/bin/bash
+# Status / Help: what it prints, the advice at its end, and that it changes nothing. Also the quick
+# check behind the menu's notice.
+# shellcheck source=tests/lib.sh
+# shellcheck disable=SC2317,SC2329 # tests and their stubs are called by tests/run.sh and seerr.sh
+
+# Seerr answers on its own port
+_t_seerr_answers() {
+    fake_http 127.0.0.1:12345/api/v1/status 200 '{"version":"3.5.2"}'
+    fake_http 127.0.0.1:12345/api/v1/settings/public 200 '{"initialized":true}'
+}
+
+s_healthy_proxy() {
+    fx_ours proxy
+    fake_unit seerr.service active enabled 4242 0
+    fake_unit seerr-proxy.service active enabled 4300 0
+    jq '.network.trustProxy=true' "$HOME/.config/seerr/settings.json" > "$HOME/t" &&
+        mv "$HOME/t" "$HOME/.config/seerr/settings.json"
+    fake_http /api/v1/status 200 '{"version":"3.5.2"}'
+    fake_http /api/v1/settings/public 200 '{"initialized":true}'
+    fake_listen 5054 node 4300
+    loginctl() { echo "Linger=yes"; }
+}
+
+s_healthy_standalone() {
+    fx_ours standalone
+    fake_unit seerr.service active enabled 4242 0
+    fake_http /api/v1/status 200 '{"version":"3.5.2"}'
+    fake_http /api/v1/settings/public 200 '{"initialized":true}'
+    loginctl() { echo "Linger=yes"; }
+}
+
+# Every file and folder of the sandbox HOME, with the content of each file
+_t_tree() {
+    (cd "$HOME" && find . -not -path './.fake*' | sort && find . -type f -not -path './.fake/*' | sort | xargs cksum)
+}
+
+# No call that starts, stops or changes anything. The one privileged call allowed asks box for
+# Ombi's state.
+_t_no_state_change() {
+    t_not_called '^systemctl( --user)? (start|stop|restart|enable|disable|daemon-reload|reload|reset-failed|mask|kill)( |$)'
+    t_not_called '^(pkill|kill) '
+    t_not_called '^loginctl (enable|disable)'
+    t_eq "" "$(grep '^sudo ' "$HOME/.fake/calls" | grep -v '^sudo -n box status ombi$' || true)"
+}
+
+# What a killed run leaves behind: none of it may be touched by looking
+_t_leftovers_of_a_killed_run() {
+    mkdir -p "$BACKUP_ROOT/20260101-000000-update.partial" "$BACKUP_ROOT/replaced-20260101-000000/config-home"
+    echo 'PHASE=changing' > "$MARKER_FILE"
+    echo 'seerr' > "$STOPPED_FILE"
+    echo 1 > "$LOCK_FILE"
+    echo KEPT > "$BACKUP_ROOT/replaced-20260101-000000/config-home/settings.json"
+}
+
+test_status_names_ombi_and_the_fix() {
+    fx_ours proxy; fake_unit seerr.service active enabled 4242 0; fake_unit seerr-proxy.service active enabled 4300 0; fake_ombi 1
+    _t_seerr_answers
+    local out; out="$(_action_status)"
+    t_contains "$out" "SUBPATH PROXY"; t_contains "$out" "running again and holding port 5054"
+    t_contains "$out" "Swizzin panel"; t_contains "$out" 'Start with: run "Configure Subpath Proxy"'
+}
+
+test_status_all_passing_gives_the_cache_advice() {
+    s_healthy_proxy; local out; out="$(_action_status)"
+    t_contains "$out" "clear its cache and cookies"; t_contains "$out" "Seerr: https://host.test$OMBI_BASE_PATH"
+    t_eq "" "$(grep 'problem' <<< "$out" || true)"
+    t_contains "$out" "Browsers keep pages from Ombi and from the moments Seerr was still starting."
+}
+
+test_status_blames_the_route_when_only_the_public_address_fails() {
+    s_healthy_proxy
+    fake_http "https://host.test$OMBI_BASE_PATH/api/v1/status" 502 ''
+    local out; out="$(_action_status)"
+    t_contains "$out" "1 problem(s) found. Start with: contact your host's support"
+    t_contains "$out" "Seerr and its proxy work on this machine, but the public address does not reach them. That route belongs to the host's web server, and this script cannot repair it. Contact your host's support and give them: https://host.test$OMBI_BASE_PATH should lead to port 5054."
+    [[ "$out" != *"clear its cache"* ]] || _t_die "the cache advice was given with a problem open"
+}
+
+test_status_changes_nothing() {
+    fx_base_after_proxy; fake_unit seerr.service inactive enabled; mkdir -p "$BACKUP_ROOT"; echo 'PHASE=changing' > "$MARKER_FILE"
+    local before; before="$(_t_tree)"
+    _action_status >/dev/null
+    t_eq "$before" "$(_t_tree)"
+    t_not_called '^(systemctl --user (start|stop|restart|enable|disable|daemon-reload)|sudo )'
+}
+
+test_status_changes_nothing_in_standalone_mode() {
+    fx_ours standalone; fake_unit seerr.service failed enabled
+    _t_leftovers_of_a_killed_run
+    local before; before="$(_t_tree)"
+    _action_status >/dev/null
+    _status_quick_problem
+    t_eq "$before" "$(_t_tree)"
+    _t_no_state_change
+    t_not_called '^sudo '
+}
+
+test_status_changes_nothing_in_proxy_mode() {
+    fx_ours proxy; fake_unit seerr.service active enabled 4242 0; fake_unit seerr-proxy.service failed enabled; fake_ombi 1
+    _t_leftovers_of_a_killed_run
+    # systemctl says nothing about Ombi, so box has to be asked
+    systemctl() { [[ "$1" == "--user" ]] || return 1; t_systemctl "$@"; }
+    local before; before="$(_t_tree)"
+    _action_status >/dev/null
+    _status_quick_problem
+    t_eq "$before" "$(_t_tree)"
+    _t_no_state_change
+    t_called '^sudo -n box status ombi$'
+}
+
+test_status_reports_a_killed_run_and_waiting_data() {
+    fx_base_after_proxy; fake_unit seerr.service active enabled 4242 0; mkdir -p "$BACKUP_ROOT"; echo 'PHASE=started' > "$MARKER_FILE"
+    local out; out="$(_action_status)"; t_contains "$out" "An earlier change was not finished. The next action you run deals with it first."
+    t_contains "$out" 'run "Reinstall / Update"'
+}
+
+test_status_shows_one_line_per_check_with_its_mark() {
+    s_healthy_standalone
+    local out; out="$(_action_status)"
+    t_contains "$out" "SEERR"
+    [[ "$out" != *"SUBPATH PROXY"* ]] || _t_die "a proxy heading in standalone mode"
+    t_contains "$out" "$G_CHECK$C_RESET  App                  v3.5.2"
+    t_contains "$out" "Proxy leftovers      none"
+    t_contains "$out" "Logs: ~/.logs/seerr.log, ~/.logs/seerr-runtime.log, ~/.logs/seerr-proxy.log"
+    t_contains "$out" "Newest backup: none"
+    [[ "$out" != *"Why:"* && "$out" != *"Fix:"* ]] || _t_die "a passing check has a reason or a fix"
+}
+
+test_status_lists_every_fix_once_and_starts_with_a_critical_one() {
+    s_healthy_standalone
+    loginctl() { echo "Linger=no"; }
+    fake_unit seerr.service inactive enabled
+    sed -i '/^HOST=/d' "$HOME/seerr/env.conf"; echo 'PORT=nothing' >> "$HOME/seerr/env.conf"
+    # With a backup to restore: without one the fix for a lost database is another
+    _detect; _backup_create update settings > /dev/null || _t_die "no backup"
+    rm "$HOME/.config/seerr/db/db.sqlite3"
+    local out; out="$(_action_status)"
+    # database (critical) comes before env_conf, service and linger in check order
+    t_contains "$out" 'problem(s) found. Start with: run "Restore Backup"'
+    local list="${out#*Start with: }"
+    t_eq 1 "$(grep -c -- '- run "Reinstall / Update"$' <<< "$list")" "fixes without repeats"
+    t_eq 1 "$(grep -c -- '- run "Restore Backup"$' <<< "$list")"
+    t_eq 1 "$(grep -c -- "- loginctl enable-linger $(id -un)\$" <<< "$list")"
+    t_contains "$out" "Why:"; t_contains "$out" "Fix:"
+}
+
+test_status_does_not_count_unknown_but_explains_it() {
+    s_healthy_proxy
+    fake_http "https://host.test$OMBI_BASE_PATH/api/v1/status" 401 ''
+    local out; out="$(_action_status)"
+    t_contains "$out" "?$C_RESET  Public address"
+    t_contains "$out" "The answer did not come from Seerr, possibly a login page."
+    t_contains "$out" "contact your host's support: the web server route does not reach Seerr"
+    [[ "$out" != *"problem(s)"* ]] || _t_die "an unknown check was counted as a problem"
+    t_contains "$out" "clear its cache and cookies"
+}
+
+# A Seerr that is stopped or answers with an error says nothing about its setup: that is not a sign
+# of lost settings, and no backup is to be restored for it
+test_status_explains_a_setup_that_could_not_be_read() {
+    s_healthy_standalone
+    fake_unit seerr.service inactive enabled
+    rm -rf "$HOME/.fake/http"; mkdir -p "$HOME/.fake/http"
+    local why="Why:  Seerr gave no usable answer, so its setup state could not be read."
+    local fix="Fix:  start Seerr if it is not running (systemctl --user start seerr), then open Status / Help again"
+    local out; out="$(_action_status)"
+    t_contains "$out" "$(printf '?%s  %-20s %s' "$C_RESET" Setup "no usable answer (HTTP 000)")"
+    t_contains "$out" "$why"; t_contains "$out" "$fix"
+    t_contains "$out" "Newest backup: none"
+    [[ "$out" != *"lost its settings"* && "$out" != *"Restore Backup"* ]] || _t_die "a stopped Seerr was said to have lost its settings"
+    # Running, and answering with an error
+    fake_unit seerr.service active enabled 4242 0
+    fake_http /api/v1/status 200 '{"version":"3.5.2"}'
+    fake_http /api/v1/settings/public 500 '{"message":"boom"}'
+    out="$(_action_status)"
+    t_contains "$out" "$(printf '?%s  %-20s %s' "$C_RESET" Setup "no usable answer (HTTP 500)")"
+    t_contains "$out" "$why"; t_contains "$out" "$fix"
+    [[ "$out" != *"lost its settings"* && "$out" != *"Restore Backup"* ]] || _t_die "an error reply was said to be lost settings"
+    [[ "$out" != *"problem(s)"* ]] || _t_die "an unknown check was counted as a problem"
+}
+
+test_status_without_an_install_says_so_in_one_line() {
+    fx_none
+    local out; out="$(_action_status)"
+    t_contains "$out" 'Seerr is not installed. Run "Install Seerr" to install it.'
+    t_contains "$out" "Newest backup: none"
+    [[ "$out" != *"SEERR"* && "$out" != *"Why:"* && "$out" != *"problem"* ]] || _t_die "checks were listed"
+    t_eq 0 "$(grep -c -- '^  .*-.*  [A-Z]' <<< "$out")"
+    t_nofile "$BACKUP_ROOT"
+    t_not_called '^curl '
+}
+
+test_status_names_the_newest_backup_and_set_aside_files() {
+    s_healthy_standalone
+    local d
+    for d in 20260101-000000-update 20260301-000000-update; do
+        mkdir -p "$BACKUP_ROOT/$d"; printf 'KIND=full\n' > "$BACKUP_ROOT/$d/manifest"
+    done
+    mkdir -p "$BACKUP_ROOT/replaced-20260201-000000" "$BACKUP_ROOT/replaced-20261201-000000"
+    local out; out="$(_action_status)"
+    t_contains "$out" "Newest backup: $BACKUP_ROOT/20260301-000000-update"
+    t_contains "$out" "Files set aside by an earlier recovery are kept in $BACKUP_ROOT/replaced-20261201-000000"
+    [[ "$out" != *replaced-20260201* ]] || _t_die "more than the newest set-aside folder was named"
+}
+
+test_status_prints_no_secret() {
+    fx_ours proxy; fake_unit seerr.service active enabled 4242 0
+    local f="$HOME/.config/seerr/settings.json"
+    jq '.main.apiKey="SECRETKEY123" | .radarr=[{"apiKey":"RADARRSECRET"}]' "$f" > "$HOME/t" && mv "$HOME/t" "$f"
+    local out; out="$(_action_status 2>&1)"
+    [[ "$out" != *SECRETKEY123* && "$out" != *RADARRSECRET* ]] || _t_die "a key was printed"
+}
+
+test_quick_problem_for_the_menu() {
+    s_healthy_proxy; : > "$HOME/.fake/calls"
+    _status_quick_problem; t_eq 1 "$?"; fake_ombi 1; _status_quick_problem; t_eq 0 "$?"; t_not_called '^curl '
+    t_not_called '^node '
+}
+
+# A check that could not tell is no reason for the menu's notice
+test_quick_problem_does_not_count_unknown() {
+    s_healthy_proxy
+    # The proxy's port is held by a process ss names no owner of
+    : > "$HOME/.fake/listen"; fake_listen 5054 -
+    _status_quick_problem; t_eq 1 "$?"
+    t_eq unknown "$(_chk_state port_owner)"
+    local i states=""
+    for ((i = 0; i < ${#CHK_ID[@]}; i++)); do states+="${CHK_STATE[i]} "; done
+    [[ "$states" != *problem* ]] || _t_die "the fixture has a problem of its own: $states"
+    # Every kind of result but a problem
+    _run_checks() { _chk_reset; _chk_add one seerr unknown 1 "cannot tell"; _chk_add two proxy na 0 "-"; _chk_add three seerr pass 1 "fine"; }
+    _status_quick_problem; t_eq 1 "$?"
+    _run_checks() { _chk_reset; _chk_add one seerr unknown 1 "cannot tell"; _chk_add two proxy problem 0 "broken"; }
+    _status_quick_problem; t_eq 0 "$?"
+}
+
+test_quick_problem_for_a_marker() {
+    s_healthy_standalone
+    _status_quick_problem; t_eq 1 "$?"
+    mkdir -p "$BACKUP_ROOT"; echo 'PHASE=started' > "$MARKER_FILE"
+    local out; out="$(_status_quick_problem)"; t_eq 0 "$?"; t_eq "" "$out" "the quick check prints nothing"
+}

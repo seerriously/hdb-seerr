@@ -53,7 +53,7 @@ _t_sum() {
 
 # No working or temporary file may be left beside settings.json
 _t_no_leftovers() {
-    t_eq "" "$(find "$HOME/.config/seerr" -name 'settings.*' ! -name settings.json ! -name settings.old.json)"
+    t_eq "" "$(find "$HOME/.config/seerr" \( -name 'settings.*' -o -name '.seerr-work.*' \) ! -name settings.json ! -name settings.old.json)"
 }
 
 # --- Links to Radarr and Sonarr --------------------------------------------
@@ -150,13 +150,22 @@ test_repaired_radarr_link_gets_no_profile_name() {
     t_eq '{"activeProfileId":7}' "$(_t_active radarr)"
 }
 
-test_repair_changes_only_the_connection_fields() {
+# A repair also fills the missing options, so that a second run finds nothing to do. The active*
+# keys an entry does not have stay missing.
+test_repair_fills_missing_options_in_the_same_write() {
     s_radarr
-    local link; link="$(jq -c 'del(.tagRequests,.syncEnabled,.tags,.isDefault,.id,.name)' <<< "$USER_LINK")"
+    local link
+    link="$(jq -c 'del(.tagRequests,.syncEnabled,.tags,.isDefault,.id,.name,.activeProfileName,.activeDirectory)' <<< "$USER_LINK")"
     put_radarr "[$link]"
-    _settings_apply 0 1 >/dev/null; t_eq 0 "$?"
-    t_eq "$(jq -cS '.hostname="127.0.0.1" | .port=7878 | .useSsl=false' <<< "$link")" \
+    _settings_apply 0 1 > "$HOME/out"; t_eq 0 "$?"
+    t_contains "$(cat "$HOME/out")" "Radarr: connection repaired"
+    t_eq "$(jq -cS '.hostname="127.0.0.1" | .port=7878 | .useSsl=false | .name="Radarr" | .id=0 | .isDefault=true
+            | .tags=[] | .syncEnabled=false | .tagRequests=false' <<< "$link")" \
         "$(jq -cS '.radarr[0]' "$(_t_settings)")"
+    t_eq '{"activeProfileId":7}' "$(_t_active radarr)"
+    local after; after="$(_t_sum)"
+    _settings_apply 0 1 > "$HOME/out"; t_eq 0 "$?"; t_eq "0" "$SETTINGS_CHANGED"
+    t_eq "$after" "$(_t_sum)"
 }
 
 test_broken_link_gets_only_its_connection_repaired() {
@@ -316,6 +325,18 @@ test_nothing_is_written_when_seerr_cannot_be_stopped() {
     _t_no_leftovers
 }
 
+test_a_stop_that_reports_a_failure_is_followed_by_a_start() {
+    s_radarr; fake_unit seerr.service active enabled 4242 0
+    local before; before="$(_t_sum)"
+    # The stop takes effect and still reports a failure
+    systemctl() { [[ "$2" != stop ]] || { t_systemctl "$@"; return 1; }; t_systemctl "$@"; }
+    _settings_apply 0 1 > "$HOME/out"; t_eq 1 "$?"
+    t_eq "0" "$SETTINGS_CHANGED"; t_eq "$before" "$(_t_sum)"
+    t_eq "active" "$(systemctl --user is-active seerr)"
+    t_called '^systemctl --user start seerr'
+    _t_no_leftovers
+}
+
 _t_service_calls() {
     grep -oE '^systemctl --user (stop|start|restart) seerr' "$HOME/.fake/calls" | awk '{ print $3 }' | tr '\n' ' ' | sed 's/ $//'
 }
@@ -462,29 +483,26 @@ test_missing_settings_file_is_made_only_when_something_goes_in_it() {
     _t_no_leftovers
 }
 
+# Every temporary file made beside settings.json has a name that no user and no Seerr gives a file,
+# so that a clean-up can never take a file of theirs
+test_work_files_carry_the_scripts_own_name() {
+    fx_ours proxy; _t_no_apps; _t_node_makes_settings
+    mktemp() { _t_record "mktemp $*"; command mktemp "$@"; }
+    _settings_apply 1 0 > /dev/null; t_eq "1" "$SETTINGS_CHANGED"       # an existing file is changed
+    rm "$(_t_settings)"
+    _settings_apply 1 0 > /dev/null; t_eq "1" "$SETTINGS_CHANGED"       # a missing one is made
+    local made; made="$(grep -c '^mktemp ' "$HOME/.fake/calls")"
+    [[ "$made" -ge 4 ]] || _t_die "expected the work files of both runs, got $made"
+    t_eq "$made" "$(grep -cF "mktemp $HOME/.config/seerr/.seerr-work." "$HOME/.fake/calls")"
+    _t_no_leftovers
+}
+
 test_missing_settings_file_gets_login_defaults_and_links_with_the_apps() {
     s_radarr; _t_node_makes_settings
     rm "$(_t_settings)"
     _settings_apply 0 1 > "$HOME/out"; t_eq 0 "$?"; t_eq "1" "$SETTINGS_CHANGED"
     t_eq 'false|KEY1' "$(jq -r '[.main.localLogin,.radarr[0].apiKey]|map(tostring)|join("|")' "$(_t_settings)")"
     t_contains "$(cat "$HOME/out")" "Radarr: added"
-}
-
-test_auto_config_restarts_seerr_only_for_a_change() {
-    s_radarr; fake_unit seerr.service active enabled 4242 0; fake_http /api/v1/status 200 '{}'
-    _apply_auto_config 0 1 > "$HOME/out"
-    t_contains "$(cat "$HOME/out")" "Seerr restarted"; t_eq "active" "$(systemctl --user is-active seerr)"
-    : > "$HOME/.fake/calls"
-    _apply_auto_config 0 1 > "$HOME/out"
-    t_contains "$(cat "$HOME/out")" "nothing to change"; t_not_called '^systemctl --user (stop|start|restart) seerr'
-}
-
-test_proxy_action_applies_the_proxy_settings() {
-    fx_ours proxy; _t_no_apps
-    fake_unit seerr.service active enabled 4242 0; fake_http /api/v1/status 200 '{}'
-    _proxy_setup 0 <<< "" > "$HOME/out" 2>&1
-    t_eq "true" "$(jq -r '.network.trustProxy' "$(_t_settings)")"
-    t_contains "$(cat "$HOME/out")" "network.trustProxy: false → true"
 }
 
 # --- The report -------------------------------------------------------------
@@ -501,6 +519,44 @@ test_report_masks_secrets_and_names_missing_values() {
     t_contains "$out" 'list[0].tags[0]: (not set) → 5'
     t_eq "6" "$(wc -l <<< "$out" | tr -d ' ')"
     t_eq "nothing to change" "$(_settings_diff_report "$HOME/old" "$HOME/old")"
+}
+
+# The report and the list of changed names write a path the same way
+test_a_changed_setting_is_named_one_way() {
+    _t_path_name() { jq -rn --argjson p "$1" "$JQ_PATH_NAME"' $p | path_name'; }
+    t_eq "network.trustProxy" "$(_t_path_name '["network","trustProxy"]')"
+    t_eq "radarr[1]" "$(_t_path_name '["radarr",1]')"
+    t_eq "radarr[1].tags[0]" "$(_t_path_name '["radarr",1,"tags",0]')"
+    t_eq "" "$(_t_path_name '[]')"
+    fx_ours standalone; _detect; _backup_create x settings > /dev/null
+    cp "$(_t_settings)" "$HOME/old"
+    _t_edit '.network.trustProxy = true | .radarr = [{"tags":[1]},{"tags":[2,3]}]'
+    t_contains "$(_settings_diff_report "$HOME/old" "$(_t_settings)")" "radarr[1].tags[0]: (not set) → 2"
+    t_contains "$(_settings_changed_names "$BACKUP_DIR")" "Changed in settings.json: network.trustProxy, radarr[0], radarr[1]"
+}
+
+test_report_masks_notification_and_push_secrets() {
+    printf '%s' '{}' > "$HOME/old"
+    printf '%s' '{"email":{"authPass":"mailpass-1111"},"discord":{"webhookUrl":"https://hooks.example/abc-2222"},"telegram":{"botAPI":"123456:bot-3333"},"webhook":{"authHeader":"Bearer head-4444"},"vapidPrivate":"private-5555","vapidPublic":"public-6666"}' > "$HOME/new"
+    local out; out="$(_settings_diff_report "$HOME/old" "$HOME/new")"
+    t_contains "$out" 'email.authPass: (not set) → ****1111'
+    t_contains "$out" 'discord.webhookUrl: (not set) → ****2222'
+    t_contains "$out" 'telegram.botAPI: (not set) → ****3333'
+    t_contains "$out" 'webhook.authHeader: (not set) → ****4444'
+    t_contains "$out" 'vapidPrivate: (not set) → ****5555'
+    t_contains "$out" 'vapidPublic: (not set) → public-6666'
+}
+
+test_report_masks_private_keys() {
+    printf '%s' '{"main":{"pgpPrivateKey":"old-pgp-key-0000"}}' > "$HOME/old"
+    printf '%s' '{"main":{"pgpPrivateKey":"new-pgp-key-7777","PRIVATEKEY":"upper-8888"},"vapidPrivate":"vapid-5555","list":[{"privateToken":"listed-9999"}],"vapidPublic":"public-6666"}' > "$HOME/new"
+    local out; out="$(_settings_diff_report "$HOME/old" "$HOME/new")"
+    t_contains "$out" 'main.pgpPrivateKey: ****0000 → ****7777'
+    t_contains "$out" 'main.PRIVATEKEY: (not set) → ****8888'
+    t_contains "$out" 'vapidPrivate: (not set) → ****5555'
+    t_contains "$out" 'list[0].privateToken: (not set) → ****9999'
+    t_contains "$out" 'vapidPublic: (not set) → public-6666'
+    [[ "$out" != *pgp-key* && "$out" != *upper-* ]] || _t_die "a private key was printed"
 }
 
 test_api_keys_are_not_printed_or_put_on_a_command_line() {

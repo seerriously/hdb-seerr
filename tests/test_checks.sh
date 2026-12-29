@@ -121,11 +121,49 @@ test_chk_settings() {
     _t_start
     _t_check settings pass
     t_eq 1 "${CHK_CRITICAL[0]}"
+    _backup_create update settings > /dev/null || _t_die "no backup"
     rm "$HOME/.config/seerr/settings.json"
     _t_check settings problem                              # there is a database, so it was set up
     t_eq 'run "Restore Backup"' "${CHK_FIX[0]}"
     rm "$HOME/.config/seerr/db/db.sqlite3"
     _t_check settings na
+}
+
+# "Restore Backup" is not in the menu without a backup, so the fix names what works without one
+test_chk_settings_fix_without_a_backup() {
+    _t_start
+    local file="$HOME/.config/seerr/settings.json"
+    echo '{broken' > "$file"
+    _t_check settings problem
+    t_eq 'there is no backup to restore: run "Reinstall / Update", which names the error and offers settings.old.json when that file is valid' "${CHK_FIX[0]}"
+    rm "$file"
+    _t_check settings problem
+    t_eq 'there is no backup to restore: restart Seerr (systemctl --user restart seerr), which writes a new settings.json, then set Seerr up again in the browser' "${CHK_FIX[0]}"
+    (
+        # shellcheck disable=SC2329 # called by seerr.sh
+        _path_state() { return 2; }
+        _t_check settings problem
+        t_eq "there is no backup to restore: make $file readable, then open Status / Help again" "${CHK_FIX[0]}"
+    ) || exit 1
+    # With a backup, the fix is to restore it
+    echo '{broken' > "$file"; _detect; _backup_create update settings > /dev/null || _t_die "no backup"
+    _t_check settings problem
+    t_eq 'run "Restore Backup"' "${CHK_FIX[0]}"
+}
+
+test_chk_database_fix_without_a_backup() {
+    _t_start
+    local file="$HOME/.config/seerr/db/db.sqlite3"
+    : > "$file"
+    _t_check database problem
+    t_eq "there is no backup to restore: move $file out of the way, then restart Seerr (systemctl --user restart seerr), which makes a new, empty database" "${CHK_FIX[0]}"
+    rm "$file"
+    _t_check database problem
+    t_eq 'there is no backup to restore: restart Seerr (systemctl --user restart seerr), which makes a new, empty database' "${CHK_FIX[0]}"
+    # shellcheck disable=SC2329 # called by seerr.sh
+    _path_state() { return 2; }
+    _t_check database problem
+    t_eq "there is no backup to restore: make $file readable, then open Status / Help again" "${CHK_FIX[0]}"
 }
 
 test_chk_settings_rejects_empty_and_non_object() {        # Review Focus 3
@@ -156,6 +194,7 @@ test_chk_database() {
     _t_start
     _t_check database pass
     t_eq 1 "${CHK_CRITICAL[0]}"
+    _backup_create update settings > /dev/null || _t_die "no backup"
     : > "$HOME/.config/seerr/db/db.sqlite3"
     _t_check database problem
     t_eq 'run "Restore Backup"' "${CHK_FIX[0]}"
@@ -166,6 +205,36 @@ test_chk_database() {
 test_chk_database_na_for_postgres() {
     fx_ours standalone; echo 'DB_TYPE=postgres' >> "$HOME/seerr/env.conf"; rm "$HOME/.config/seerr/db/db.sqlite3"
     _detect; CHK_MODE=0; _chk_reset; _chk_database; t_eq "na" "$(_chk_state database)"
+}
+
+# A folder the unit names in a way that cannot be read is not stood in for by ~/.config/seerr
+test_chk_data_checks_are_unknown_when_the_data_folder_cannot_be_read() {
+    _t_start
+    # shellcheck disable=SC2034 # read by the checks
+    DET_DATA_KIND=other DET_DATA_DIR=""
+    local id
+    for id in settings database trust_proxy no_proxy_leftover; do
+        _t_check "$id" unknown
+        t_eq "the data folder could not be read" "${CHK_DETAIL[0]}" "$id"
+    done
+    : > "$HOME/.config/systemd/user/seerr-proxy.service"
+    _t_check no_proxy_leftover problem
+}
+
+test_chk_proxy_settings_are_read_in_the_folder_in_use() {
+    fx_base_after_proxy
+    printf '%s\n' PORT=2725 > "$HOME/seerr/env.conf"
+    _detect; t_eq legacy "$DET_DATA_KIND"
+    local used="$HOME/seerr/config/settings.json" other="$HOME/.config/seerr/settings.json"
+    local proxied='{"network":{"trustProxy":true},"main":{"applicationUrl":"https://host.test/someone/ombi"}}'
+    printf '%s' "$proxied" > "$used"
+    echo '{}' > "$other"
+    _t_check trust_proxy pass
+    _t_check no_proxy_leftover problem
+    echo '{}' > "$used"
+    printf '%s' "$proxied" > "$other"
+    _t_check trust_proxy problem
+    _t_check no_proxy_leftover pass
 }
 
 # A running, set-up install made by the base script: its data is inside the app folder
@@ -293,6 +362,9 @@ test_chk_initialized_no_answer() {
     _t_start
     _t_check initialized unknown
     t_eq "no usable answer (HTTP 000)" "${CHK_DETAIL[0]}"
+    # Not a sign of lost settings: nothing was read
+    t_eq "Seerr gave no usable answer, so its setup state could not be read." "${CHK_WHY[0]}"
+    t_eq 'start Seerr if it is not running (systemctl --user start seerr), then open Status / Help again' "${CHK_FIX[0]}"
     t_called '^sleep 2$'
     fake_http /api/v1/settings/public 502 'Bad gateway'
     _t_check initialized unknown
@@ -349,6 +421,19 @@ test_chk_node_na_without_version_comparison() {
     _t_check node na
     t_eq 0 "${CHK_CRITICAL[0]}"
     t_eq 'run "Reinstall / Update"' "${CHK_FIX[0]}"
+}
+
+test_chk_node_unknown_when_the_installed_node_cannot_be_run() {
+    _t_start
+    local script
+    for script in 'exit 1' 'echo v22.24.0; exit 126' 'exit 0'; do
+        printf '%s\n' '#!/bin/sh' "$script" > "$HOME/.fake/bin/node"
+        _t_check node unknown
+        t_eq "the installed Node cannot be run" "${CHK_DETAIL[0]}" "$script"
+    done
+    # shellcheck disable=SC2329 # called by seerr.sh
+    _installed_node_bin() { return 1; }
+    _t_check node unknown
 }
 
 test_chk_sqlite() {
@@ -410,14 +495,17 @@ test_checks_write_nothing_in_proxy_mode() {
     fake_unit seerr.service active enabled 4242 0
     fake_unit seerr-proxy.service active enabled 4343 0
     _detect
+    # systemctl gives no answer outside --user. The call is recorded first, so that one that changes
+    # something would be seen below.
     # shellcheck disable=SC2329 # called by seerr.sh
-    systemctl() { [[ "$1" == "--user" ]] || return 1; t_systemctl "$@"; }
+    systemctl() { [[ "$1" == "--user" ]] || { _t_record "systemctl $*"; return 1; }; t_systemctl "$@"; }
     fake_http /api/v1/settings/public 200 '{"initialized":true}'
     local before after calls
     before="$(cd "$HOME" && find seerr .config .install -type f -exec cksum {} + | sort)"
     _run_checks 1 full
     after="$(cd "$HOME" && find seerr .config .install -type f -exec cksum {} + | sort)"
     t_eq "$before" "$after"
+    t_called '^systemctl is-enabled ombi@'
     calls="$(grep -E '^(sudo|pkill|kill) |^systemctl .*(start|stop|restart|enable|disable|reload|mask|kill) ' "$HOME/.fake/calls" | sort -u)"
     t_eq "sudo -n box status ombi" "$calls"
 }
@@ -435,16 +523,17 @@ _t_unit_line() {
     sed -i "s|^Environment=$1=.*|Environment=$1=$2|" "$HOME/.config/systemd/user/seerr-proxy.service"
 }
 
-test_port_owner() {
+test_port_holder_names_the_listener() {
     _t_proxy
-    t_eq "" "$(_port_owner 5054)"
+    _t_holder_name() { _port_holder "$1"; printf '%s' "$PORT_HOLDER_NAME"; }
+    t_eq "" "$(_t_holder_name 5054)"
     fake_listen 15054 other
-    t_eq "" "$(_port_owner 5054)"                          # another port that ends the same way
+    t_eq "" "$(_t_holder_name 5054)"                       # another port that ends the same way
     fake_listen 5054 node 4343
-    t_eq "node" "$(_port_owner 5054)"
+    t_eq "node" "$(_t_holder_name 5054)"
     fake_listen 5054 Ombi
-    t_eq "Ombi" "$(_port_owner 5054)"                      # anything but the proxy comes first
-    t_eq "" "$(_port_owner '')"
+    t_eq "Ombi" "$(_t_holder_name 5054)"                   # anything but the proxy comes first
+    t_eq "" "$(_t_holder_name '')"
     t_called '^ss -Hltnp'
 }
 
@@ -634,8 +723,15 @@ test_port_holder_states() {
     _port_holder 5054; t_eq free "$PORT_HOLDER_STATE" "another port"
     fake_listen 5054 node 4343
     _port_holder 5054; t_eq "ours node" "$PORT_HOLDER_STATE $PORT_HOLDER_NAME"
+    # a listener on another address that ss shows no process of does not hide the proxy
+    fake_listen 5054 -
+    _port_holder 5054; t_eq "ours node" "$PORT_HOLDER_STATE $PORT_HOLDER_NAME"
+    rm "$HOME/.fake/listen"
     fake_listen 5054 -
     _port_holder 5054; t_eq "hidden " "$PORT_HOLDER_STATE $PORT_HOLDER_NAME"
+    fake_listen 5054 node 4343
+    _port_holder 5054; t_eq "ours node" "$PORT_HOLDER_STATE $PORT_HOLDER_NAME"
+    _t_check port_owner pass
     fake_listen 5054 Ombi 77
     _port_holder 5054; t_eq "other Ombi" "$PORT_HOLDER_STATE $PORT_HOLDER_NAME"
     # several processes on one socket

@@ -33,7 +33,9 @@ s_pack() {
 
 # A downloaded release whose package.json is $1
 s_release() {
-    mkdir -p "$HOME/src/seerr-3.5.2"
+    # in the /tmp form: tar reads "C:/..." as a remote host
+    mkdir -p "$HOME/src/seerr-3.5.2" "$T_TMP/downloads"
+    export TMPDIR="$T_TMP/downloads"
     printf '%s\n' "$1" > "$HOME/src/seerr-3.5.2/package.json"
     printf '// new release\n' > "$HOME/src/seerr-3.5.2/new-release"
     printf 'export default {\n  experimental: {\n    scrollRestoration: true,\n  },\n};\n' \
@@ -271,6 +273,31 @@ test_deps_refuses_a_node_outside_the_range() {
     t_not_called '^npm '
 }
 
+# For example an npm "prefix" in ~/.npmrc: the binary is there, and nvm refuses to work with it
+test_deps_names_the_log_when_nvm_will_not_use_the_downloaded_node() {
+    fx_ours standalone; REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
+    local step out
+    for step in 'install/failed to install' 'use/Failed to activate' 'which/did not say where'; do
+        s_nvm; FAILING="${step%%/*}"
+        # shellcheck disable=SC2329 # called by seerr.sh
+        nvm() {
+            if [[ "$1" == "$FAILING" ]]; then
+                printf 'nvm is not compatible with the npm config "prefix" (%s)\n' "$FAILING" >&2
+                return 11
+            fi
+            case "$1" in
+                ls-remote) s_listing ;;
+                which) printf '%s\n' "$HOME/.fake/bin/node" ;;
+            esac
+        }
+        out="$( (_deps) 2>&1 )"; t_eq 1 "$?" "$FAILING"
+        t_contains "$out" "${step#*/}"
+        # shellcheck disable=SC2154 # set by seerr.sh
+        t_contains "$out" "see $log"
+        t_contains "$(cat "$log")" "npm config \"prefix\" ($FAILING)"
+    done
+}
+
 # A source build of Node would take longer and more CPUs than the shared host allows
 test_deps_installs_node_from_a_binary_only() {
     fx_ours standalone; s_nvm; REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
@@ -358,7 +385,25 @@ test_release_fetch_refuses_a_release_that_does_not_say_what_it_needs() {
         s_release "$pkg"
         out="$( (_release_fetch) 2>&1 )"; t_eq 1 "$?" "$pkg"
         t_contains "$out" "does not say"
+        t_eq "" "$(find "$T_TMP/downloads" -type f)" "left behind: $pkg"
     done
+}
+
+test_release_fetch_removes_a_download_it_cannot_use() {
+    s_release '{}'
+    fx_ours standalone
+    local out
+    # no package.json in the archive
+    rm "$HOME/src/seerr-3.5.2/package.json"; s_pack
+    out="$( (_release_fetch) 2>&1 )"; t_eq 1 "$?"
+    t_contains "$out" "Could not read package.json"
+    t_eq "" "$(find "$T_TMP/downloads" -type f)" "unreadable archive"
+    # a download that stops part way
+    # shellcheck disable=SC2329 # called by seerr.sh
+    curl() { local o="${!#}"; printf 'part' > "$o"; return 18; }
+    out="$( (_release_fetch) 2>&1 )"; t_eq 1 "$?"
+    t_contains "$out" "Download failed"
+    t_eq "" "$(find "$T_TMP/downloads" -type f)" "partial download"
 }
 
 test_release_fetch_stops_without_a_temporary_file() {
@@ -395,6 +440,36 @@ t_tree() {
 t_old_install_kept() {
     t_eq "$1" "$(t_tree "$HOME/seerr.previous")" "the old install changed"
     t_nofile "$HOME/seerr/committag.json"
+    # The new folder says itself that its build did not finish
+    t_file "$HOME/seerr/.seerr-build-unfinished"
+}
+
+# The flag is there from the moment the new folder exists, names the release and the time, and goes
+# only when the build has finished
+test_build_flags_its_folder_as_unfinished_until_it_is_done() {
+    s_build
+    # shellcheck disable=SC2329 # called by seerr.sh
+    pnpm() {
+        _t_record "pnpm $*"
+        [[ ! -f "$HOME/seerr/.seerr-build-unfinished" ]] ||
+            _t_record "flag at pnpm ${!#}: $(tr '\n' ' ' < "$HOME/seerr/.seerr-build-unfinished")"
+    }
+    # shellcheck disable=SC2329 # called by seerr.sh
+    tar() { [[ ! -f "$HOME/seerr/.seerr-build-unfinished" ]] || _t_record "flag at tar"; command tar "$@"; }
+    _seerr_build > /dev/null; t_eq 0 "$?"
+    t_called '^flag at tar$'
+    t_called '^flag at pnpm --frozen-lockfile: TAG=v3\.5\.2 TIME=20[0-9]{6}-[0-9]{6} $'
+    t_called '^flag at pnpm build: TAG=v3\.5\.2 '
+    t_file "$HOME/seerr/committag.json"; t_nofile "$HOME/seerr/.seerr-build-unfinished"
+    t_nofile "$HOME/seerr.previous/.seerr-build-unfinished"
+}
+test_build_that_cannot_flag_its_folder_does_not_go_on() {
+    s_build
+    local out
+    # shellcheck disable=SC2329 # called by seerr.sh
+    date() { return 1; }
+    out="$( (_seerr_build) 2>&1 )"; t_eq 1 "$?"
+    t_contains "$out" "not finished"; t_not_called '^pnpm '
 }
 
 test_build_refuses_while_an_older_copy_cannot_be_removed() {
@@ -440,6 +515,16 @@ test_build_limits_the_cpus_of_the_build() {
     t_file "$HOME/seerr/committag.json"
 }
 
+test_build_edits_another_cpu_limit_to_its_own() {
+    local shipped
+    for shipped in 'cpus: 32,' 'cpus: 60' 'cpus:1,' 'cpus: 6,' '// cpus: 2'; do
+        rm -rf "$HOME/seerr" "$HOME/seerr.previous"
+        s_build "$(printf 'export default {\n  experimental: {\n    %s\n  },\n};' "$shipped")"
+        _seerr_build > /dev/null; t_eq 0 "$?" "$shipped"
+        t_eq "1" "$(grep -cE '^[[:space:]]*cpus: 6,?$' "$HOME/seerr/next.config.mjs")" "$shipped"
+    done
+}
+
 t_refuses_to_build_unlimited() {
     local before out
     before="$(t_tree "$HOME/seerr")"
@@ -457,6 +542,16 @@ test_build_refuses_a_release_without_the_known_configuration_file() {
 test_build_refuses_a_configuration_the_limit_cannot_go_into() {
     s_build 'export default { reactStrictMode: true };'
     t_refuses_to_build_unlimited
+}
+
+# A value that is not a plain number cannot be set to the limit
+test_build_refuses_a_cpu_limit_it_cannot_set() {
+    local shipped
+    for shipped in 'cpus: os.cpus().length,' 'cpus: 6 * 4,' 'cpus: 4 * 8,' 'cpus: 1.5,' '"cpus": 32,'; do
+        rm -rf "$HOME/seerr" "$HOME/seerr.previous"
+        s_build "$(printf 'export default {\n  experimental: {\n    %s\n  },\n};' "$shipped")"
+        t_refuses_to_build_unlimited
+    done
 }
 
 # $1 = what the failure must say
@@ -532,8 +627,6 @@ test_build_keeps_the_previous_install_and_leaves_services_alone() {
     t_file "$HOME/seerr/new-release"
     t_eq "v3.5.2" "$(command jq -r .commitTag < "$HOME/seerr/committag.json" | tr -d '\r')"
     t_file "$HOME/seerr.previous/dist/index.js"
-    t_eq "" "$SEERR_BACKUP_DIR"
-    t_eq "0 0 0" "$SEERR_WAS_ACTIVE $PROXY_WAS_ACTIVE $RESTART_SEERR_ON_EXIT"
     t_called '^pnpm --dir .*/seerr install --frozen-lockfile'
     t_called '^pnpm --dir .*/seerr build'
     t_not_called '^systemctl'

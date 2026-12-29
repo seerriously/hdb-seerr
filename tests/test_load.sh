@@ -6,6 +6,15 @@ test_sourcing_defines_functions_and_runs_nothing() {
     t_eq "function" "$(type -t _main)"
     t_nofile "$HOME/.fake/calls"          # sourcing called no system command
 }
+# What the exit trap of the old script acted on is gone: a change is undone from its backup only
+test_no_state_of_the_old_exit_trap_is_left() {
+    local name
+    for name in RESTART_SEERR_ON_EXIT SEERR_BACKUP_DIR SEERR_WAS_ACTIVE PROXY_WAS_ACTIVE LAST_SEERR_PORT LAST_SEERR_HOST; do
+        t_eq "" "$(declare -p "$name" 2>/dev/null)" "$name"
+        t_eq "0" "$(grep -cE "(^|[^A-Z_])$name([^A-Z_]|\$)" "$T_ROOT/seerr.sh")" "$name in seerr.sh"
+    done
+    t_eq "" "$(declare -F _reinstall _port_owner)"
+}
 test_running_without_a_terminal_is_refused() {
     local out rc
     out="$(bash "$T_ROOT/seerr.sh" < /dev/null 2>&1)"; rc=$?
