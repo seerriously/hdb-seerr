@@ -82,12 +82,201 @@ test_status_names_the_subnet_address_when_seerr_and_the_proxy_are_on_it() {
     local out; out="$(_action_status)"
     t_eq "" "$(grep -E 'problem|Why:|Fix:' <<< "$out" || true)"
     t_contains "$out" "port 12345 on"; t_contains "$out" "10.0.0.5:12345/api/v1/status"
-    t_contains "$out" "port 5054 to"; t_contains "$out" "10.0.0.5:12345 at"; t_contains "$out" "also listening on"
+    t_contains "$out" "10.0.0.5:5054"; t_contains "$out" "match the configuration above"
     # The proxy is asked where it always listens, and at the second address it is to listen on
     t_called "^curl .*http://127\.0\.0\.1:5054$OMBI_BASE_PATH/api/v1/status"
-    t_called "^curl .*http://10\.0\.0\.5:5054$OMBI_BASE_PATH/api/v1/status"; t_contains "$out" "On the subnet"
+    t_called "^curl .*http://10\.0\.0\.5:5054$OMBI_BASE_PATH/api/v1/status"; t_contains "$out" "Proxy answers        http://10.0.0.5:5054"
     t_called '^curl .*http://10\.0\.0\.5:12345/api/v1/status'
     t_not_called '^curl .*http://127\.0\.0\.1:12345/'
+}
+
+# --- What is configured behind the proxy, and the fallback apart from it ------------
+
+# Seerr and the proxy as the option "Subnet Everywhere" leaves them
+s_healthy_subnet() {
+    s_healthy_proxy
+    sed -i 's/^HOST=.*/HOST=10.0.0.5/' "$HOME/seerr/env.conf"
+    sed -i 's|^Environment=BASE_PATH=.*|&\nEnvironment=TARGET_HOST=10.0.0.5\nEnvironment=LISTEN_HOST=10.0.0.5|' "$HOME/.config/systemd/user/seerr-proxy.service"
+}
+
+# The page as it is read, from the heading of the proxy on. What it writes as an error is left in
+# $HOME/err.
+s_proxy_part() {
+    _action_status 2> "$HOME/err" | sed -e 's/\x1b\[[0-9;]*[mK]//g' | sed -n '/^  SUBPATH PROXY$/,$p'
+}
+
+# A row of a check as it is read  $1 = mark  $2 = name  $3 = detail
+s_row() {
+    printf '  %s  %-20s %s\n' "$1" "$2" "$3"
+}
+
+# A name and its value above the checks of the proxy  $1 = name  $2 = value
+s_set() {
+    printf '  %-23s %s\n' "$1" "$2"
+}
+
+# Loopback: what is configured first, every address 127.0.0.1, one row for the answer of the proxy
+test_status_states_what_is_configured_behind_the_proxy_on_loopback() {
+    s_healthy_proxy
+    local part base="$OMBI_BASE_PATH"
+    part="$(s_proxy_part)"; t_eq "" "$(cat "$HOME/err")"
+    t_eq "$(
+        printf '  SUBPATH PROXY\n'
+        s_set "Mode" "Loopback"
+        s_set "Seerr listens on" "127.0.0.1:12345"
+        s_set "Proxy listens on" "127.0.0.1:5054"
+        s_set "Proxy serves" "$base"
+        printf '\n'
+        s_row "$G_CHECK" "Ombi route" "port 5054"
+        s_row "$G_CHECK" "Ombi" "not enabled and not running"
+        s_row "$G_CHECK" "Proxy service" "enabled and running"
+        s_row "$G_CHECK" "Proxy settings" "match the configuration above"
+        s_row "$G_CHECK" "Proxy port" "port 5054 is held by this script's proxy"
+        s_row "$G_CHECK" "Trust proxy" "on"
+        s_row "$G_CHECK" "Proxy answers" "http://127.0.0.1:5054$base/api/v1/status"
+        s_row "$G_CHECK" "Public address" "https://host.test$base/api/v1/status"
+        printf '\n'
+        printf '  Seerr:          https://host.test%s\n' "$base"
+    )" "$(head -n 16 <<< "$part")"
+    local out; out="$(_action_status)"
+    [[ "$out" != *"FALLBACK"* && "$out" != *"Kept so"* && "$out" != *"Proxy on 127.0.0.1"* ]] || _t_die "a fallback on loopback"
+    [[ "$out" != *"10.0.0.5"* ]] || _t_die "a subnet address on loopback"
+    t_boxes_stand_alone "$out"
+}
+
+# Subnet Everywhere: the subnet address alone above, and 127.0.0.1 under a heading of its own, with
+# what it is kept for in a box
+test_status_states_the_subnet_configuration_and_keeps_the_fallback_apart() {
+    s_healthy_subnet
+    local part base="$OMBI_BASE_PATH"
+    part="$(s_proxy_part)"; t_eq "" "$(cat "$HOME/err")"
+    t_eq "$(
+        printf '  SUBPATH PROXY\n'
+        s_set "Mode" "Subnet Everywhere"
+        s_set "Seerr listens on" "10.0.0.5:12345"
+        s_set "Proxy listens on" "10.0.0.5:5054"
+        s_set "Proxy serves" "$base"
+        printf '\n'
+        s_row "$G_CHECK" "Ombi route" "port 5054"
+        s_row "$G_CHECK" "Ombi" "not enabled and not running"
+        s_row "$G_CHECK" "Proxy service" "enabled and running"
+        s_row "$G_CHECK" "Proxy settings" "match the configuration above"
+        s_row "$G_CHECK" "Proxy port" "port 5054 is held by this script's proxy"
+        s_row "$G_CHECK" "Trust proxy" "on"
+        s_row "$G_CHECK" "Proxy answers" "http://10.0.0.5:5054$base/api/v1/status"
+        s_row "$G_CHECK" "Public address" "https://host.test$base/api/v1/status"
+        printf '\n'
+        printf '  FALLBACK\n'
+        s_row "$G_CHECK" "Proxy on 127.0.0.1" "http://127.0.0.1:5054$base/api/v1/status"
+        printf '\n'
+        printf '  %s%s %s  INFO\n' "$G_TL" "$G_HZ" "$G_INFO"
+        printf '  %s  Kept so a host whose route leads to 127.0.0.1 keeps working.\n' "$G_VT"
+        printf '  %s%s\n' "$G_BL" "$(_repeat_char "$G_HZ" 70)"
+        printf '\n'
+        printf '  Seerr:          https://host.test%s\n' "$base"
+    )" "$(head -n 23 <<< "$part")"
+    # Nothing above the fallback names 127.0.0.1, in the checks of Seerr either
+    local out; out="$(_action_status)"
+    [[ "${out%%FALLBACK*}" != *"127.0.0.1"* ]] || _t_die "127.0.0.1 is named above the fallback"
+    t_contains "$out" "${C_BLUE}${G_INFO}  INFO${C_RESET}"
+    t_boxes_stand_alone "$out"
+}
+
+# The proxy does not answer on its second address: the problem is the row of the main group
+test_status_shows_a_second_address_that_does_not_answer_as_the_answer_of_the_proxy() {
+    s_healthy_subnet
+    curl() { [[ "$*" != *"//10.0.0.5:5054"* ]] || return 7; _t_curl "$@"; }
+    local part; part="$(s_proxy_part)"
+    t_contains "$part" "$(s_row "$G_CROSS" "Proxy answers" "the proxy does not answer on 10.0.0.5:5054")"$'\n'"       Why:  The proxy serves 127.0.0.1 alone."
+    t_contains "$part" "       Fix:  run 'systemctl --user restart seerr-proxy', then read"
+    t_contains "$part" "  FALLBACK"$'\n'"$(s_row "$G_CHECK" "Proxy on 127.0.0.1" "http://127.0.0.1:5054$OMBI_BASE_PATH/api/v1/status")"$'\n\n'"  ${G_TL}${G_HZ} ${G_INFO}  INFO"
+    t_contains "$part" "1 problem(s) found."
+    t_boxes_stand_alone "$(_action_status)"
+}
+
+# The proxy does not answer on 127.0.0.1 while it does on its second address: the problem is the
+# row of the fallback
+test_status_shows_a_proxy_that_does_not_answer_on_loopback_as_the_fallback() {
+    s_healthy_subnet
+    curl() { [[ "$*" != *"//127.0.0.1:5054"* ]] || return 7; _t_curl "$@"; }
+    local part; part="$(s_proxy_part)"
+    t_contains "$part" "$(s_row "$G_CHECK" "Proxy answers" "http://10.0.0.5:5054$OMBI_BASE_PATH/api/v1/status")"$'\n'"$(s_row "$G_CHECK" "Public address" "https://host.test$OMBI_BASE_PATH/api/v1/status")"
+    t_contains "$part" "  FALLBACK"$'\n'"$(s_row "$G_CROSS" "Proxy on 127.0.0.1" "Seerr does not answer through the proxy (port 5054)")"$'\n'"       Why:  Without this, $OMBI_BASE_PATH does not reach Seerr."$'\n'"       Fix:  run \"Configure Subpath Proxy\""$'\n\n'"  ${G_TL}${G_HZ} ${G_INFO}  INFO"
+    t_contains "$part" '1 problem(s) found. Start with: run "Configure Subpath Proxy"'
+    t_boxes_stand_alone "$(_action_status)"
+}
+
+# What cannot be read is said to be not set: nothing is guessed, and nothing fails
+test_status_says_what_of_the_configuration_is_not_set() {
+    s_healthy_proxy
+    local unit="$HOME/.config/systemd/user/seerr-proxy.service" part
+    # A port that is no number, no path, an address the proxy does not use, and Seerr without a port
+    sed -i -e 's|^Environment=PROXY_PORT=.*|Environment=PROXY_PORT=abc|' -e 's|^Environment=BASE_PATH=.*|Environment=LISTEN_HOST=0.0.0.0|' "$unit"
+    sed -i 's/^PORT=.*/PORT=nothing/' "$HOME/seerr/env.conf"
+    part="$(s_proxy_part)"; t_eq "" "$(cat "$HOME/err")"
+    t_eq "$(
+        printf '  SUBPATH PROXY\n'
+        s_set "Mode" "Loopback"
+        s_set "Seerr listens on" "not set"
+        s_set "Proxy listens on" "not set"
+        s_set "Proxy serves" "not set"
+    )" "$(head -n 5 <<< "$part")"
+    [[ "$part" != *"FALLBACK"* ]] || _t_die "a fallback without a second address"
+    # Seerr without an address of its own listens on every interface
+    printf '%s\n' PORT=12345 "CONFIG_DIRECTORY=$HOME/.config/seerr" > "$HOME/seerr/env.conf"
+    t_contains "$(s_proxy_part)" "$(s_set "Seerr listens on" "every interface, port 12345")"
+    # No unit, and no env.conf
+    rm "$unit" "$HOME/seerr/env.conf"
+    part="$(s_proxy_part)"; t_eq "" "$(cat "$HOME/err")"
+    t_eq "$(
+        printf '  SUBPATH PROXY\n'
+        s_set "Mode" "not set"
+        s_set "Seerr listens on" "not set"
+        s_set "Proxy listens on" "not set"
+        s_set "Proxy serves" "not set"
+    )" "$(head -n 5 <<< "$part")"
+    t_contains "$part" "seerr-proxy.service does not exist"
+}
+
+# At a terminal the values of the configuration start in the column of the details of the checks
+test_status_sets_the_configuration_in_the_columns_of_the_checks_at_a_terminal() {
+    s_healthy_subnet
+    # shellcheck disable=SC2034 # read by seerr.sh
+    STYLE_RICH=1
+    tput() { [[ "${1:-}" != "cols" ]] || echo 80; }
+    local part row
+    part="$(s_proxy_part)"
+    t_contains "$part" "$(s_set "Mode" "Subnet Everywhere")"$'\n'"$(s_set "Seerr listens on" "10.0.0.5:12345")"
+    t_contains "$part" "$(s_set "Proxy serves" "$OMBI_BASE_PATH")"$'\n\n'"$(s_row "$G_CHECK" "Ombi route" "port 5054")"
+    t_contains "$(_action_status)" "$(printf '  %s%-23s%s %s' "$C_TEXT" "Proxy serves" "$C_RESET" "${C_PATH}$OMBI_BASE_PATH${C_RESET}")"
+    while IFS= read -r row; do
+        ((${#row} < 80)) || _t_die "a row of ${#row} columns: [$row]"
+    done <<< "$part"
+}
+
+# What the page shows is all that changed: the checks are the ones they were, in their order, each
+# with its state and with whether an action is undone for it
+test_the_checks_behind_the_page_are_as_they_were() {
+    s_healthy_subnet
+    _detect; _run_checks 1 full
+    t_contains " ${CHK_ID[*]} " " ombi_route ombi_stopped proxy_service proxy_config port_owner trust_proxy proxy_answers proxy_subnet public_url "
+    local i seen=""
+    for ((i = 0; i < ${#CHK_ID[@]}; i++)); do
+        case "${CHK_ID[i]}" in
+            proxy_answers | proxy_subnet | proxy_config) seen+="${CHK_ID[i]}=${CHK_GROUP[i]},${CHK_STATE[i]},${CHK_CRITICAL[i]} " ;;
+        esac
+    done
+    t_eq "proxy_config=proxy,pass,0 proxy_answers=proxy,pass,1 proxy_subnet=proxy,pass,0 " "$seen"
+    t_eq pass "$(_chk_state proxy_answers)"
+    # Without a second address there is no check of one, and the one on 127.0.0.1 is what it was
+    s_healthy_proxy; _detect; _run_checks 1 full
+    t_eq "na pass" "$(_chk_state proxy_subnet) $(_chk_state proxy_answers)"
+    # The proxy answers on its second address alone: the check on 127.0.0.1 still fails, and is critical
+    s_healthy_subnet
+    curl() { [[ "$*" != *"//127.0.0.1:5054"* ]] || return 7; _t_curl "$@"; }
+    _detect; _run_checks 1 full
+    t_eq "problem pass" "$(_chk_state proxy_answers) $(_chk_state proxy_subnet)"
+    ! _checks_critical_ok || _t_die "a proxy that does not answer on 127.0.0.1 is no longer critical"
 }
 
 test_status_blames_the_route_when_only_the_public_address_fails() {

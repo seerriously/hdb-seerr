@@ -247,7 +247,9 @@ test_configure_proxy_applies_the_option_and_takes_it_back() {
     t_eq "$N_ON" "$(n_addresses)"; n_one_address_behind_the_proxy
     local out; out="$(cat "$HOME/out")"
     t_contains "$out" "Stopping Seerr, which moves to 10.0.0.5:12345"
-    t_contains "$out" "Subpath proxy: 127.0.0.1:5054 and 10.0.0.5:5054 -> 10.0.0.5:12345"
+    # The subnet address alone in the line of the proxy, and 127.0.0.1 in a line of its own under it
+    t_contains "$out" "Subpath proxy: 10.0.0.5:5054 -> 10.0.0.5:12345${C_RESET}"$'\n'"     ${C_MUTED}Fallback: 127.0.0.1:5054, kept for a host whose route leads there${C_RESET}"
+    t_eq "" "$(grep '127\.0\.0\.1' "$HOME/out" | grep '10\.0\.0\.5' || true)" "a line that names both addresses"
     t_contains "$out" "Ready:"; t_contains "$out" "https://host.test$OMBI_BASE_PATH"
     t_eq 1 "$(grep -cE '^systemctl --user stop seerr$' "$HOME/.fake/calls")"
     t_eq 1 "$(grep -cE '^systemctl --user (start|restart) seerr$' "$HOME/.fake/calls")"
@@ -267,6 +269,7 @@ test_configure_proxy_applies_the_option_and_takes_it_back() {
     out="$(cat "$HOME/out")"
     t_contains "$out" "Stopping Seerr, which moves to 127.0.0.1:12345"
     t_contains "$out" "Subpath proxy: 127.0.0.1:5054 -> 127.0.0.1:12345"; t_contains "$out" "Ready:"
+    [[ "$out" != *"Fallback"* ]] || _t_die "a fallback is named on loopback"
     t_eq "$(printf '%s\n' "Environment=PROXY_PORT=5054" "Environment=TARGET_PORT=12345" "Environment=BASE_PATH=$OMBI_BASE_PATH" "Type=exec")" \
         "$(sed -n '/^\[Service\]$/,/^Type=/p' "$HOME/.config/systemd/user/seerr-proxy.service" | sed 1d)"
     t_called '^curl .*http://127\.0\.0\.1:12345/api/v1/status'

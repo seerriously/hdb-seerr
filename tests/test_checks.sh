@@ -933,18 +933,23 @@ test_chk_proxy_config() {
     _t_check proxy_config problem
 }
 
-# What it says names the addresses in use: nothing more than before for 127.0.0.1
-test_chk_proxy_config_names_the_addresses_of_the_unit() {
+# Settings that pass name no address: Status / Help states the ports, the addresses and the path
+# above its checks, and this row points there, whatever addresses the unit names
+test_chk_proxy_config_that_passes_points_to_the_configuration_above() {
     _t_proxy
     local unit="$HOME/.config/systemd/user/seerr-proxy.service"
     _t_check proxy_config pass
-    t_eq "port 5054 to port 12345 at $OMBI_BASE_PATH" "${CHK_DETAIL[0]}"
+    t_eq "match the configuration above" "${CHK_DETAIL[0]}"
     sed -i 's|^Environment=BASE_PATH=.*|&\nEnvironment=TARGET_HOST=10.0.0.5\nEnvironment=LISTEN_HOST=10.0.0.5|' "$unit"
     _t_check proxy_config pass
-    t_eq "port 5054 to 10.0.0.5:12345 at $OMBI_BASE_PATH, also listening on 10.0.0.5:5054" "${CHK_DETAIL[0]}"
+    t_eq "match the configuration above" "${CHK_DETAIL[0]}"
     sed -i 's|^Environment=LISTEN_HOST=.*|Environment=LISTEN_HOST=0.0.0.0|' "$unit"
     _t_check proxy_config pass
-    t_eq "port 5054 to 10.0.0.5:12345 at $OMBI_BASE_PATH" "${CHK_DETAIL[0]}" "an address the proxy does not use is not named"
+    t_eq "match the configuration above" "${CHK_DETAIL[0]}"
+    # What is wrong is still said in full
+    _t_unit_line PROXY_PORT 999
+    _t_check proxy_config problem
+    t_eq "it listens on port 999, Ombi's port is 5054" "${CHK_DETAIL[0]}"
 }
 
 test_chk_port_owner() {

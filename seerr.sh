@@ -3301,6 +3301,14 @@ _proxy_target_host() {
     printf '%s\n' "${host:-127.0.0.1}"
 }
 
+# Print the second address the proxy listens on, beside 127.0.0.1, where it always listens: the one
+# its unit names for that, and nothing when it names none or one the proxy does not take
+_proxy_second_host() {
+    local also
+    also="$(_proxy_unit_host LISTEN_HOST)"
+    [[ -z "$also" || "$also" == "127.0.0.1" ]] || printf '%s\n' "$also"
+}
+
 _write_proxy_script() {
     cat > "$SEERR_DIR/proxy.mjs" << 'EOF'
 import http from 'node:http';
@@ -5168,7 +5176,7 @@ _chk_proxy_service() {
 }
 
 _chk_proxy_config() {
-    local unit="$SYSTEMD_DIR/seerr-proxy.service" port listen target base detail="" host also
+    local unit="$SYSTEMD_DIR/seerr-proxy.service" port listen target base detail=""
     port="$(_detect_ombi_port)"
     listen="$(_env_conf_get Environment=PROXY_PORT "$unit")"
     target="$(_env_conf_get Environment=TARGET_PORT "$unit")"
@@ -5186,13 +5194,8 @@ _chk_proxy_config() {
         _chk_add proxy_config proxy problem 0 "$detail" "Requests do not get from the web server to Seerr." \
             'run "Configure Subpath Proxy"'
     else
-        # The addresses are named where the unit names them: without, both are 127.0.0.1
-        host="$(_proxy_target_host)"
-        also="$(_proxy_unit_host LISTEN_HOST)"
-        detail="port $listen to port $target at $base"
-        [[ "$host" == "127.0.0.1" ]] || detail="port $listen to $host:$target at $base"
-        [[ -z "$also" || "$also" == "127.0.0.1" ]] || detail+=", also listening on $also:$listen"
-        _chk_add proxy_config proxy pass 0 "$detail" "" 'run "Configure Subpath Proxy"'
+        # The ports, the addresses and the path are stated above the checks of the proxy, once
+        _chk_add proxy_config proxy pass 0 "match the configuration above" "" 'run "Configure Subpath Proxy"'
     fi
 }
 
@@ -6449,7 +6452,7 @@ _action_route_note() {
 # through the proxy afterwards.
 _action_proxy() {
     local node_bin="" proxy_port="" target_port="" has_route=1 ombi_off=0 env_before="" restart=0
-    local host="127.0.0.1" listens=""
+    local host="127.0.0.1"
 
     _txn_prepare proxy 1
     TXN_OMBI_TURNING_OFF=0
@@ -6550,9 +6553,11 @@ _action_proxy() {
 
     # Keeps the change, or undoes it and ends the run
     _txn_commit
-    # The proxy always listens on 127.0.0.1, and on the address of Seerr as well when that is another
-    [[ "$host" == "127.0.0.1" ]] || listens=" and ${host}:${proxy_port}"
-    _ok "Subpath proxy: 127.0.0.1:${proxy_port}${listens} -> ${host}:${target_port}"
+    # The address in use is named alone. The proxy always listens on 127.0.0.1: beside another
+    # address that is its fallback, said in a line of its own.
+    _ok "Subpath proxy: ${host}:${proxy_port} -> ${host}:${target_port}"
+    [[ "$host" == "127.0.0.1" ]] ||
+        _info "Fallback: 127.0.0.1:${proxy_port}, kept for a host whose route leads there"
     # A proxy that did not answer before either is no reason to undo the change, and no reason to call
     # an address ready that leads nowhere
     if [[ "$(_chk_state proxy_answers)" != "pass" ]]; then
@@ -6851,7 +6856,8 @@ _replaced_dirs() {
     done | sort -V
 }
 
-# Print what Status / Help calls a check  $1 = id
+# Print what Status / Help calls a check  $1 = id  $2 = 1 when the proxy listens on a second
+# address, which is then where its answer is asked for, 127.0.0.1 being its fallback (optional, 0)
 _status_label() {
     case "$1" in
         app) printf 'App' ;;
@@ -6871,46 +6877,107 @@ _status_label() {
         proxy_config) printf 'Proxy settings' ;;
         port_owner) printf 'Proxy port' ;;
         trust_proxy) printf 'Trust proxy' ;;
-        proxy_answers) printf 'Through the proxy' ;;
-        proxy_subnet) printf 'On the subnet' ;;
+        proxy_answers)
+            if [[ "${2:-0}" -eq 1 ]]; then
+                printf 'Proxy on 127.0.0.1'
+            else
+                printf 'Proxy answers'
+            fi
+            ;;
+        proxy_subnet) printf 'Proxy answers' ;;
         public_url) printf 'Public address' ;;
         no_proxy_leftover) printf 'Proxy leftovers' ;;
         *) printf '%s' "$1" ;;
     esac
 }
 
-# Print one line per check, the proxy's under a heading of their own in proxy mode. A problem and an
-# unknown also get their reason and fix.
+# The line of one check. A problem and an unknown also get their reason and fix.
+# $1 = the number of the check  $2 = 1 when the proxy listens on a second address (see _status_label)
+_status_print_row() {
+    local i="$1" color mark detail
+    case "${CHK_STATE[i]}" in
+        pass) color="$C_GREEN" mark="$G_CHECK" ;;
+        problem) color="$C_RED" mark="$G_CROSS" ;;
+        unknown) color="$C_AMBER" mark="?" ;;
+        *) color="$C_MUTED" mark="-" ;;
+    esac
+    # The detail starts in column 26, and the reason and the fix in column 13
+    _style_text "${CHK_DETAIL[i]}" "" 26
+    detail="$REPLY"
+    printf '  %b%s%b  %-20s %s\n' "$color" "$mark" "$C_RESET" "$(_status_label "${CHK_ID[i]}" "$2")" "$detail"
+    GAP_OPEN=0
+    [[ "${CHK_STATE[i]}" == "problem" || "${CHK_STATE[i]}" == "unknown" ]] || return 0
+    if [[ -n "${CHK_WHY[i]}" ]]; then
+        _style_text "${CHK_WHY[i]}" "" 13
+        printf '       Why:  %s\n' "$REPLY"
+    fi
+    if [[ -n "${CHK_FIX[i]}" ]]; then
+        _style_text "${CHK_FIX[i]}" "" 13
+        printf '       Fix:  %s\n' "$REPLY"
+    fi
+}
+
+# A name and its value above the checks of the proxy, the value in the column of their details
+# $1 = name  $2 = value
+_status_set() {
+    _style_text "$2" "" 26
+    printf '  %b%-23s%b %s\n' "$C_TEXT" "$1" "$C_RESET" "$REPLY"
+    GAP_OPEN=0
+}
+
+# What is configured behind the proxy, above its checks: read from the proxy's unit and from
+# env.conf, where the checks read it. What cannot be read there is said to be not set, never guessed.
+# With a second address for the proxy that address is the one named: 127.0.0.1, where the proxy
+# listens as well, is its fallback and has a group of its own under the checks.
+_status_print_proxy_config() {
+    local unit="$SYSTEMD_DIR/seerr-proxy.service" mode="not set" seerr="not set" proxy="not set"
+    local second="" host port listen base
+    if [[ -f "$unit" ]]; then
+        mode="Loopback"
+        second="$(_proxy_second_host)"
+        [[ -z "$second" ]] || mode="Subnet Everywhere"
+    fi
+    port="$(_env_conf_get PORT)" || port=""
+    host="$(_env_conf_get HOST)" || host=""
+    if [[ "$port" =~ ^[0-9]+$ ]]; then
+        seerr="every interface, port $port"
+        [[ -z "$host" ]] || seerr="${host}:${port}"
+    fi
+    listen="$(_env_conf_get Environment=PROXY_PORT "$unit")" || listen=""
+    [[ ! "$listen" =~ ^[0-9]+$ ]] || proxy="${second:-127.0.0.1}:${listen}"
+    base="$(_env_conf_get Environment=BASE_PATH "$unit")" || base=""
+    _status_set "Mode" "$mode"
+    _status_set "Seerr listens on" "$seerr"
+    _status_set "Proxy listens on" "$proxy"
+    _status_set "Proxy serves" "${base:-not set}"
+}
+
+# Print one line per check, the proxy's under a heading of their own in proxy mode, below what is
+# configured there. A proxy that listens on a second address is asked for its answer at that one in
+# the group of the proxy, and at 127.0.0.1 in a group of its own, so that no group names both.
 _status_print_checks() {
-    local i color mark headed=0 detail
+    local i headed=0 second=0 fallback=""
+    [[ "$(_chk_state proxy_subnet)" == "na" ]] || second=1
     _heading "SEERR"
     for ((i = 0; i < ${#CHK_ID[@]}; i++)); do
         if [[ "$CHK_MODE" -eq 1 && "${CHK_GROUP[i]}" == "proxy" && "$headed" -eq 0 ]]; then
             _gap
             _heading "SUBPATH PROXY"
+            _status_print_proxy_config
+            _gap
             headed=1
         fi
-        case "${CHK_STATE[i]}" in
-            pass) color="$C_GREEN" mark="$G_CHECK" ;;
-            problem) color="$C_RED" mark="$G_CROSS" ;;
-            unknown) color="$C_AMBER" mark="?" ;;
-            *) color="$C_MUTED" mark="-" ;;
-        esac
-        # The detail starts in column 26, and the reason and the fix in column 13
-        _style_text "${CHK_DETAIL[i]}" "" 26
-        detail="$REPLY"
-        printf '  %b%s%b  %-20s %s\n' "$color" "$mark" "$C_RESET" "$(_status_label "${CHK_ID[i]}")" "$detail"
-        GAP_OPEN=0
-        [[ "${CHK_STATE[i]}" == "problem" || "${CHK_STATE[i]}" == "unknown" ]] || continue
-        if [[ -n "${CHK_WHY[i]}" ]]; then
-            _style_text "${CHK_WHY[i]}" "" 13
-            printf '       Why:  %s\n' "$REPLY"
+        if [[ "$second" -eq 1 && "${CHK_ID[i]}" == "proxy_answers" ]]; then
+            fallback="$i"
+            continue
         fi
-        if [[ -n "${CHK_FIX[i]}" ]]; then
-            _style_text "${CHK_FIX[i]}" "" 13
-            printf '       Fix:  %s\n' "$REPLY"
-        fi
+        _status_print_row "$i" "$second"
     done
+    [[ -n "$fallback" ]] || return 0
+    _gap
+    _heading "FALLBACK"
+    _status_print_row "$fallback" 1
+    _note "Kept so a host whose route leads to 127.0.0.1 keeps working."
 }
 
 # What to do about the results: where to start and every fix once, in one box, or where Seerr is
