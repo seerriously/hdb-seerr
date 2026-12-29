@@ -7007,10 +7007,15 @@ _menu_layout() {
     fi
 }
 
+# Show the menu until an action is chosen. Sets MENU_ACTION, USE_OMBI_PROXY and AUTO_CONFIG_APPS.
+# When the menu comes back after Status / Help it is as it was left:  $1 = the proxy option
+# $2 = the apps option  $3 = the action the highlight is on. Each is "" or left out on the first
+# showing, where the install decides.
 _menu() {
     local selected=0
-    # The action the highlight was on when a key changed an option, "" when none did
-    local keep="" i
+    # The action the highlight goes to when the list is next built: the one it was on when a key
+    # changed an option, or the one the menu was left on. "" when neither.
+    local keep="${3:-}" i
     local user_name
     user_name="$(whoami)"
 
@@ -7019,6 +7024,7 @@ _menu() {
     if [[ "$(_installed_proxy_mode)" == "1" ]]; then
         checked=1
     fi
+    [[ -z "${1:-}" ]] || checked="$1"
 
     local apps_label
     apps_label="$(_detect_installed_apps_label)"
@@ -7027,6 +7033,7 @@ _menu() {
 
     local auto_checked
     auto_checked="$(_menu_auto_option "$apps_label")"
+    [[ -z "${2:-}" ]] || auto_checked="$2"
 
     _status_summary
     local problems=0
@@ -7252,6 +7259,26 @@ _menu() {
     MENU_ACTION="${actions[$selected]}"
 }
 
+# Show the menu until an action is chosen that the run ends with. Status / Help changes nothing, so
+# after it any key brings the menu back, as it was left. Input that is closed on the status page (a
+# dropped session) ends the run through Exit.
+_menu_until_action() {
+    local key
+    _menu
+    while [[ "$MENU_ACTION" == "status" ]]; do
+        printf '\033[2J\033[H'
+        _action_status
+        printf '\n  %bPress any key to return to the menu%b\n' "$C_MUTED" "$C_RESET"
+        if ! IFS= read -rsn1 key; then
+            MENU_ACTION="exit"
+            return 0
+        fi
+        # An arrow or function key sends more bytes after Esc: they are not keys for the menu
+        [[ "$key" != $'\x1b' ]] || read -rsn2 -t 0.05 key || true
+        _menu "$USE_OMBI_PROXY" "$AUTO_CONFIG_APPS" status
+    done
+}
+
 _main() {
     if [[ ! -t 0 ]]; then
         printf '%s\n' "seerr.sh is interactive and needs a terminal on stdin. Run it directly: ./seerr.sh" >&2
@@ -7259,7 +7286,7 @@ _main() {
     fi
 
     _preflight
-    _menu
+    _menu_until_action
 
     case "$MENU_ACTION" in
         "install")
@@ -7282,10 +7309,6 @@ _main() {
             _start_log
             # In the mode Seerr is installed in, not the one the on-screen proxy toggle shows
             _action_auto_config || exit 1
-            ;;
-        "status")
-            printf '\033[2J\033[H'
-            _action_status
             ;;
         "restore")
             printf '\033[2J\033[H\n'

@@ -284,3 +284,45 @@ test_checkboxes_use_a_one_cell_mark() {
     t_contains "$out" "[x]"
     [[ "$out" != *"[$G_CHECK]"* ]] || _t_die "the wide tick is still drawn inside a checkbox"
 }
+
+# Status / Help changes nothing, so the run does not end after it: any key brings the menu back,
+# with the highlight still on Status / Help
+test_status_returns_to_the_menu() {
+    fx_none
+    _menu_until_action < <(printf 'jj\n \n q') > "$HOME/out"
+    t_eq "exit" "$MENU_ACTION"
+    t_eq 2 "$(grep -c 'Seerr is not installed' "$HOME/out")" "Enter on the menu that came back ran it again"
+    t_eq 2 "$(grep -c 'Press any key to return to the menu' "$HOME/out")"
+    t_contains "$(declare -f _main)" "_menu_until_action"
+}
+
+# The menu that comes back has the options as they were set, not as they are installed
+test_status_returns_to_the_menu_with_the_options_as_they_were() {
+    fx_none
+    _menu_until_action < <(printf 'ojjj\n k\n') > "$HOME/out"
+    t_eq "1 proxy" "$USE_OMBI_PROXY $MENU_ACTION" "one row up from Status / Help, the proxy still on"
+    t_eq 1 "$(grep -c 'Seerr is not installed' "$HOME/out")"
+}
+
+# An arrow key is three bytes: the two after Esc must not reach the menu, where Esc alone quits
+test_an_arrow_key_on_the_status_page_only_brings_the_menu_back() {
+    fx_none
+    _menu_until_action < <(printf 'jj\n\033[Ak\n') > "$HOME/out"
+    t_eq "reinstall" "$MENU_ACTION" "one row up from Status / Help"
+}
+
+# Input that ends on the status page (a dropped session) ends the run, and runs no action
+test_status_page_ends_the_run_when_the_input_is_closed() {
+    fx_none
+    _menu_until_action < <(printf 'jj\n') > "$HOME/out"
+    t_eq "exit" "$MENU_ACTION"
+    t_eq 1 "$(grep -c 'Seerr is not installed' "$HOME/out")"
+}
+
+# Any other action is handed back at once, for the run to carry out and end with
+test_another_action_does_not_show_the_status_page() {
+    fx_none
+    _action_status() { _t_die "Status / Help ran"; }
+    _menu_until_action < <(printf '\n') > "$HOME/out"
+    t_eq "install" "$MENU_ACTION"
+}
