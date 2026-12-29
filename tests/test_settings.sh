@@ -648,3 +648,82 @@ test_tautulli_is_not_added_without_an_answer_or_over_another_server_or_shape() {
     _settings_apply 0 1 > "$HOME/out"
     t_eq "$before" "$(_t_sum)" "a list"; t_contains "$(cat "$HOME/out")" "Tautulli: settings have an unknown shape, left unchanged"
 }
+
+# --- An app that answers on every address --------------------------------------
+
+# Its link gets this user's subnet address when one was found, and 127.0.0.1 when none was. An app
+# that names an address of its own keeps it.
+test_bind_address_for_every_address_becomes_the_subnet_address_or_loopback() {
+    local any own
+    for any in "" "*" "0.0.0.0" "::" "[::]"; do
+        SUBNET_IP=""; t_eq "127.0.0.1" "$(_normalize_bind_host "$any")" "[$any] without a subnet address"
+        SUBNET_IP=10.0.0.5; t_eq "10.0.0.5" "$(_normalize_bind_host "$any")" "[$any] with a subnet address"
+    done
+    for own in 10.9.9.9 127.0.0.1 localhost 192.168.1.2 "::1" app.test; do
+        SUBNET_IP=""; t_eq "$own" "$(_normalize_bind_host "$own")" "[$own] without a subnet address"
+        SUBNET_IP=10.0.0.5; t_eq "$own" "$(_normalize_bind_host "$own")" "[$own] with a subnet address"
+    done
+}
+
+# Radarr answers at this address and no longer at 127.0.0.1  $1 = the address
+s_radarr_answers_at() {
+    fake_http 127.0.0.1:7878 502 ''
+    fake_http "$1:7878/u/radarr/api/v3/qualityprofile" 200 '[{"id":4,"name":"HD-1080p"}]'
+    fake_http "$1:7878/u/radarr/api/v3/rootfolder" 200 '[{"path":"/m"}]'
+    fake_http "$1:7878/u/radarr/api/v3/system/status" 200 '{"version":"5"}'
+}
+
+test_radarr_on_every_address_is_linked_at_the_subnet_address() {
+    s_radarr; s_radarr_answers_at 10.0.0.5
+    SUBNET_IP=10.0.0.5
+    _settings_apply 0 1 > "$HOME/out"; t_eq 0 "$?"
+    t_eq '10.0.0.5|7878|false|/u/radarr|KEY1' "$(jq -r '.radarr[0]|[.hostname,.port,.useSsl,.baseUrl,.apiKey]|map(tostring)|join("|")' "$(_t_settings)")"
+    t_contains "$(cat "$HOME/out")" "Radarr: added (10.0.0.5:7878/u/radarr,"
+    t_not_called '127\.0\.0\.1:7878'
+    # A second run finds its own link there and changes nothing
+    local after; after="$(_t_sum)"
+    _settings_apply 0 1 > "$HOME/out"; t_eq "0" "$SETTINGS_CHANGED"; t_eq "$after" "$(_t_sum)"
+    t_contains "$(cat "$HOME/out")" "Radarr: already linked, left unchanged"
+}
+
+test_radarr_with_an_address_of_its_own_keeps_it_whatever_the_subnet_address() {
+    s_radarr; s_radarr_answers_at 10.9.9.9
+    sed -i 's|<BindAddress>\*</BindAddress>|<BindAddress>10.9.9.9</BindAddress>|' "$HOME/radarr.xml"
+    SUBNET_IP=10.0.0.5
+    _settings_apply 0 1 > "$HOME/out"; t_eq 0 "$?"
+    t_eq '10.9.9.9|7878' "$(jq -r '.radarr[0]|[.hostname,.port]|map(tostring)|join("|")' "$(_t_settings)")"
+    t_not_called '10\.0\.0\.5'
+}
+
+# A link that works is never moved: one made at 127.0.0.1 stays there once a subnet address is known
+test_a_working_link_at_loopback_stays_when_a_subnet_address_is_found_later() {
+    s_radarr; _settings_apply 0 1 > /dev/null
+    t_eq "127.0.0.1" "$(jq -r '.radarr[0].hostname' "$(_t_settings)")"
+    local before; before="$(_t_sum)"
+    SUBNET_IP=10.0.0.5
+    _settings_apply 0 1 > "$HOME/out"; t_eq 0 "$?"; t_eq "0" "$SETTINGS_CHANGED"
+    t_eq "$before" "$(_t_sum)"; t_eq 1 "$(jq '.radarr | length' "$(_t_settings)")"
+    t_contains "$(cat "$HOME/out")" "Radarr: already linked, left unchanged"
+}
+
+# A Tautulli that serves HTTPS itself has a certificate that is checked at every address but a
+# loopback one, so that one stays at 127.0.0.1
+test_tautulli_on_every_address_is_linked_at_the_subnet_address_unless_it_serves_https() {
+    s_tautulli; SUBNET_IP=10.0.0.5
+    fake_http http://10.0.0.5:8181/u/tautulli/api/v2 200 "$OK_REPLY"
+    _settings_apply 0 1 > "$HOME/out"; t_eq 0 "$?"
+    t_eq '10.0.0.5|8181|false' "$(jq -r '.tautulli|[.hostname,.port,.useSsl]|map(tostring)|join("|")' "$(_t_settings)")"
+    t_contains "$(cat "$HOME/out")" "Tautulli: added (10.0.0.5:8181/u/tautulli)"
+    s_tautulli; sed -i 's/^enable_https = 0$/enable_https = 1/' "$HOME/t.ini"; rm "$HOME/.fake/calls"
+    fake_http https://127.0.0.1:8181/u/tautulli/api/v2 200 "$OK_REPLY"
+    _settings_apply 0 1 > "$HOME/out"; t_eq 0 "$?"
+    t_eq '127.0.0.1|8181|true' "$(jq -r '.tautulli|[.hostname,.port,.useSsl]|map(tostring)|join("|")' "$(_t_settings)")"
+    t_not_called '10\.0\.0\.5'
+    # Without a subnet address it is 127.0.0.1 either way
+    s_tautulli
+    # shellcheck disable=SC2034 # read by seerr.sh
+    SUBNET_IP=""
+    fake_http "$LOCAL_TAUTULLI" 200 "$OK_REPLY"
+    _settings_apply 0 1 > "$HOME/out"; t_eq 0 "$?"
+    t_eq '127.0.0.1|8181|false' "$(jq -r '.tautulli|[.hostname,.port,.useSsl]|map(tostring)|join("|")' "$(_t_settings)")"
+}

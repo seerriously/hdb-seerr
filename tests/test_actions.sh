@@ -153,6 +153,55 @@ test_proxy_write_writes_the_files_and_starts_nothing() {
     _proxy_write "" 12345 /usr/bin/node > /dev/null 2>&1; t_eq 1 "$?"
     _proxy_write 5054 12345 "" > /dev/null 2>&1; t_eq 1 "$?"
 }
+# The unit names an address only when Seerr listens on another one than 127.0.0.1: the proxy then
+# connects there and listens there as well. Without one it is the unit as it always was.
+test_proxy_write_names_the_address_of_seerr_only_when_it_is_not_loopback() {
+    fx_ours standalone
+    local unit="$HOME/.config/systemd/user/seerr-proxy.service"
+    _proxy_write 5054 12345 /usr/bin/node > "$HOME/out" 2>&1; t_eq 0 "$?"
+    cp "$unit" "$HOME/unit.plain"
+    t_eq 0 "$(grep -cE 'TARGET_HOST|LISTEN_HOST' "$unit")"
+    t_eq "$(printf '%s\n' "Environment=PROXY_PORT=5054" "Environment=TARGET_PORT=12345" "Environment=BASE_PATH=$OMBI_BASE_PATH" "Type=exec")" \
+        "$(sed -n '/^\[Service\]$/,/^Type=/p' "$unit" | sed 1d)"
+    _proxy_write 5054 12345 /usr/bin/node 127.0.0.1 > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_same "$HOME/unit.plain" "$unit"
+    _proxy_write 5054 12345 /usr/bin/node "" > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_same "$HOME/unit.plain" "$unit"
+    _proxy_write 5054 12345 /usr/bin/node 10.0.0.5 > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_eq "$(printf '%s\n' "Environment=PROXY_PORT=5054" "Environment=TARGET_PORT=12345" "Environment=BASE_PATH=$OMBI_BASE_PATH" \
+        "Environment=TARGET_HOST=10.0.0.5" "Environment=LISTEN_HOST=10.0.0.5" "Type=exec")" \
+        "$(sed -n '/^\[Service\]$/,/^Type=/p' "$unit" | sed 1d)"
+    t_eq "10.0.0.5" "$(_proxy_target_host)"
+    # Apart from those two lines it is the same unit
+    t_eq "$(cat "$HOME/unit.plain")" "$(grep -vE '^Environment=(TARGET|LISTEN)_HOST=' "$unit")"
+}
+# An address that stands for every interface is never written, and neither is a name: nothing is
+# written at all, and what was there stays
+test_proxy_write_refuses_what_is_not_one_address() {
+    fx_ours standalone
+    local unit="$HOME/.config/systemd/user/seerr-proxy.service" bad
+    _proxy_write 5054 12345 /usr/bin/node 10.0.0.5 > /dev/null 2>&1; t_eq 0 "$?"
+    cp "$unit" "$HOME/unit.before"; echo KEPT > "$HOME/seerr/proxy.mjs"; rm "$HOME/.fake/calls"
+    for bad in 0.0.0.0 '::' '[::]' '*' localhost 00.0.0.0 10.0.0 "10.0.0.5 "; do
+        _proxy_write 5054 12345 /usr/bin/node "$bad" > "$HOME/out" 2>&1; t_eq 1 "$?" "[$bad]"
+        t_contains "$(cat "$HOME/out")" "is not one address"
+        t_same "$HOME/unit.before" "$unit"; t_eq "KEPT" "$(cat "$HOME/seerr/proxy.mjs")"
+    done
+    t_not_called '^systemctl'
+}
+test_proxy_target_host_is_loopback_unless_the_unit_names_one_address() {
+    fx_ours proxy
+    t_eq "127.0.0.1" "$(_proxy_target_host)" "a unit that names none"
+    local value
+    for value in 0.0.0.0 '::' '[::]' '*' '' localhost 00.0.0.0; do
+        printf 'Environment=TARGET_HOST=%s\n' "$value" >> "$HOME/.config/systemd/user/seerr-proxy.service"
+        t_eq "127.0.0.1" "$(_proxy_target_host)" "[$value]"
+    done
+    echo 'Environment=TARGET_HOST=10.0.0.5' >> "$HOME/.config/systemd/user/seerr-proxy.service"
+    t_eq "10.0.0.5" "$(_proxy_target_host)"
+    rm "$HOME/.config/systemd/user/seerr-proxy.service"
+    t_eq "127.0.0.1" "$(_proxy_target_host)" "no unit"
+}
 
 # --- Update -----------------------------------------------------------------
 

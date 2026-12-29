@@ -1036,3 +1036,22 @@ test_auto_config_needs_a_build() {
     ( _action_auto_config ) > "$HOME/out" 2>&1; t_eq 1 "$?"
     t_contains "$(cat "$HOME/out")" "Install Seerr first."; t_eq "$before" "$(p_sum "$(p_settings)")"; p_nothing_changed
 }
+
+# An app that answers on every address is linked at this user's subnet address, which is looked up
+# for it. Nothing is said of the lookup.
+test_auto_config_links_an_app_on_every_address_at_the_subnet_address() {
+    p_running_ours standalone; p_radarr
+    _resolve_subnet_ip() { echo "LOOKED UP"; SUBNET_IP=10.0.0.5; }
+    fake_http 127.0.0.1:7878 502 ''
+    fake_http 10.0.0.5:7878/u/radarr/api/v3/qualityprofile 200 '[{"id":4,"name":"HD-1080p"}]'
+    fake_http 10.0.0.5:7878/u/radarr/api/v3/rootfolder 200 '[{"path":"/m"}]'
+    fake_http 10.0.0.5:7878/u/radarr/api/v3/system/status 200 '{"version":"5"}'
+    _action_auto_config > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_eq "10.0.0.5|KEY1" "$(jq -r '.radarr[0] | [.hostname, .apiKey] | join("|")' "$(p_settings)")"
+    t_contains "$(cat "$HOME/out")" "Radarr: added (10.0.0.5:7878/u/radarr,"
+    [[ "$(cat "$HOME/out")" != *"LOOKED UP"* ]] || _t_die "the lookup of the subnet address was shown"
+    local s; s="$(p_sum "$(p_settings)")"
+    : > "$HOME/.fake/calls"; _action_auto_config > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_contains "$(cat "$HOME/out")" "nothing to change"; t_eq "$s" "$(p_sum "$(p_settings)")"
+    t_not_called '^systemctl --user (stop|start|restart)'
+}

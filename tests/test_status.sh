@@ -74,6 +74,22 @@ test_status_all_passing_gives_the_cache_advice() {
     t_contains "$out" "Browsers keep pages from Ombi and from the moments Seerr was still starting."
 }
 
+# Seerr and the proxy on the subnet address: every line names the address in use, and nothing is a problem
+test_status_names_the_subnet_address_when_seerr_and_the_proxy_are_on_it() {
+    s_healthy_proxy
+    sed -i 's/^HOST=.*/HOST=10.0.0.5/' "$HOME/seerr/env.conf"
+    sed -i 's|^Environment=BASE_PATH=.*|&\nEnvironment=TARGET_HOST=10.0.0.5\nEnvironment=LISTEN_HOST=10.0.0.5|' "$HOME/.config/systemd/user/seerr-proxy.service"
+    local out; out="$(_action_status)"
+    t_eq "" "$(grep -E 'problem|Why:|Fix:' <<< "$out" || true)"
+    t_contains "$out" "port 12345 on"; t_contains "$out" "10.0.0.5:12345/api/v1/status"
+    t_contains "$out" "port 5054 to"; t_contains "$out" "10.0.0.5:12345 at"; t_contains "$out" "also listening on"
+    # The proxy is asked where it always listens, and at the second address it is to listen on
+    t_called "^curl .*http://127\.0\.0\.1:5054$OMBI_BASE_PATH/api/v1/status"
+    t_called "^curl .*http://10\.0\.0\.5:5054$OMBI_BASE_PATH/api/v1/status"; t_contains "$out" "On the subnet"
+    t_called '^curl .*http://10\.0\.0\.5:12345/api/v1/status'
+    t_not_called '^curl .*http://127\.0\.0\.1:12345/'
+}
+
 test_status_blames_the_route_when_only_the_public_address_fails() {
     s_healthy_proxy
     fake_http "https://host.test$OMBI_BASE_PATH/api/v1/status" 502 ''

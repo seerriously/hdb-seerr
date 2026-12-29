@@ -178,6 +178,22 @@ test_ledger_remembers_listen_all_only_without_the_proxy() {
     _save_ledger 0 2 "" "" "" 0 1; _save_ledger 0 2 "" "" "" 0 0; _load_ledger; t_eq "0" "$LEDGER_LISTEN_ALL"
 }
 
+# The option "Subnet Everywhere" is recorded as given, and kept when it is not given
+test_ledger_records_the_subnet_option_and_keeps_it_unless_given() {
+    fx_none
+    local ledger="$HOME/.config/seerr/install.conf"
+    _save_ledger 0 1 "" "" "" 0; _load_ledger; t_eq "0" "$LEDGER_SUBNET_ALL"; t_eq 1 "$(grep -c '^SUBNET_ALL=0$' "$ledger")"
+    _save_ledger 1 1 10.0.0.5 5054 /x/ombi 0 "" 1; _load_ledger; t_eq "1" "$LEDGER_SUBNET_ALL"
+    t_eq 1 "$(grep -c '^SUBNET_ALL=' "$ledger")"; t_eq "10.0.0.5 0" "$LEDGER_SEERR_HOST $LEDGER_LISTEN_ALL"
+    _save_ledger 1 2 10.0.0.5 5054 /x/ombi 0; _load_ledger; t_eq "1 2" "$LEDGER_SUBNET_ALL $LEDGER_SEERR_PORT" "not given: kept"
+    _save_ledger 0 2 "" "" "" 0 1; _load_ledger; t_eq "1 1" "$LEDGER_SUBNET_ALL $LEDGER_LISTEN_ALL" "kept without the proxy too"
+    _save_ledger 1 2 127.0.0.1 5054 /x/ombi 0 "" 0; _load_ledger; t_eq "0" "$LEDGER_SUBNET_ALL"
+    _save_ledger 1 2 127.0.0.1 5054 /x/ombi 0 "" yes; _load_ledger; t_eq "0" "$LEDGER_SUBNET_ALL" "only 1 is on"
+    # A ledger written before the option has no line for it
+    sed -i '/^SUBNET_ALL=/d' "$ledger"; _load_ledger; t_eq "" "$LEDGER_SUBNET_ALL"
+    _save_ledger 1 2 127.0.0.1 5054 /x/ombi 0; _load_ledger; t_eq "0" "$LEDGER_SUBNET_ALL"
+}
+
 # --- Adopting ----------------------------------------------------------------
 
 test_carry_over_base_install_standalone() {

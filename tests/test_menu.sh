@@ -1,5 +1,5 @@
 #!/bin/bash
-# The interactive menu: the two checkboxes and the keys that toggle them. The options of an uninstall.
+# The interactive menu: the three checkboxes and the keys that toggle them. The options of an uninstall.
 # shellcheck source=tests/lib.sh
 # shellcheck disable=SC2317,SC2329 # tests and their stubs are called by tests/run.sh, not from here
 
@@ -163,13 +163,20 @@ s_widest_row() {
 }
 
 test_menu_rows_are_counted_for_both_drawings() {
-    # The smallest menu lists 5 actions; the largest 8, with the proxy, an app to link and a problem
+    # The smallest menu lists 5 actions; the largest 8, with the proxy, an app to link and a problem.
+    # The proxy option brings a row of its own with it, the option "Subnet Everywhere": full, 18 rows
+    # of frame, the 8 actions, and one row each for that option, the apps option and the problem
     t_eq 23 "$(_menu_rows full 5 0 0 0 0)"
-    t_eq 28 "$(_menu_rows full 8 1 1 1 0)"
-    t_eq 30 "$(_menu_rows full 8 1 1 1 2)" "two actions that run on into a second row"
+    t_eq 29 "$(_menu_rows full 8 1 1 1 0)"
+    t_eq 31 "$(_menu_rows full 8 1 1 1 2)" "two actions that run on into a second row"
+    t_eq 25 "$(_menu_rows full 6 1 0 0 0)" "the smallest with the proxy: 6 actions and the row of its option"
+    # Compact, 10 rows of frame, the actions, the apps option and the problem, and with the proxy
+    # two rows: the Ombi notice and the option "Subnet Everywhere"
     t_eq 15 "$(_menu_rows compact 5 0 0 0 0)"
-    t_eq 21 "$(_menu_rows compact 8 1 1 1 0)"
-    t_eq 21 "$(_menu_rows compact 8 1 1 1 2)" "the compact drawing lets no action run on"
+    t_eq 22 "$(_menu_rows compact 8 1 1 1 0)"
+    t_eq 22 "$(_menu_rows compact 8 1 1 1 2)" "the compact drawing lets no action run on"
+    t_eq 18 "$(_menu_rows compact 6 1 0 0 0)"
+    t_eq 16 "$(_menu_rows compact 5 0 1 0 0)" "the apps option alone is one row"
     t_eq full "$(_menu_layout 24 5 0 0 0 0)" "the smallest fits 24 rows as it is"
     t_eq full "$(_menu_layout 24 5 0 0 0 1)" "and with one action that runs on"
     t_eq compact "$(_menu_layout 24 5 0 0 0 2)" "but not with two"
@@ -179,8 +186,10 @@ test_menu_rows_are_counted_for_both_drawings() {
     t_eq compact "$(_menu_layout 24 8 1 1 1 0)"
     t_eq full "$(_menu_layout 50 5 0 0 0 2)"
     t_eq full "$(_menu_layout 50 8 1 1 1 3)"
-    t_eq full "$(_menu_layout 28 8 1 1 1 0)" "the largest fits 28 rows as it is"
-    t_eq compact "$(_menu_layout 27 8 1 1 1 0)"
+    t_eq full "$(_menu_layout 29 8 1 1 1 0)" "the largest fits 29 rows as it is"
+    t_eq compact "$(_menu_layout 28 8 1 1 1 0)"
+    t_eq compact "$(_menu_layout 24 6 1 0 0 0)" "with the proxy on, 24 rows take the compact drawing"
+    t_eq full "$(_menu_layout 25 6 1 0 0 0)"
 }
 
 test_actions_too_wide_for_the_terminal_are_counted_as_two_rows() {
@@ -241,7 +250,7 @@ test_smallest_menu_is_drawn_compact_on_a_terminal_that_is_too_short() {
 test_largest_menu_fits_24_rows_of_80_columns_with_its_notice() {
     s_largest_menu
     s_term 24 80
-    t_eq 21 "$(s_drawn_rows)"
+    t_eq 22 "$(s_drawn_rows)"
     t_eq "$(_menu_rows compact 8 1 1 1 0)" "$(s_drawn_rows)" "the rows counted are the rows drawn"
     (($(s_widest_row) < 80)) || _t_die "a line is $(s_widest_row) columns wide and runs on"
     (($(wc -l < "$HOME/out") <= 24)) || _t_die "more than 24 lines were printed: $(wc -l < "$HOME/out")"
@@ -251,7 +260,7 @@ test_largest_menu_fits_24_rows_of_80_columns_with_its_notice() {
     t_contains "$out" "Problems found: open Status / Help"
     for title in "Install Seerr" "Reinstall / Update" "Configure Subpath Proxy" "Auto-Configure Apps Now" \
         "Status / Help" "Restore Backup" "Uninstall Seerr" "Exit" "Use Ombi Subpath Proxy" \
-        "Auto-Configure Apps " "1-8" "Remove Seerr; choose what else goes"; do
+        "Auto-Configure Apps " "Subnet Everywhere" " s " "1-8" "Remove Seerr; choose what else goes"; do
         t_contains "$out" "$title"
     done
     [[ "$out" != *"Clean Start"* ]] || _t_die "the menu still lists Clean Start"
@@ -289,7 +298,7 @@ test_menu_is_drawn_as_it_is_where_it_fits() {
 test_largest_menu_is_drawn_as_it_is_on_a_tall_terminal() {
     s_largest_menu
     s_term 50 80
-    t_eq 28 "$(s_drawn_rows)"
+    t_eq 29 "$(s_drawn_rows)"
     t_eq "$(_menu_rows full 8 1 1 1 0)" "$(s_drawn_rows)" "the rows counted are the rows drawn"
     local out
     out="$(cat "$HOME/out")"
@@ -298,6 +307,161 @@ test_largest_menu_is_drawn_as_it_is_on_a_tall_terminal() {
     t_contains "$out" "Problems found: open Status / Help"
     t_contains "$out" "Update to latest release, keep settings & repair units"
     t_contains "$out" "Sync Radarr, Sonarr, Tautulli into settings.json"
+}
+
+# --- The option "Subnet Everywhere" ------------------------------------------
+
+# Print the row of that option in the drawing the menu made last, and nothing when it has none
+s_subnet_row() {
+    local drawing
+    drawing="$(< "$HOME/out")"
+    drawing="${drawing%$'\033[J'*}"
+    printf '%s' "${drawing##*$'\033[J'}" | grep -a 'Subnet Everywhere' || true
+}
+
+# The option belongs to the proxy: its row is drawn, and its key is one, only with the proxy option on
+test_s_toggles_the_subnet_option_while_the_proxy_option_is_on() {
+    fx_none
+    _menu < <(printf '\n') > "$HOME/out"
+    t_eq "0 0" "$USE_OMBI_PROXY $USE_SUBNET_ALL" "off until it is turned on"
+    t_eq "" "$(grep -a 'Subnet Everywhere' "$HOME/out" || true)" "no row without the proxy option"
+    _menu < <(printf 's\n') > "$HOME/out"
+    t_eq "0 0 install" "$USE_OMBI_PROXY $USE_SUBNET_ALL $MENU_ACTION" "s is no key without the row"
+    _menu < <(printf 'o\n') > "$HOME/out"
+    t_eq "1 0" "$USE_OMBI_PROXY $USE_SUBNET_ALL"
+    t_contains "$(s_subnet_row)" "[ ]"; t_contains "$(s_subnet_row)" " OFF "; t_contains "$(s_subnet_row)" " s "
+    t_contains "$(s_subnet_row)" "(behind the proxy too)"
+    _menu < <(printf 'os\n') > "$HOME/out"
+    t_eq "1 1" "$USE_OMBI_PROXY $USE_SUBNET_ALL"
+    t_contains "$(s_subnet_row)" "[x]"; t_contains "$(s_subnet_row)" " ON "
+    _menu < <(printf 'oS\n') > "$HOME/out"; t_eq "1" "$USE_SUBNET_ALL" "the capital"
+    _menu < <(printf 'oss\n') > "$HOME/out"; t_eq "0" "$USE_SUBNET_ALL" "the same key again takes the tick away"
+    # The highlight stays where it was, and so do the other options
+    _menu < <(printf 'ojs\n') > "$HOME/out"
+    t_eq "1 1 reinstall" "$USE_OMBI_PROXY $USE_SUBNET_ALL $MENU_ACTION"
+    # With the proxy option turned off again the option is kept as it was set, and its row is gone
+    _menu < <(printf 'oso\n') > "$HOME/out"
+    t_eq "0 1" "$USE_OMBI_PROXY $USE_SUBNET_ALL"; t_eq "" "$(s_subnet_row)"
+}
+
+# The menu opens with the option as the ledger records it, and off when it records nothing
+test_menu_opens_with_the_subnet_option_as_recorded() {
+    fx_ours proxy; fake_unit seerr.service active enabled 4242 0
+    local ledger="$HOME/.config/seerr/install.conf"
+    _load_ledger; t_eq "" "$LEDGER_SUBNET_ALL"; t_eq 0 "$(_menu_subnet_option)" "a ledger written before the option"
+    _menu < <(printf 'q') > "$HOME/out"; t_eq "1 0" "$USE_OMBI_PROXY $USE_SUBNET_ALL"; t_contains "$(s_subnet_row)" "[ ]"
+    echo 'SUBNET_ALL=1' >> "$ledger"
+    _load_ledger; t_eq "1" "$LEDGER_SUBNET_ALL"; t_eq 1 "$(_menu_subnet_option)"
+    _menu < <(printf 'q') > "$HOME/out"; t_eq "1 1" "$USE_OMBI_PROXY $USE_SUBNET_ALL"; t_contains "$(s_subnet_row)" "[x]"
+    _menu < <(printf 's\n') > "$HOME/out"; t_eq "0" "$USE_SUBNET_ALL" "turned off at the menu"
+    sed -i 's/^SUBNET_ALL=1$/SUBNET_ALL=0/' "$ledger"
+    _menu < <(printf 'q') > "$HOME/out"; t_eq "0" "$USE_SUBNET_ALL"
+    sed -i 's/^SUBNET_ALL=0$/SUBNET_ALL=yes/' "$ledger"
+    _menu < <(printf 'q') > "$HOME/out"; t_eq "0" "$USE_SUBNET_ALL" "only 1 turns it on"
+    # What the ledger wrote is what the menu reads
+    _save_ledger 1 12345 10.0.0.5 5054 "$OMBI_BASE_PATH" 0 "" 1
+    _menu < <(printf 'q') > "$HOME/out"; t_eq "1" "$USE_SUBNET_ALL"; t_contains "$(s_subnet_row)" "[x]"
+    _save_ledger 1 12345 127.0.0.1 5054 "$OMBI_BASE_PATH" 0 "" 0
+    _menu < <(printf 'q') > "$HOME/out"; t_eq "0" "$USE_SUBNET_ALL"; t_contains "$(s_subnet_row)" "[ ]"
+    # Recorded on for an install without the proxy: kept, without a row to show it
+    fx_ours standalone; echo 'SUBNET_ALL=1' >> "$ledger"
+    _menu < <(printf '\n') > "$HOME/out"; t_eq "0 1" "$USE_OMBI_PROXY $USE_SUBNET_ALL"; t_eq "" "$(s_subnet_row)"
+}
+
+# What the menu is given when it comes back wins over what is recorded
+test_menu_that_comes_back_is_given_the_subnet_option() {
+    fx_ours proxy; fake_unit seerr.service active enabled 4242 0
+    _menu "" "" "" 1 < <(printf 'q') > "$HOME/out"; t_eq "1" "$USE_SUBNET_ALL"; t_contains "$(s_subnet_row)" "[x]"
+    echo 'SUBNET_ALL=1' >> "$HOME/.config/seerr/install.conf"
+    _menu "" "" "" 0 < <(printf 'q') > "$HOME/out"; t_eq "0" "$USE_SUBNET_ALL"; t_contains "$(s_subnet_row)" "[ ]"
+    _menu 1 0 status < <(printf '\n') > "$HOME/out"; t_eq "1 status" "$USE_SUBNET_ALL $MENU_ACTION" "not given: as recorded"
+}
+
+# Status / Help brings the menu back with the option as it was left, turned on or turned off
+test_status_returns_to_the_menu_with_the_subnet_option_as_it_was() {
+    fx_none
+    _menu_until_action < <(printf 'osjjj\n k\n') > "$HOME/out"
+    t_eq "1 1 proxy" "$USE_OMBI_PROXY $USE_SUBNET_ALL $MENU_ACTION" "one row up from Status / Help, both options still on"
+    t_eq 1 "$(grep -c 'Seerr is not installed' "$HOME/out")"
+    t_contains "$(s_subnet_row)" "[x]"
+    fx_ours proxy; fake_unit seerr.service active enabled 4242 0; echo 'SUBNET_ALL=1' >> "$HOME/.config/seerr/install.conf"
+    _action_status() { echo "STATUS PAGE"; }
+    _menu_until_action < <(printf 'sjjj\n k\n') > "$HOME/out"
+    t_eq "1 0 proxy" "$USE_OMBI_PROXY $USE_SUBNET_ALL $MENU_ACTION" "recorded as on, turned off, and still off"
+    t_eq 1 "$(grep -c 'STATUS PAGE' "$HOME/out")"; t_contains "$(s_subnet_row)" "[ ]"
+}
+
+# The smallest menu with the proxy on: 6 actions, and the row of the option
+test_menu_with_the_proxy_on_fits_24_rows_of_80_columns() {
+    fx_none
+    s_term 24 80
+    _menu < <(printf 'oq') > "$HOME/out"
+    local drawing rows
+    drawing="$(< "$HOME/out")"; drawing="${drawing%$'\033[J'*}"; drawing="${drawing##*$'\033[J'}"
+    rows="$(($(printf '%s' "$drawing" | wc -l) + 1))"
+    t_eq 18 "$rows"; t_eq "$(_menu_rows compact 6 1 0 0 0)" "$rows" "the rows counted are the rows drawn"
+    (($(printf '%s' "$drawing" | s_widest) < 80)) || _t_die "a line is $(printf '%s' "$drawing" | s_widest) columns wide and runs on"
+    t_contains "$drawing" "Subnet Everywhere"; t_contains "$drawing" "Subnet"; t_contains "$drawing" "installs Ombi if missing"
+    # Ticked, it is no larger and no wider
+    _menu < <(printf 'osq') > "$HOME/out"
+    drawing="$(< "$HOME/out")"; drawing="${drawing%$'\033[J'*}"; drawing="${drawing##*$'\033[J'}"
+    t_eq 18 "$(($(printf '%s' "$drawing" | wc -l) + 1))"
+    (($(printf '%s' "$drawing" | s_widest) < 80)) || _t_die "ticked, a line is $(printf '%s' "$drawing" | s_widest) columns wide"
+    # On a terminal with the rows for it the full drawing has one row more than without the option
+    s_term 50 100
+    _menu < <(printf 'oq') > "$HOME/out"
+    drawing="$(< "$HOME/out")"; drawing="${drawing%$'\033[J'*}"; drawing="${drawing##*$'\033[J'}"
+    rows="$(($(printf '%s' "$drawing" | wc -l) + 1))"
+    t_eq 25 "$rows"; t_eq "$(_menu_rows full 6 1 0 0 0)" "$rows" "the rows counted are the rows drawn"
+    t_contains "$drawing" "DISCLAIMER & OMBI NOTICE"; t_contains "$drawing" "Subnet Everywhere"
+}
+
+# The largest menu with every option ticked is as large and no wider
+test_largest_menu_with_the_subnet_option_on_fits_24_rows_of_80_columns() {
+    s_largest_menu; echo 'SUBNET_ALL=1' >> "$HOME/.config/seerr/install.conf"
+    s_term 24 80
+    t_eq 22 "$(s_drawn_rows)"
+    (($(s_widest_row) < 80)) || _t_die "a line is $(s_widest_row) columns wide and runs on"
+    (($(wc -l < "$HOME/out") <= 24)) || _t_die "more than 24 lines were printed: $(wc -l < "$HOME/out")"
+    t_eq 3 "$(s_drawing | grep -ac '\[x\]')"; t_eq 3 "$(s_drawing | grep -ac ' ON ')"
+    # The key bar names every key, on one row
+    local bar; bar="$(s_drawing | tail -n 1)"
+    for key in " o " " a " " s " " Enter " " 1-8 " " q "; do t_contains "$bar" "$key"; done
+}
+
+# Run a whole run as at a terminal with the menu as it is, in which "Configure Subpath Proxy" is a
+# stand-in that writes down the option it was run with. What was printed is left in $HOME/out.
+# stdin = the keys
+s_run_with_the_menu() {
+    eval "$(declare -f _main | sed 's/\[\[ ! -t 0 \]\]/! s_terminal/')"
+    [[ "$(declare -f _main)" == *"! s_terminal"* ]] || _t_die "the run no longer asks for a terminal as it did"
+    s_terminal() { return 0; }
+    _preflight() { :; }
+    _start_log() { :; }
+    : > "$HOME/ran"
+    ( _main ) > "$HOME/out" 2>&1
+}
+
+# The action is run with the option as the menu left it, and the menu that comes back after it
+# shows the option as the ledger records it by then
+test_the_menu_after_an_action_shows_the_subnet_option_as_recorded() {
+    fx_ours proxy; fake_unit seerr.service active enabled 4242 0
+    # An action that records the option, as the three that apply it do
+    _action_proxy() {
+        echo "proxy $USE_SUBNET_ALL" >> "$HOME/ran"
+        _save_ledger 1 12345 10.0.0.5 5054 "$OMBI_BASE_PATH" 0 "" "$USE_SUBNET_ALL"
+    }
+    s_run_with_the_menu < <(printf 'sjj\n q'); t_eq 0 "$?"
+    t_eq "proxy 1" "$(cat "$HOME/ran")"
+    t_eq 1 "$(grep -c '^SUBNET_ALL=1$' "$HOME/.config/seerr/install.conf")"
+    t_contains "$(s_subnet_row)" "[x]"
+    # Turned off again and applied: the menu comes back with it off
+    s_run_with_the_menu < <(printf 'sjj\n q'); t_eq 0 "$?"
+    t_eq "proxy 0" "$(cat "$HOME/ran")"; t_contains "$(s_subnet_row)" "[ ]"
+    # An action that records nothing leaves the option as it was recorded, whatever the menu showed
+    _action_proxy() { echo "proxy $USE_SUBNET_ALL" >> "$HOME/ran"; }
+    s_run_with_the_menu < <(printf 'sjj\n q'); t_eq 0 "$?"
+    t_eq "proxy 1" "$(cat "$HOME/ran")"; t_contains "$(s_subnet_row)" "[ ]"
 }
 
 test_checkboxes_use_a_one_cell_mark() {

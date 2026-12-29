@@ -439,6 +439,41 @@ test_chk_env_conf_proxy_mode_needs_loopback() {
     _t_check env_conf problem
 }
 
+# Behind the proxy, HOST has to be the one address the proxy connects to: 127.0.0.1 unless the
+# proxy's unit names another. Every interface is never that address.
+test_chk_env_conf_behind_the_proxy_agrees_with_the_address_the_proxy_connects_to() {
+    _t_proxy
+    local unit="$HOME/.config/systemd/user/seerr-proxy.service"
+    _t_host() {
+        printf '%s\n' PORT=12345 "CONFIG_DIRECTORY=$HOME/.config/seerr" > "$HOME/seerr/env.conf"
+        [[ "$1" == "none" ]] || printf 'HOST=%s\n' "$1" >> "$HOME/seerr/env.conf"
+    }
+    # The unit names no address: the proxy connects to 127.0.0.1
+    _t_host 127.0.0.1; _t_check env_conf pass; t_eq "port 12345 on 127.0.0.1" "${CHK_DETAIL[0]}"
+    local bad
+    for bad in 10.0.0.5 none 0.0.0.0 '::'; do
+        _t_host "$bad"; _t_check env_conf problem
+        t_eq "HOST is not 127.0.0.1, which the subpath proxy needs" "${CHK_DETAIL[0]}" "HOST [$bad]"
+    done
+    # The unit names the subnet address
+    sed -i 's|^Environment=BASE_PATH=.*|&\nEnvironment=TARGET_HOST=10.0.0.5\nEnvironment=LISTEN_HOST=10.0.0.5|' "$unit"
+    _t_host 10.0.0.5; _t_check env_conf pass; t_eq "port 12345 on 10.0.0.5" "${CHK_DETAIL[0]}"
+    for bad in 127.0.0.1 10.0.0.6 none 0.0.0.0 '::'; do
+        _t_host "$bad"; _t_check env_conf problem
+        t_eq "HOST is not 10.0.0.5, which the subpath proxy needs" "${CHK_DETAIL[0]}" "HOST [$bad]"
+        t_eq 'run "Reinstall / Update"' "${CHK_FIX[0]}"
+    done
+    # A unit that names every interface is not agreed with: the proxy itself connects to 127.0.0.1 then
+    for bad in 0.0.0.0 '::' '[::]' '*'; do
+        sed -i "s|^Environment=TARGET_HOST=.*|Environment=TARGET_HOST=$bad|" "$unit"
+        _t_host "$bad"; _t_check env_conf problem
+        t_eq "HOST is not 127.0.0.1, which the subpath proxy needs" "${CHK_DETAIL[0]}" "both [$bad]"
+        _t_host 127.0.0.1; _t_check env_conf pass
+    done
+    # Standalone, none of this is asked
+    CHK_MODE=0; _t_host 10.0.0.9; _t_check env_conf pass; _t_host none; _t_check env_conf pass
+}
+
 test_chk_env_conf_missing_host_is_fine_standalone() {
     fx_base; _detect
     printf '%s\n' PORT=2725 "CONFIG_DIRECTORY=$HOME/.config/seerr" > "$HOME/seerr/env.conf"
@@ -898,6 +933,20 @@ test_chk_proxy_config() {
     _t_check proxy_config problem
 }
 
+# What it says names the addresses in use: nothing more than before for 127.0.0.1
+test_chk_proxy_config_names_the_addresses_of_the_unit() {
+    _t_proxy
+    local unit="$HOME/.config/systemd/user/seerr-proxy.service"
+    _t_check proxy_config pass
+    t_eq "port 5054 to port 12345 at $OMBI_BASE_PATH" "${CHK_DETAIL[0]}"
+    sed -i 's|^Environment=BASE_PATH=.*|&\nEnvironment=TARGET_HOST=10.0.0.5\nEnvironment=LISTEN_HOST=10.0.0.5|' "$unit"
+    _t_check proxy_config pass
+    t_eq "port 5054 to 10.0.0.5:12345 at $OMBI_BASE_PATH, also listening on 10.0.0.5:5054" "${CHK_DETAIL[0]}"
+    sed -i 's|^Environment=LISTEN_HOST=.*|Environment=LISTEN_HOST=0.0.0.0|' "$unit"
+    _t_check proxy_config pass
+    t_eq "port 5054 to 10.0.0.5:12345 at $OMBI_BASE_PATH" "${CHK_DETAIL[0]}" "an address the proxy does not use is not named"
+}
+
 test_chk_port_owner() {
     _t_proxy
     _t_check port_owner pass
@@ -1023,6 +1072,30 @@ test_chk_proxy_answers() {
     fake_http "$u" 200 '<html></html>';       _t_check proxy_answers problem
     fake_http "$u" 502 '{"version":"3.5.2"}'; _t_check proxy_answers problem
     t_called '^curl .*--max-time 5 .*http://127.0.0.1:5054/'
+}
+
+# With the option that has the proxy listen on the subnet address as well, the unit names that
+# address. Whether the proxy listens there is asked, not read from the unit: the proxy goes on
+# without the address when it could not listen on it. Not critical, as it still serves 127.0.0.1.
+# Without such an address in the unit there is nothing to ask, and no row.
+test_chk_proxy_subnet_asks_the_proxy_at_its_second_address() {
+    _t_proxy
+    local unit="$HOME/.config/systemd/user/seerr-proxy.service" u="http://10.0.0.5:5054$OMBI_BASE_PATH/api/v1/status"
+    _chk_reset; _chk_proxy_subnet; t_eq 0 "${#CHK_ID[@]}" "a row without a second address in the unit"
+    t_not_called '^curl .*10\.0\.0\.5'
+    sed -i 's|^Environment=BASE_PATH=.*|&\nEnvironment=TARGET_HOST=10.0.0.5\nEnvironment=LISTEN_HOST=10.0.0.5|' "$unit"
+    _t_check proxy_subnet problem
+    t_eq 0 "${CHK_CRITICAL[0]}"
+    t_eq "the proxy does not answer on 10.0.0.5:5054" "${CHK_DETAIL[0]}"
+    t_contains "${CHK_WHY[0]}" "serves 127.0.0.1 alone"
+    t_contains "${CHK_FIX[0]}" "systemctl --user restart seerr-proxy"
+    fake_http "$u" 200 '{"version":"3.5.2"}'; _t_check proxy_subnet pass
+    t_eq "$u" "${CHK_DETAIL[0]}"
+    fake_http "$u" 200 '<html></html>'; _t_check proxy_subnet problem
+    t_called '^curl .*--max-time 5 .*http://10\.0\.0\.5:5054/'
+    # An address the proxy does not use is not asked
+    sed -i 's|^Environment=LISTEN_HOST=.*|Environment=LISTEN_HOST=0.0.0.0|' "$unit"
+    _chk_reset; _chk_proxy_subnet; t_eq 0 "${#CHK_ID[@]}" "a row for an address the proxy does not use"
 }
 
 test_public_url_three_answers() {

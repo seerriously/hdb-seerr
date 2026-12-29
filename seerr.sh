@@ -75,6 +75,10 @@ readonly G_UD=$'\xe2\x86\x95'      # ↕
 
 TMP_TARBALL=""
 SUBNET_IP=""
+# The menu's option "Subnet Everywhere": 1 puts Seerr behind the proxy, and the proxy, on this user's
+# subnet address as well. 0 is the default, with both on 127.0.0.1. Without the proxy it changes
+# nothing. Set by the menu, applied by the actions that write env.conf and the proxy's unit.
+USE_SUBNET_ALL=0
 LATEST_RELEASE_TAG=""
 LOG_STARTED=0
 # The folder of the backup taken last
@@ -307,7 +311,7 @@ _save_ledger() {
     fi
 
     # "Listens on every interface" is kept from the file unless given, and only without the proxy:
-    # behind it Seerr listens on 127.0.0.1, the address the proxy uses
+    # behind it Seerr listens on the one address the proxy connects to
     local listen_all="${7:-}"
     if [[ -z "$listen_all" && -f "$LEDGER_FILE" ]]; then
         listen_all="$(grep -E '^LISTEN_ALL=' "$LEDGER_FILE" | head -n1 | cut -d'=' -f2 | tr -d '[:space:]')"
@@ -315,6 +319,13 @@ _save_ledger() {
     if [[ "$use_proxy" == "1" || "$listen_all" != "1" ]]; then
         listen_all=0
     fi
+
+    # The option "Subnet Everywhere" is kept from the file unless given
+    local subnet_all="${8:-}"
+    if [[ -z "$subnet_all" && -f "$LEDGER_FILE" ]]; then
+        subnet_all="$(grep -E '^SUBNET_ALL=' "$LEDGER_FILE" | head -n1 | cut -d'=' -f2 | tr -d '[:space:]')"
+    fi
+    [[ "$subnet_all" == "1" ]] || subnet_all=0
 
     # Status 1 when the file could not be written: what it held before is then still there, because
     # the new content is written beside it and moved into place whole. mktemp makes it with mode 600.
@@ -332,6 +343,7 @@ PROXY_PORT=${proxy_port}
 BASE_PATH=${base_path}
 SUBNET_IP=${subnet_ip}
 LISTEN_ALL=${listen_all}
+SUBNET_ALL=${subnet_all}
 EOF
     # -T: a folder of that name is not a place to move the file into
     mv -fT "$tmp" "$LEDGER_FILE" 2>/dev/null || { rm -f "$tmp"; return 1; }
@@ -344,6 +356,7 @@ _load_ledger() {
     LEDGER_SEERR_HOST=""
     LEDGER_SUBNET_IP=""
     LEDGER_LISTEN_ALL=""
+    LEDGER_SUBNET_ALL=""
 
     if [[ -f "$LEDGER_FILE" ]]; then
         LEDGER_USE_OMBI_PROXY="$(grep -E '^USE_OMBI_PROXY=' "$LEDGER_FILE" | head -n1 | cut -d'=' -f2 | tr -d '[:space:]')"
@@ -353,6 +366,7 @@ _load_ledger() {
         LEDGER_SUBNET_IP="$(grep -E '^SUBNET_IP=' "$LEDGER_FILE" | head -n1 | cut -d'=' -f2 | tr -d '[:space:]')"
         # shellcheck disable=SC2034 # read by the actions
         LEDGER_LISTEN_ALL="$(grep -E '^LISTEN_ALL=' "$LEDGER_FILE" | head -n1 | cut -d'=' -f2 | tr -d '[:space:]')"
+        LEDGER_SUBNET_ALL="$(grep -E '^SUBNET_ALL=' "$LEDGER_FILE" | head -n1 | cut -d'=' -f2 | tr -d '[:space:]')"
     fi
 }
 
@@ -3132,6 +3146,28 @@ _ensure_ombi_route() {
     _stop_and_disable_ombi "$ombi_port"
 }
 
+# True when the text is one IPv4 address, and not the one that stands for every interface. The proxy
+# takes no other kind of address from its unit (oneAddress in proxy.mjs).
+_is_one_ipv4() {
+    [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ && ! "$1" =~ ^0+\.0+\.0+\.0+$ ]]
+}
+
+# Print an address the proxy's unit names for it, and nothing when it names none or something the
+# proxy does not take as one  $1 = TARGET_HOST or LISTEN_HOST
+_proxy_unit_host() {
+    local host=""
+    host="$(_env_conf_get "Environment=$1" "$SYSTEMD_DIR/seerr-proxy.service")" || host=""
+    ! _is_one_ipv4 "$host" || printf '%s\n' "$host"
+}
+
+# Print the address at which the proxy connects to Seerr, which is the one Seerr has to listen on:
+# the one the proxy's unit names, else 127.0.0.1, as for a unit that an earlier version wrote
+_proxy_target_host() {
+    local host
+    host="$(_proxy_unit_host TARGET_HOST)"
+    printf '%s\n' "${host:-127.0.0.1}"
+}
+
 _write_proxy_script() {
     cat > "$SEERR_DIR/proxy.mjs" << 'EOF'
 import http from 'node:http';
@@ -3142,6 +3178,16 @@ const LISTEN_PORT = Number(process.env.PROXY_PORT || 5054);
 const TARGET_PORT = Number(process.env.TARGET_PORT || 5055);
 const BASE_PATH = (process.env.BASE_PATH || `/${os.userInfo().username}/ombi`).replace(/\/+$/, '');
 const ESC_BASE = BASE_PATH.replaceAll('/', '\\/');
+
+// The proxy always listens on 127.0.0.1. Its environment can name the address at which Seerr
+// listens (TARGET_HOST), where 127.0.0.1 is used when it names none, and one more address to listen
+// on itself (LISTEN_HOST). Only one IPv4 address counts: anything else, the address that stands for
+// every interface among it, is taken as not set.
+const LOOPBACK = '127.0.0.1';
+const oneAddress = (value = '') =>
+  /^(\d{1,3}\.){3}\d{1,3}$/.test(value) && value.split('.').some((part) => Number(part) > 0) ? value : '';
+const TARGET_HOST = oneAddress(process.env.TARGET_HOST) || LOOPBACK;
+const LISTEN_HOST = oneAddress(process.env.LISTEN_HOST);
 
 // Negative lookbehind (?<![\\/\w.-]) ensures we ONLY rewrite true root-relative paths
 // (e.g. "/_next", '/api/v1') and NEVER corrupt:
@@ -3193,13 +3239,13 @@ function stripBase(rawUrl = '/') {
 
 const agent = new http.Agent({ keepAlive: true, maxSockets: 64 });
 
-const server = http.createServer((req, res) => {
+const onRequest = (req, res) => {
   const url = stripBase(req.url || '/');
   const headers = { ...req.headers };
   delete headers['accept-encoding']; // prevent upstream compression so text paths can be rewritten
 
   const proxyReq = http.request(
-    { hostname: '127.0.0.1', port: TARGET_PORT, path: url, method: req.method, headers, agent },
+    { hostname: TARGET_HOST, port: TARGET_PORT, path: url, method: req.method, headers, agent },
     (proxyRes) => {
       const outHeaders = { ...proxyRes.headers };
 
@@ -3274,7 +3320,7 @@ const server = http.createServer((req, res) => {
     // Seerr listens only once it has finished starting, so a refused connection usually means "not yet"
     res.end(
       err.code === 'ECONNREFUSED'
-        ? `Seerr is not answering on 127.0.0.1:${TARGET_PORT} yet. A start takes up to a minute: reload this page shortly.\n` +
+        ? `Seerr is not answering on ${TARGET_HOST}:${TARGET_PORT} yet. A start takes up to a minute: reload this page shortly.\n` +
           `If this does not clear, check "systemctl --user status seerr" and ~/.logs/seerr-runtime.log (${err.message})`
         : `Proxy error: ${err.message}`
     );
@@ -3286,12 +3332,12 @@ const server = http.createServer((req, res) => {
   });
 
   req.pipe(proxyReq);
-});
+};
 
 // Forward WebSocket / HTTP upgrade requests transparently
-server.on('upgrade', (req, clientSocket, head) => {
+const onUpgrade = (req, clientSocket, head) => {
   clientSocket.on('error', () => {});
-  const upstream = net.connect(TARGET_PORT, '127.0.0.1', () => {
+  const upstream = net.connect(TARGET_PORT, TARGET_HOST, () => {
     const reqLine = `${req.method} ${stripBase(req.url || '/')} HTTP/${req.httpVersion}\r\n`;
     const hdrLines = Object.entries(req.headers)
       .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(', ') : v}\r\n`)
@@ -3303,15 +3349,50 @@ server.on('upgrade', (req, clientSocket, head) => {
   });
   upstream.on('error', () => clientSocket.destroy());
   clientSocket.on('close', () => upstream.destroy());
-});
+};
+
+// One server for each address that is listened on
+const servers = [];
+const newServer = () => {
+  const server = http.createServer(onRequest);
+  server.on('upgrade', onUpgrade);
+  servers.push(server);
+  return server;
+};
 
 for (const sig of ['SIGTERM', 'SIGINT']) {
-  process.on(sig, () => server.close(() => process.exit(0)));
+  process.on(sig, () => {
+    let open = servers.length;
+    // A server that never listened is closed already, and says so to the same function
+    for (const server of servers) {
+      server.close(() => {
+        open -= 1;
+        if (open === 0) process.exit(0);
+      });
+    }
+  });
 }
 
-server.listen(LISTEN_PORT, '127.0.0.1', () => {
-  console.log(`Seerr subpath proxy listening on http://127.0.0.1:${LISTEN_PORT} -> :${TARGET_PORT} (base: ${BASE_PATH})`);
+newServer().listen(LISTEN_PORT, LOOPBACK, () => {
+  const target = TARGET_HOST === LOOPBACK ? '' : TARGET_HOST;
+  console.log(`Seerr subpath proxy listening on http://${LOOPBACK}:${LISTEN_PORT} -> ${target}:${TARGET_PORT} (base: ${BASE_PATH})`);
 });
+
+// The second address is an extra: when it cannot be listened on, that is said and 127.0.0.1 goes on
+// serving. It is tried once, so a restart of the proxy is what tries it again.
+if (LISTEN_HOST && LISTEN_HOST !== LOOPBACK) {
+  const second = newServer();
+  second.on('error', (err) => {
+    console.error(
+      `Could not listen on ${LISTEN_HOST}:${LISTEN_PORT} (${err.message}). ` +
+        `The proxy goes on serving on ${LOOPBACK}:${LISTEN_PORT} alone. ` +
+        'To try that address again, restart it: systemctl --user restart seerr-proxy'
+    );
+  });
+  second.listen(LISTEN_PORT, LISTEN_HOST, () => {
+    console.log(`Seerr subpath proxy also listening on http://${LISTEN_HOST}:${LISTEN_PORT}`);
+  });
+}
 EOF
 }
 
@@ -3492,10 +3573,13 @@ _ini_val() {
         | cut -d'=' -f2- | sed -E 's/^[[:space:]"'\'']+|[[:space:]"'\''\r]+$//g'
 }
 
+# Print the address Seerr's settings get for an app, from the address the app binds to. An app that
+# names an address of its own keeps it. One that answers on every address is reached at this user's
+# subnet address when _resolve_subnet_ip found one, and at 127.0.0.1 when it found none.
 _normalize_bind_host() {
     local raw="${1:-}"
     case "$raw" in
-        ""|"*"|"0.0.0.0"|"::"|"[::]") printf '127.0.0.1\n' ;;
+        ""|"*"|"0.0.0.0"|"::"|"[::]") printf '%s\n' "${SUBNET_IP:-127.0.0.1}" ;;
         *) printf '%s\n' "$raw" ;;
     esac
 }
@@ -3908,8 +3992,9 @@ _tautulli_answers() {
 # _configure_arr_app. Status 1 when the copy could not be edited.  $1 = config.ini  $2 = the working copy
 _configure_tautulli() {
     local ini="$1" settings_file="$2"
-    local host port key base ssl_raw ssl="false" scheme="http"
-    host="$(_normalize_bind_host "$(_ini_val http_host "$ini")")"
+    local host port key base ssl_raw ssl="false" scheme="http" bind
+    bind="$(_ini_val http_host "$ini")"
+    host="$(_normalize_bind_host "$bind")"
     port="$(_ini_val http_port "$ini")"
     key="$(_ini_val api_key "$ini")"
     base="$(_normalize_url_base "$(_ini_val http_root "$ini")")"
@@ -3917,6 +4002,9 @@ _configure_tautulli() {
     if [[ "$ssl_raw" == "1" || "${ssl_raw,,}" == "true" ]]; then
         ssl="true"
         scheme="https"
+        # Its certificate is checked at every address but a loopback one (_tautulli_answers), and one
+        # it made itself passes no check: a Tautulli that answers on every address stays at 127.0.0.1
+        host="$(SUBNET_IP="" _normalize_bind_host "$bind")"
     fi
 
     if [[ -z "$key" || ! "$port" =~ ^[0-9]+$ ]]; then
@@ -4602,18 +4690,21 @@ _chk_database() {
 }
 
 _chk_env_conf() {
-    local port dir host detail=""
+    local port dir host target detail=""
     port="$(_env_conf_get PORT)"
     dir="$(_env_conf_get CONFIG_DIRECTORY)"
     host="$(_env_conf_get HOST)"
+    # Behind the proxy Seerr has to listen on the one address the proxy connects to, which is never
+    # every interface
+    target="$(_proxy_target_host)"
     if [[ ! -f "$SEERR_DIR/env.conf" ]]; then
         detail="env.conf is missing"
     elif [[ ! "$port" =~ ^[0-9]+$ ]]; then
         detail="PORT is not a number"
     elif [[ -z "$dir" ]] || ! _same_dir "$dir" "$CONFIG_DIR"; then
         detail="CONFIG_DIRECTORY is not $CONFIG_DIR"
-    elif [[ "$CHK_MODE" -eq 1 && "$host" != "127.0.0.1" ]]; then
-        detail="HOST is not 127.0.0.1, which the subpath proxy needs"
+    elif [[ "$CHK_MODE" -eq 1 && "$host" != "$target" ]]; then
+        detail="HOST is not $target, which the subpath proxy needs"
     fi
     if [[ -n "$detail" ]]; then
         _chk_add env_conf seerr problem 0 "$detail" "It tells Seerr where to listen and where its data is." \
@@ -4940,7 +5031,7 @@ _chk_proxy_service() {
 }
 
 _chk_proxy_config() {
-    local unit="$SYSTEMD_DIR/seerr-proxy.service" port listen target base detail=""
+    local unit="$SYSTEMD_DIR/seerr-proxy.service" port listen target base detail="" host also
     port="$(_detect_ombi_port)"
     listen="$(_env_conf_get Environment=PROXY_PORT "$unit")"
     target="$(_env_conf_get Environment=TARGET_PORT "$unit")"
@@ -4958,7 +5049,13 @@ _chk_proxy_config() {
         _chk_add proxy_config proxy problem 0 "$detail" "Requests do not get from the web server to Seerr." \
             'run "Configure Subpath Proxy"'
     else
-        _chk_add proxy_config proxy pass 0 "port $listen to port $target at $base" "" 'run "Configure Subpath Proxy"'
+        # The addresses are named where the unit names them: without, both are 127.0.0.1
+        host="$(_proxy_target_host)"
+        also="$(_proxy_unit_host LISTEN_HOST)"
+        detail="port $listen to port $target at $base"
+        [[ "$host" == "127.0.0.1" ]] || detail="port $listen to $host:$target at $base"
+        [[ -z "$also" || "$also" == "127.0.0.1" ]] || detail+=", also listening on $also:$listen"
+        _chk_add proxy_config proxy pass 0 "$detail" "" 'run "Configure Subpath Proxy"'
     fi
 }
 
@@ -5009,6 +5106,26 @@ _chk_proxy_answers() {
     else
         _chk_add proxy_answers proxy problem 1 "Seerr does not answer through the proxy (port ${port:-unknown})" \
             "Without this, $OMBI_BASE_PATH does not reach Seerr." 'run "Configure Subpath Proxy"'
+    fi
+}
+
+# Ask the proxy at the second address its unit has it listen on, the subnet address. The proxy goes
+# on without that address when it could not listen on it as it started, so that the unit names the
+# address does not say that the proxy is there. Not critical: the proxy serves 127.0.0.1 all the
+# same, which is where most hosts' route for Ombi leads. No row when the unit names no such address.
+_chk_proxy_subnet() {
+    local port also url fix="run 'systemctl --user restart seerr-proxy', then read $LOG_DIR/seerr-proxy.log"
+    also="$(_proxy_unit_host LISTEN_HOST)"
+    [[ -n "$also" && "$also" != "127.0.0.1" ]] || return 0
+    port="$(_detect_ombi_port)"
+    url="http://${also}:${port}${OMBI_BASE_PATH}/api/v1/status"
+    HTTP_CODE=000 HTTP_BODY=""
+    [[ -z "$port" ]] || _chk_fetch --noproxy '*' --max-time 5 "$url"
+    if [[ "$HTTP_CODE" == "200" ]] && _is_status_reply "$HTTP_BODY"; then
+        _chk_add proxy_subnet proxy pass 0 "$url" "" "$fix"
+    else
+        _chk_add proxy_subnet proxy problem 0 "the proxy does not answer on ${also}:${port:-unknown}" \
+            "The proxy serves 127.0.0.1 alone. A host whose route for Ombi leads to your subnet address does not reach Seerr." "$fix"
     fi
 }
 
@@ -5107,6 +5224,7 @@ _run_checks() {
     _chk_trust_proxy
     if [[ "$depth" != "quick" ]]; then
         _chk_proxy_answers
+        _chk_proxy_subnet
         _chk_public_url
     fi
 }
@@ -5253,12 +5371,22 @@ _print_ready() {
 # Write proxy.mjs and seerr-proxy.service and have systemd read them. Nothing is asked and nothing
 # is started. Status 1, with a message, when a step fails.
 # $1 = the port the proxy listens on (Ombi's)  $2 = Seerr's port  $3 = the node to run it with
+# $4 = the address Seerr listens on, 127.0.0.1 when left out. The proxy always listens on 127.0.0.1
+# and connects to Seerr there. Only for another address does the unit name one: the proxy then
+# connects to Seerr at it and listens on it as well. It has to be one address: anything else, the
+# address that stands for every interface among it, is refused before a file is written.
 _proxy_write() {
-    local proxy_port="$1" target_port="$2" node_bin="$3"
+    local proxy_port="$1" target_port="$2" node_bin="$3" host="${4:-127.0.0.1}" addresses=""
     if [[ ! "$proxy_port" =~ ^[0-9]+$ || ! "$target_port" =~ ^[0-9]+$ || -z "$node_bin" ]]; then
         _warn "The proxy needs its port, Seerr's port and Node.js: one of them is not known"
         return 1
     fi
+    if ! _is_one_ipv4 "$host"; then
+        _warn "The proxy connects to Seerr at one address, and \"$host\" is not one address"
+        return 1
+    fi
+    [[ "$host" == "127.0.0.1" ]] ||
+        addresses="Environment=TARGET_HOST=${host}"$'\n'"Environment=LISTEN_HOST=${host}"$'\n'
     if ! { _write_proxy_script && [[ -s "$SEERR_DIR/proxy.mjs" ]]; }; then
         _warn "Could not write $SEERR_DIR/proxy.mjs"
         return 1
@@ -5273,7 +5401,7 @@ Wants=seerr.service
 Environment=PROXY_PORT=${proxy_port}
 Environment=TARGET_PORT=${target_port}
 Environment=BASE_PATH=${OMBI_BASE_PATH}
-Type=exec
+${addresses}Type=exec
 Restart=on-failure
 ExecStart=${node_bin} ${SEERR_DIR}/proxy.mjs
 StandardOutput=append:${LOG_DIR}/seerr-proxy.log
@@ -5601,6 +5729,10 @@ _action_carry_env_conf() {
 _action_configure() {
     local use_proxy="$1" auto_apps="$2" port="$3" host="$4" proxy_port="$5" listen_all="$6" base_path=""
 
+    # Behind the proxy Seerr listens on one address, where the proxy connects to it: never on every
+    # interface, whatever was handed on
+    [[ "$use_proxy" -ne 1 ]] || _is_one_ipv4 "$host" || host="127.0.0.1"
+
     # The unit first: a settings.json that has to be made is made by the Node the unit names, which
     # has to be the one this release needs
     _write_seerr_unit "$SEERR_NODE_BIN" || _fail "Could not write $SYSTEMD_DIR/seerr.service"
@@ -5610,7 +5742,7 @@ _action_configure() {
     if [[ "$use_proxy" -eq 1 ]]; then
         base_path="$OMBI_BASE_PATH"
         _step "Writing proxy.mjs and seerr-proxy.service..."
-        _proxy_write "$proxy_port" "$port" "$SEERR_NODE_BIN" || _fail "The subpath proxy could not be set up"
+        _proxy_write "$proxy_port" "$port" "$SEERR_NODE_BIN" "$host" || _fail "The subpath proxy could not be set up"
         systemctl --user enable seerr-proxy > /dev/null 2>&1 ||
             _warn "Could not enable seerr-proxy.service to start automatically"
         systemctl --user reset-failed seerr-proxy.service 2>/dev/null
@@ -5619,8 +5751,26 @@ _action_configure() {
         proxy_port=""
         _disable_proxy_service || _fail "The subpath proxy could not be turned off"
     fi
-    _save_ledger "$use_proxy" "$port" "$host" "$proxy_port" "$base_path" "$auto_apps" "$listen_all" ||
-        _fail "Could not write $LEDGER_FILE"
+    _save_ledger "$use_proxy" "$port" "$host" "$proxy_port" "$base_path" "$auto_apps" "$listen_all" \
+        "${USE_SUBNET_ALL:-0}" || _fail "Could not write $LEDGER_FILE"
+}
+
+# Set by _action_proxy_host
+ACTION_PROXY_HOST="127.0.0.1"
+
+# Set ACTION_PROXY_HOST to the address Seerr listens on behind the proxy, where the proxy connects
+# to it: 127.0.0.1, and with the option "Subnet Everywhere" this user's subnet address, which is
+# looked up here. Never every interface: where no subnet address is found the option is not
+# applied, which is said, and 127.0.0.1 it stays. Called before anything is changed.
+_action_proxy_host() {
+    ACTION_PROXY_HOST="127.0.0.1"
+    [[ "${USE_SUBNET_ALL:-0}" == "1" ]] || return 0
+    _resolve_subnet_ip
+    if _is_one_ipv4 "$SUBNET_IP"; then
+        ACTION_PROXY_HOST="$SUBNET_IP"
+    else
+        _warn "The option \"Subnet Everywhere\" could not be applied, as no subnet address was found for this account: Seerr and the subpath proxy stay on 127.0.0.1"
+    fi
 }
 
 # The EXIT trap as it was before _install_watch_ombi added to it
@@ -5724,8 +5874,11 @@ _install_first() {
     _release_fetch
     _deps
     if [[ "$use_proxy" -eq 1 ]]; then
-        _resolve_subnet_ip > /dev/null 2>&1 # not used behind the proxy, only recorded in the ledger
-        host="127.0.0.1"
+        # Without the option "Subnet Everywhere" it is not used behind the proxy, only recorded in
+        # the ledger. With the option it is looked up by _action_proxy_host, which says what it finds.
+        [[ "${USE_SUBNET_ALL:-0}" == "1" ]] || _resolve_subnet_ip > /dev/null 2>&1
+        _action_proxy_host
+        host="$ACTION_PROXY_HOST"
     else
         _resolve_subnet_ip
         [[ -n "$SUBNET_IP" ]] || _warn "Seerr will listen on all interfaces"
@@ -5838,6 +5991,11 @@ _action_update() {
             if [[ "$DET_VERSION" == "$LATEST_RELEASE_TAG" ]] &&
                 ! _confirm "Already on latest release (${LATEST_RELEASE_TAG}). Reinstall anyway?"; then
                 _info "Skipping reinstall."
+                # The option on the menu is applied by a rebuild or by Configure Subpath Proxy. The
+                # menu comes back with what is recorded, so that it was not applied is said here.
+                _load_ledger
+                [[ "$use_proxy" -ne 1 || "${USE_SUBNET_ALL:-0}" == "${LEDGER_SUBNET_ALL:-0}" ]] ||
+                    _note "Subnet Everywhere was not changed, as nothing was reinstalled. Configure Subpath Proxy applies it without a rebuild."
                 _lock_release
                 return 0
             fi
@@ -5857,7 +6015,10 @@ _action_update() {
     _release_fetch
     _deps
     if [[ "$use_proxy" -eq 1 ]]; then
-        _resolve_subnet_ip > /dev/null 2>&1 # not used behind the proxy, only recorded in the ledger
+        # Without the option "Subnet Everywhere" it is not used behind the proxy, only recorded in
+        # the ledger. With the option it is looked up by _action_proxy_host, which says what it finds.
+        [[ "${USE_SUBNET_ALL:-0}" == "1" ]] || _resolve_subnet_ip > /dev/null 2>&1
+        _action_proxy_host
     else
         _resolve_subnet_ip
     fi
@@ -5887,7 +6048,7 @@ _action_update() {
         _fail "The data in $LEGACY_CONFIG_DIR could not be carried over to $CONFIG_DIR"
     if [[ "$use_proxy" -eq 1 ]]; then
         # Also for an install that listened on every interface: the proxy connects to this address
-        host="127.0.0.1"
+        host="$ACTION_PROXY_HOST"
     else
         _load_ledger
         if [[ "$LEDGER_LISTEN_ALL" == "1" || "$ADOPT_LISTEN_ALL" == "1" ]]; then
@@ -6177,6 +6338,7 @@ _action_route_note() {
 # through the proxy afterwards.
 _action_proxy() {
     local node_bin="" proxy_port="" target_port="" has_route=1 ombi_off=0 env_before="" restart=0
+    local host="127.0.0.1" listens=""
 
     _txn_prepare proxy 1
     TXN_OMBI_TURNING_OFF=0
@@ -6203,6 +6365,9 @@ _action_proxy() {
         proxy_port="$ACTION_PROXY_PORT"
     fi
     _settings_precheck
+    # The address Seerr listens on, where the proxy connects to it: never every interface
+    _action_proxy_host
+    ! _is_one_ipv4 "$ACTION_PROXY_HOST" || host="$ACTION_PROXY_HOST"
     [[ ! -f "$SEERR_DIR/env.conf" ]] || env_before="$(cksum < "$SEERR_DIR/env.conf")"
 
     # Back up. From here a failure or an interrupt undoes everything. Data in the app folder makes
@@ -6236,22 +6401,22 @@ _action_proxy() {
         target_port="$(_port 10000 18000 "$proxy_port")" || _fail "Could not find an available port in 10000-18000"
     fi
     # The proxy connects to this address, also for an install that listened on every interface
-    _env_conf_set "$target_port" 127.0.0.1 || _fail "Could not update $SEERR_DIR/env.conf"
+    _env_conf_set "$target_port" "$host" || _fail "Could not update $SEERR_DIR/env.conf"
     [[ -f "$SEERR_DIR/env.conf" && "$(cksum < "$SEERR_DIR/env.conf")" == "$env_before" ]] || restart=1
 
     # Seerr reads env.conf only when it starts, so a new one takes a restart. It is stopped here and
     # started below, once: _settings_apply would stop and start a running Seerr for its own write,
     # only for it to be restarted again.
     if [[ "$restart" -eq 1 ]] && ! _seerr_is_stopped; then
-        _step "Stopping Seerr, which moves to 127.0.0.1:${target_port}..."
+        _step "Stopping Seerr, which moves to ${host}:${target_port}..."
         systemctl --user stop seerr 2>/dev/null
         _seerr_is_stopped || _fail "Seerr could not be stopped"
     fi
     # Before Seerr is started: it reads settings.json at its start and writes it itself
     _settings_apply 1 0 || _fail "settings.json could not be brought up to date"
     _step "Writing proxy.mjs and seerr-proxy.service..."
-    _proxy_write "$proxy_port" "$target_port" "$node_bin" || _fail "The subpath proxy could not be set up"
-    _save_ledger 1 "$target_port" 127.0.0.1 "$proxy_port" "$OMBI_BASE_PATH" ||
+    _proxy_write "$proxy_port" "$target_port" "$node_bin" "$host" || _fail "The subpath proxy could not be set up"
+    _save_ledger 1 "$target_port" "$host" "$proxy_port" "$OMBI_BASE_PATH" "" "" "${USE_SUBNET_ALL:-0}" ||
         _fail "Could not write $LEDGER_FILE"
     # Read back as well: a write that reports success has to have left what was asked for
     _load_ledger
@@ -6274,7 +6439,9 @@ _action_proxy() {
 
     # Keeps the change, or undoes it and ends the run
     _txn_commit
-    _ok "Subpath proxy: 127.0.0.1:${proxy_port} -> 127.0.0.1:${target_port}"
+    # The proxy always listens on 127.0.0.1, and on the address of Seerr as well when that is another
+    [[ "$host" == "127.0.0.1" ]] || listens=" and ${host}:${proxy_port}"
+    _ok "Subpath proxy: 127.0.0.1:${proxy_port}${listens} -> ${host}:${target_port}"
     # A proxy that did not answer before either is no reason to undo the change, and no reason to call
     # an address ready that leads nowhere
     if [[ "$(_chk_state proxy_answers)" != "pass" ]]; then
@@ -6316,6 +6483,9 @@ _action_auto_config() {
     mode="$DET_MODE"
     [[ -d "$SEERR_DIR/dist" ]] || _fail "Seerr is not built ($SEERR_DIR/dist is missing). Install Seerr first."
     node_bin="$(_installed_node_bin)"
+    # An app that answers on every address is linked at the subnet address: looked up before the
+    # links are worked out, and without a word, as this action changes no address of Seerr's own
+    _resolve_subnet_ip > /dev/null 2>&1
 
     # Ask and check, before anything is touched. How Seerr is reached is never changed here, and not
     # guessed either. Data in the app folder is that of an install made by the original script,
@@ -6587,6 +6757,7 @@ _status_label() {
         port_owner) printf 'Proxy port' ;;
         trust_proxy) printf 'Trust proxy' ;;
         proxy_answers) printf 'Through the proxy' ;;
+        proxy_subnet) printf 'On the subnet' ;;
         public_url) printf 'Public address' ;;
         no_proxy_leftover) printf 'Proxy leftovers' ;;
         *) printf '%s' "$1" ;;
@@ -7347,6 +7518,16 @@ _menu_auto_option() {
     fi
 }
 
+# Print whether the option "Subnet Everywhere" is on when the menu opens (1) or off (0): on only when
+# it was recorded as on. Needs _load_ledger.
+_menu_subnet_option() {
+    if [[ "$LEDGER_SUBNET_ALL" == "1" ]]; then
+        printf '1\n'
+    else
+        printf '0\n'
+    fi
+}
+
 # True when the menu lists "Auto-Configure Apps Now": an app to link was found, the option is on and
 # Seerr is built. The one rule for it: the menu asks it for every screen it draws, and so does
 # whatever names the entry to the user.  $1 = the apps that were found, "" for none  $2 = the option
@@ -7395,12 +7576,14 @@ _menu_wrapped_rows() {
 _menu_rows() {
     if [[ "$1" == "compact" ]]; then
         # Header card 3, disclaimer 1, blank, OPTIONS and the proxy option, blank, ACTIONS, key bar;
-        # with the proxy on, the Ombi notice is one row more. An action that is too wide is cut short.
-        printf '%s\n' "$((10 + $2 + $3 + $4 + $5))"
+        # with the proxy on, the Ombi notice is one row more, and the option "Subnet Everywhere"
+        # another. An action that is too wide is cut short.
+        printf '%s\n' "$((10 + $2 + 2 * $3 + $4 + $5))"
     else
         # Blank, header card 3, blank, disclaimer card 5, blank, OPTIONS and the proxy option, blank,
-        # ACTIONS, blank, rule, key bar
-        printf '%s\n' "$((18 + $2 + $4 + $5 + $6))"
+        # ACTIONS, blank, rule, key bar; with the proxy on, the option "Subnet Everywhere" is one
+        # row more
+        printf '%s\n' "$((18 + $2 + $3 + $4 + $5 + $6))"
     fi
 }
 
@@ -7414,10 +7597,10 @@ _menu_layout() {
     fi
 }
 
-# Show the menu until an action is chosen. Sets MENU_ACTION, USE_OMBI_PROXY and AUTO_CONFIG_APPS.
-# When the menu comes back after Status / Help it is as it was left:  $1 = the proxy option
-# $2 = the apps option  $3 = the action the highlight is on. Each is "" or left out on the first
-# showing, where the install decides.
+# Show the menu until an action is chosen. Sets MENU_ACTION, USE_OMBI_PROXY, AUTO_CONFIG_APPS and
+# USE_SUBNET_ALL. When the menu comes back after Status / Help it is as it was left:  $1 = the proxy
+# option  $2 = the apps option  $3 = the action the highlight is on  $4 = the option "Subnet
+# Everywhere". Each is "" or left out on the first showing, where the install decides.
 _menu() {
     local selected=0
     # The action the highlight goes to when the list is next built: the one it was on when a key
@@ -7441,6 +7624,12 @@ _menu() {
     local auto_checked
     auto_checked="$(_menu_auto_option "$apps_label")"
     [[ -z "${2:-}" ]] || auto_checked="$2"
+
+    # The option "Subnet Everywhere" belongs to the proxy: its row is drawn, and its key is one, only
+    # while the proxy option is on. Turned on, it stays so while the proxy option is off.
+    local subnet_checked
+    subnet_checked="$(_menu_subnet_option)"
+    [[ -z "${4:-}" ]] || subnet_checked="$4"
 
     _status_summary
     local problems=0
@@ -7510,7 +7699,7 @@ _menu() {
         fi
 
         # A terminal too short for the drawing gets a compact one, so that the header card, which
-        # holds the line "Problems found", does not scroll off: the largest menu then takes 21 rows
+        # holds the line "Problems found", does not scroll off: the largest menu then takes 22 rows
         local cols layout
         cols="$(_term_size cols)"
         layout="$(_menu_layout "$(_term_size lines)" "$count" "$checked" "$has_detected_apps" "$problems" \
@@ -7567,6 +7756,17 @@ _menu() {
                     "$C_MUTED" "$apps_label" "$C_RESET" "$C_BADGE_OFF" "$C_RESET" "$C_KEY" "$C_RESET"
             fi
         fi
+        if [[ $checked -eq 1 ]]; then
+            if [[ $subnet_checked -eq 1 ]]; then
+                printf '    %b[x]%b %b%bSubnet Everywhere%b            %b(%s)%b   %b ON %b  %b s %b\033[K\n' \
+                    "$C_GREEN" "$C_RESET" "$C_BOLD" "$C_TEXT" "$C_RESET" \
+                    "$C_CYAN" "behind the proxy too" "$C_RESET" "$C_BADGE_ON" "$C_RESET" "$C_KEY" "$C_RESET"
+            else
+                printf '    %b[ ]%b %bSubnet Everywhere%b            %b(%s)%b   %b OFF %b %b s %b\033[K\n' \
+                    "$C_MUTED" "$C_RESET" "$C_TEXT" "$C_RESET" \
+                    "$C_MUTED" "behind the proxy too" "$C_RESET" "$C_BADGE_OFF" "$C_RESET" "$C_KEY" "$C_RESET"
+            fi
+        fi
         printf '\033[K\n'
 
         # 4. Dynamic Actions List (two-column modern layout)
@@ -7597,7 +7797,26 @@ _menu() {
 
         # 5. Footer Keycap Bar: the last row, left without a newline (see _menu_rows)
         [[ "$layout" == "compact" ]] || printf '\033[K\n  %b%s%b\033[K\n' "$C_BORDER" "$(_repeat_char "$G_HZ" 72)" "$C_RESET"
-        if [[ $has_detected_apps -eq 1 ]]; then
+        # With the proxy on the bar names the key of "Subnet Everywhere" too. Beside the key for the
+        # apps that takes a shorter name for the latter, so that the bar stays on one row of 80 columns.
+        if [[ $checked -eq 1 && $has_detected_apps -eq 1 ]]; then
+            printf '  %b %s %b %bMove%b  %b o %b %bProxy%b  %b a %b %bApps%b  %b s %b %bSubnet%b  %b Enter %b %bRun%b  %b 1-%d %b %bJump%b  %b q %b %bQuit%b\033[K' \
+                "$C_KEY" "$G_UD" "$C_RESET" "$C_MUTED" "$C_RESET" \
+                "$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET" \
+                "$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET" \
+                "$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET" \
+                "$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET" \
+                "$C_KEY" "$count" "$C_RESET" "$C_MUTED" "$C_RESET" \
+                "$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET"
+        elif [[ $checked -eq 1 ]]; then
+            printf '  %b %s %b %bMove%b   %b o %b %bProxy%b   %b s %b %bSubnet%b   %b Enter %b %bRun%b   %b 1-%d %b %bJump%b   %b q %b %bQuit%b\033[K' \
+                "$C_KEY" "$G_UD" "$C_RESET" "$C_MUTED" "$C_RESET" \
+                "$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET" \
+                "$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET" \
+                "$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET" \
+                "$C_KEY" "$count" "$C_RESET" "$C_MUTED" "$C_RESET" \
+                "$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET"
+        elif [[ $has_detected_apps -eq 1 ]]; then
             printf '  %b %s %b %bMove%b  %b o %b %bProxy%b  %b a %b %bAuto-Config%b  %b Enter %b %bRun%b  %b 1-%d %b %bJump%b  %b q %b %bQuit%b\033[K' \
                 "$C_KEY" "$G_UD" "$C_RESET" "$C_MUTED" "$C_RESET" \
                 "$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET" \
@@ -7631,6 +7850,9 @@ _menu() {
         elif [[ ($has_detected_apps -eq 1) && ("$key" == "a" || "$key" == "A") ]]; then
             ((auto_checked = 1 - auto_checked))
             keep="${actions[$selected]}"
+        elif [[ ($checked -eq 1) && ("$key" == "s" || "$key" == "S") ]]; then
+            ((subnet_checked = 1 - subnet_checked))
+            keep="${actions[$selected]}"
         elif [[ "$key" == "k" ]]; then
             ((selected = (selected - 1 + count) % count))
         elif [[ "$key" == "j" ]]; then
@@ -7649,6 +7871,7 @@ _menu() {
     printf '\n\n'
     USE_OMBI_PROXY=$checked
     AUTO_CONFIG_APPS=$auto_checked
+    USE_SUBNET_ALL=$subnet_checked
     MENU_ACTION="${actions[$selected]}"
 }
 
@@ -7668,7 +7891,7 @@ _menu_until_action() {
         fi
         # An arrow or function key sends more bytes after Esc: they are not keys for the menu
         [[ "$key" != $'\x1b' ]] || read -rsn2 -t 0.05 key || true
-        _menu "$USE_OMBI_PROXY" "$AUTO_CONFIG_APPS" status
+        _menu "$USE_OMBI_PROXY" "$AUTO_CONFIG_APPS" status "$USE_SUBNET_ALL"
     done
 }
 
