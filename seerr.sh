@@ -1982,82 +1982,89 @@ _menu() {
     MENU_ACTION="${actions[$selected]}"
 }
 
-if [[ ! -t 0 ]]; then
-    printf '%s\n' "seerr.sh is interactive and needs a terminal on stdin. Run it directly: ./seerr.sh" >&2
-    exit 1
-fi
+_main() {
+    local ombi_port
 
-_preflight
-_menu
+    if [[ ! -t 0 ]]; then
+        printf '%s\n' "seerr.sh is interactive and needs a terminal on stdin. Run it directly: ./seerr.sh" >&2
+        exit 1
+    fi
 
-case "$MENU_ACTION" in
-    "install")
-        printf '\033[2J\033[H'
-        _start_log
-        if [[ "$USE_OMBI_PROXY" -eq 1 ]]; then
-            _confirm_ombi_disable
-            _ensure_ombi_route
-            ombi_port="$(_detect_ombi_port)"
-            _deps
-            _seerr_install
-            if [[ "$AUTO_CONFIG_APPS" -eq 1 ]]; then
-                _apply_auto_config 1 0
+    _preflight
+    _menu
+
+    case "$MENU_ACTION" in
+        "install")
+            printf '\033[2J\033[H'
+            _start_log
+            if [[ "$USE_OMBI_PROXY" -eq 1 ]]; then
+                _confirm_ombi_disable
+                _ensure_ombi_route
+                ombi_port="$(_detect_ombi_port)"
+                _deps
+                _seerr_install
+                if [[ "$AUTO_CONFIG_APPS" -eq 1 ]]; then
+                    _apply_auto_config 1 0
+                else
+                    _apply_base_settings 1 0 || _fail "Failed to update proxy settings in settings.json"
+                fi
+                _service "" "127.0.0.1" "$ombi_port"
+                _resolve_subnet_ip >/dev/null 2>&1 # not used in proxy mode, only recorded in the ledger
+                _proxy_setup 1
             else
-                _apply_base_settings 1 0 || _fail "Failed to update proxy settings in settings.json"
+                echo ""
+                _step "Installing Seerr standalone (direct URL:port, no Ombi/proxy steps)..."
+                _deps
+                _seerr_install
+                if [[ "$AUTO_CONFIG_APPS" -eq 1 ]]; then
+                    _apply_auto_config 0 0
+                else
+                    _apply_base_settings 0 0 || _fail "Failed to update proxy settings in settings.json"
+                fi
+                _resolve_subnet_ip
+                if [[ -z "$SUBNET_IP" ]]; then
+                    _warn "Seerr will listen on all interfaces"
+                fi
+                _service "" "$SUBNET_IP"
+                _disable_proxy_service
+                _save_ledger "0" "$LAST_SEERR_PORT" "$LAST_SEERR_HOST" "" "" "$AUTO_CONFIG_APPS"
             fi
-            _service "" "127.0.0.1" "$ombi_port"
-            _resolve_subnet_ip >/dev/null 2>&1 # not used in proxy mode, only recorded in the ledger
-            _proxy_setup 1
-        else
-            echo ""
-            _step "Installing Seerr standalone (direct URL:port, no Ombi/proxy steps)..."
-            _deps
-            _seerr_install
-            if [[ "$AUTO_CONFIG_APPS" -eq 1 ]]; then
-                _apply_auto_config 0 0
+            ;;
+        "reinstall")
+            printf '\033[2J\033[H\n'
+            _start_log
+            _reinstall "$USE_OMBI_PROXY" "$AUTO_CONFIG_APPS"
+            ;;
+        "proxy")
+            printf '\033[2J\033[H\n'
+            _start_log
+            _proxy_setup 0
+            ;;
+        "auto_config")
+            printf '\033[2J\033[H\n'
+            _start_log
+            # Use the mode Seerr is actually installed in, not the on-screen proxy toggle
+            _apply_auto_config "$(_installed_proxy_mode)" 1
+            ;;
+        "uninstall")
+            printf '\033[2J\033[H'
+            if _confirm_uninstall; then
+                echo ""
+                _remove
             else
-                _apply_base_settings 0 0 || _fail "Failed to update proxy settings in settings.json"
+                _info "Aborted. Nothing was removed."
             fi
-            _resolve_subnet_ip
-            if [[ -z "$SUBNET_IP" ]]; then
-                _warn "Seerr will listen on all interfaces"
-            fi
-            _service "" "$SUBNET_IP"
-            _disable_proxy_service
-            _save_ledger "0" "$LAST_SEERR_PORT" "$LAST_SEERR_HOST" "" "" "$AUTO_CONFIG_APPS"
-        fi
-        ;;
-    "reinstall")
-        printf '\033[2J\033[H\n'
-        _start_log
-        _reinstall "$USE_OMBI_PROXY" "$AUTO_CONFIG_APPS"
-        ;;
-    "proxy")
-        printf '\033[2J\033[H\n'
-        _start_log
-        _proxy_setup 0
-        ;;
-    "auto_config")
-        printf '\033[2J\033[H\n'
-        _start_log
-        # Use the mode Seerr is actually installed in, not the on-screen proxy toggle
-        _apply_auto_config "$(_installed_proxy_mode)" 1
-        ;;
-    "uninstall")
-        printf '\033[2J\033[H'
-        if _confirm_uninstall; then
-            echo ""
-            _remove
-        else
-            _info "Aborted. Nothing was removed."
-        fi
-        ;;
-    "clean_start")
-        printf '\033[2J\033[H'
-        _clean_start "$USE_OMBI_PROXY"
-        ;;
-    "exit")
-        _info "Bye!"
-        ;;
-esac
-exit 0
+            ;;
+        "clean_start")
+            printf '\033[2J\033[H'
+            _clean_start "$USE_OMBI_PROXY"
+            ;;
+        "exit")
+            _info "Bye!"
+            ;;
+    esac
+    exit 0
+}
+
+# Run only when executed, so that the functions can be loaded without running anything
+if ! (return 0 2>/dev/null); then _main "$@"; fi

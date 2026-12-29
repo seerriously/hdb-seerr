@@ -1,0 +1,51 @@
+#!/bin/bash
+# seerr.sh can be sourced without running anything, and still refuses to run without a terminal.
+
+test_sourcing_defines_functions_and_runs_nothing() {
+    t_eq "function" "$(type -t _menu)"
+    t_eq "function" "$(type -t _main)"
+    t_nofile "$HOME/.fake/calls"          # sourcing called no system command
+}
+test_running_without_a_terminal_is_refused() {
+    local out rc
+    out="$(bash "$T_ROOT/seerr.sh" < /dev/null 2>&1)"; rc=$?
+    t_eq 1 "$rc"
+    t_contains "$out" "needs a terminal"
+}
+test_fixture_ours_proxy_layout() {
+    fx_ours proxy
+    t_file "$HOME/.config/seerr/settings.json"
+    t_file "$HOME/seerr/config/db/.gitkeep"
+    t_nofile "$HOME/seerr/config/settings.json"
+    t_eq "12345" "$(grep -E '^PORT=' "$HOME/seerr/env.conf" | cut -d= -f2)"
+}
+test_misspelled_assertion_fails_the_test() {
+    local mini="$HOME/mini" out rc
+    mkdir -p "$mini/tests"
+    cp "$T_ROOT/seerr.sh" "$mini/seerr.sh"
+    cp "$T_ROOT/tests/run.sh" "$T_ROOT/tests/lib.sh" "$mini/tests/"
+    cat > "$mini/tests/test_x.sh" << 'INNER'
+test_plain() { t_eqq a a; true; }
+test_hidden() { local v; v="$(no_such_function 2>/dev/null)"; true; }
+INNER
+    out="$(bash "$mini/tests/run.sh" 2>&1)"; rc=$?
+    t_eq 1 "$rc"
+    t_contains "$out" "FAIL test_x.sh::test_plain"
+    t_contains "$out" "FAIL test_x.sh::test_hidden"
+    t_contains "$out" "command not found: t_eqq"
+    t_contains "$out" "command not found: no_such_function"
+}
+test_not_called_fails_when_grep_fails() {
+    t_not_called 'daemon-reload'          # no call recorded at all
+    systemctl --user daemon-reload
+    t_not_called 'restart'
+    local out rc
+    out="$( (t_not_called '(') 2>&1 )"; rc=$?
+    t_eq 1 "$rc"
+    t_contains "$out" "grep failed"
+}
+test_jq_output_has_no_carriage_returns() {
+    local out
+    out="$(printf '%s' '{"a":["x","y"]}' | jq -r '.a[]')"
+    t_eq $'x\ny' "$out"
+}
