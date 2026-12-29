@@ -15,6 +15,7 @@ source "$T_ROOT/tests/lib.sh"
 filter="${1:-}"
 passed=0
 failed=0
+skipped=0
 # Written by a test that reaches its end: an early "exit 0" must not count as a pass
 done_marker="$(mktemp)" || exit 1
 trap 'rm -f "$done_marker"' EXIT
@@ -50,6 +51,14 @@ for file in "$T_ROOT"/tests/test_*.sh; do
         if [[ $rc -eq 0 && -s "$done_marker" ]]; then
             printf 'ok %s::%s\n' "$name" "$test"
             passed=$((passed + 1))
+            skips=0
+            while IFS= read -r line; do
+                if [[ "$line" == skip:* ]]; then
+                    printf '%s::%s: %s\n' "$name" "$test" "$line"
+                    skips=1
+                fi
+            done <<< "$output"
+            skipped=$((skipped + skips))
         else
             printf 'FAIL %s::%s\n' "$name" "$test"
             if [[ -n "$output" ]]; then
@@ -61,7 +70,9 @@ for file in "$T_ROOT"/tests/test_*.sh; do
     done
 done
 
-printf '%d passed, %d failed\n' "$passed" "$failed"
+summary="$passed passed, $failed failed"
+((skipped == 0)) || summary+=", $skipped skipped"
+printf '%s\n' "$summary"
 if ((passed + failed == 0)); then
     printf 'No test matched [%s]\n' "$filter"
     exit 1

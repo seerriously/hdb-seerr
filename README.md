@@ -20,7 +20,7 @@ wget -qO seerr.sh https://gist.githubusercontent.com/seerriously/b41630b5df5bac6
 
 ## Toggles & Actions
 
-- **`[Space]` Use Ombi Subpath Proxy (`/<user>/ombi`)** — **OFF:** runs standalone on `http://<ip>:<port>`, bound to your subnet IP. The IP is read from `~/.install/subnet.lock`, cross-checked against a user-id lookup, your apps' listening sockets and the Radarr/Sonarr bind address, and saved in `install.conf` in case `subnet.lock` goes missing (all interfaces only if nothing is found). **ON:** provisions/reads Ombi's port (`~/.install/.ombi.lock`), stops & disables Ombi (`sudo box stop/disable ombi`), and runs a local Node.js subpath proxy (`proxy.mjs`).
+- **`[o]` Use Ombi Subpath Proxy (`/<user>/ombi`)** — **OFF:** runs standalone on `http://<ip>:<port>`, bound to your subnet IP. The IP is read from `~/.install/subnet.lock`, cross-checked against a user-id lookup, your apps' listening sockets and the Radarr/Sonarr bind address, and saved in `install.conf` in case `subnet.lock` goes missing (all interfaces only if nothing is found). **ON:** provisions/reads Ombi's port (`~/.install/.ombi.lock`), stops & disables Ombi (`sudo box stop/disable ombi`), and runs a local Node.js subpath proxy (`proxy.mjs`).
 - **`[a]` Auto-Configure Apps** — Shown when **Radarr**, **Sonarr**, or **Tautulli** is detected; auto-links them into `~/.config/seerr/settings.json` with safe login/proxy defaults.
 - **Install / Reinstall & Update** — Installs or updates to the latest Seerr release while preserving `~/.config/seerr` and your saved choices (`~/.config/seerr/install.conf`).
 - **Uninstall / Clean Start** — Removes Seerr (and purges Ombi too when **Clean Start** is run with the Ombi toggle **ON**).

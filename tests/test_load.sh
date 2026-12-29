@@ -49,3 +49,21 @@ test_jq_output_has_no_carriage_returns() {
     out="$(printf '%s' '{"a":["x","y"]}' | jq -r '.a[]')"
     t_eq $'x\ny' "$out"
 }
+# A test that skips itself passes, so the runner has to say so
+test_runner_shows_skipped_tests() {
+    local mini="$HOME/mini" out rc
+    mkdir -p "$mini/tests"
+    cp "$T_ROOT/seerr.sh" "$mini/seerr.sh"
+    cp "$T_ROOT/tests/run.sh" "$T_ROOT/tests/lib.sh" "$mini/tests/"
+    cat > "$mini/tests/test_x.sh" << 'INNER'
+test_runs() { echo "noise"; }
+test_skips() { echo "noise"; echo "skip: no links here"; }
+INNER
+    out="$(bash "$mini/tests/run.sh" 2>&1)"; rc=$?
+    t_eq 0 "$rc"
+    t_contains "$out" "test_x.sh::test_skips: skip: no links here"
+    t_contains "$out" "2 passed, 0 failed, 1 skipped"
+    [[ "$out" != *noise* ]] || _t_die "output of a passing test was printed: $out"
+    out="$(bash "$mini/tests/run.sh" test_runs 2>&1)"
+    t_eq $'ok test_x.sh::test_runs\n1 passed, 0 failed' "$out"
+}
