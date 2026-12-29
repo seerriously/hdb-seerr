@@ -7652,7 +7652,7 @@ _menu() {
     MENU_ACTION="${actions[$selected]}"
 }
 
-# Show the menu until an action is chosen that the run ends with. Status / Help changes nothing, so
+# Show the menu until an action is chosen that is run, or Exit. Status / Help changes nothing, so
 # after it any key brings the menu back, as it was left. Input that is closed on the status page (a
 # dropped session) ends the run through Exit.
 _menu_until_action() {
@@ -7673,53 +7673,73 @@ _menu_until_action() {
 }
 
 _main() {
+    local key
     if [[ ! -t 0 ]]; then
         printf '%s\n' "seerr.sh is interactive and needs a terminal on stdin. Run it directly: ./seerr.sh" >&2
         exit 1
     fi
 
     _preflight
-    _menu_until_action
-
-    case "$MENU_ACTION" in
-        "install")
-            printf '\033[2J\033[H'
-            _start_log
-            _action_install "$USE_OMBI_PROXY" "$AUTO_CONFIG_APPS" || exit 1
-            ;;
-        "reinstall")
-            printf '\033[2J\033[H\n'
-            _start_log
-            _action_update "$USE_OMBI_PROXY" "$AUTO_CONFIG_APPS" 0 || exit 1
-            ;;
-        "proxy")
-            printf '\033[2J\033[H\n'
-            _start_log
-            _action_proxy || exit 1
-            ;;
-        "auto_config")
-            printf '\033[2J\033[H\n'
-            _start_log
-            # In the mode Seerr is installed in, not the one the on-screen proxy toggle shows
-            _action_auto_config || exit 1
-            ;;
-        "restore")
-            printf '\033[2J\033[H\n'
-            _action_restore
-            ;;
-        "uninstall")
-            if ! _uninstall_options "$USE_OMBI_PROXY"; then
-                _info "Aborted. Nothing was removed."
-                exit 0
-            fi
-            printf '\033[2J\033[H'
-            _action_uninstall || exit 1
-            ;;
-        "exit")
+    # An action that is done does not end the run: any key brings the menu back, drawn again from
+    # what is installed now, until Exit is chosen. One that failed or was interrupted has said why,
+    # and the run ends there with its status.
+    while :; do
+        _menu_until_action
+        if [[ "$MENU_ACTION" == "exit" ]]; then
             _info "Bye!"
-            ;;
-    esac
-    exit 0
+            exit 0
+        fi
+        # Each action runs in a process of its own. What it sets, the lock it holds and a change it
+        # has in progress end with that process, which undoes and lets go as a whole run does when
+        # it ends, so the menu that follows starts as the first one did. The traps are set again:
+        # a process started this way does not have them.
+        (
+            trap _cleanup EXIT
+            trap 'exit 130' INT
+            trap 'exit 143' TERM
+            case "$MENU_ACTION" in
+                "install")
+                    printf '\033[2J\033[H'
+                    _start_log
+                    _action_install "$USE_OMBI_PROXY" "$AUTO_CONFIG_APPS" || exit 1
+                    ;;
+                "reinstall")
+                    printf '\033[2J\033[H\n'
+                    _start_log
+                    _action_update "$USE_OMBI_PROXY" "$AUTO_CONFIG_APPS" 0 || exit 1
+                    ;;
+                "proxy")
+                    printf '\033[2J\033[H\n'
+                    _start_log
+                    _action_proxy || exit 1
+                    ;;
+                "auto_config")
+                    printf '\033[2J\033[H\n'
+                    _start_log
+                    # In the mode Seerr is installed in, not the one the on-screen proxy toggle shows
+                    _action_auto_config || exit 1
+                    ;;
+                "restore")
+                    printf '\033[2J\033[H\n'
+                    _action_restore
+                    ;;
+                "uninstall")
+                    if ! _uninstall_options "$USE_OMBI_PROXY"; then
+                        _info "Aborted. Nothing was removed."
+                        exit 0
+                    fi
+                    printf '\033[2J\033[H'
+                    _action_uninstall || exit 1
+                    ;;
+            esac
+            exit 0
+        ) || exit
+        printf '\n  %bPress any key to return to the menu%b\n' "$C_MUTED" "$C_RESET"
+        # Input that is closed here (a dropped session) ends the run
+        IFS= read -rsn1 key || exit 0
+        # An arrow or function key sends more bytes after Esc: they are not keys for the menu
+        [[ "$key" != $'\x1b' ]] || read -rsn2 -t 0.05 key || true
+    done
 }
 
 # Run only when executed, so that the functions can be loaded without running anything

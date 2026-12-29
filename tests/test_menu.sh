@@ -504,7 +504,78 @@ s_run_uninstall() {
     _uninstall_options() { echo "options $*" >> "$HOME/ran"; return "$S_OPTIONS"; }
     _action_uninstall() { echo "uninstall" >> "$HOME/ran"; return "$S_UNINSTALL"; }
     : > "$HOME/ran"
+    ( _main ) < /dev/null > "$HOME/out" 2>&1
+}
+
+# Run a whole run as at a terminal, in which the menu gives the actions named in S_MENU one after
+# the other, and then Exit. Each time the menu is shown is written down in $HOME/ran, with what
+# BACKUP_DIR holds then. What was printed is left in $HOME/out.  stdin = the keys
+s_run_actions() {
+    eval "$(declare -f _main | sed 's/\[\[ ! -t 0 \]\]/! s_terminal/')"
+    [[ "$(declare -f _main)" == *"! s_terminal"* ]] || _t_die "the run no longer asks for a terminal as it did"
+    s_terminal() { return 0; }
+    _preflight() { :; }
+    _start_log() { :; }
+    S_MENUS=0
+    # shellcheck disable=SC2034 # read by seerr.sh
+    _menu_until_action() {
+        S_MENUS=$((S_MENUS + 1)); echo "menu [$BACKUP_DIR]" >> "$HOME/ran"
+        MENU_ACTION="${S_MENU[S_MENUS - 1]:-exit}"; USE_OMBI_PROXY=1 AUTO_CONFIG_APPS=0
+    }
+    : > "$HOME/ran"
     ( _main ) > "$HOME/out" 2>&1
+}
+
+# An action that ends well does not end the run: any key brings the menu back, and Exit ends it
+test_an_action_returns_to_the_menu_when_it_is_done() {
+    fx_none
+    S_MENU=(restore proxy)
+    _action_restore() { echo restore >> "$HOME/ran"; }
+    _action_proxy() { echo proxy >> "$HOME/ran"; }
+    s_run_actions < <(printf ' x'); t_eq 0 "$?"
+    t_eq "menu [],restore,menu [],proxy,menu []" "$(paste -sd, "$HOME/ran")"
+    t_eq 2 "$(grep -c 'Press any key to return to the menu' "$HOME/out")"
+    t_contains "$(cat "$HOME/out")" "Bye!"
+}
+
+# What an action set, and the lock it held, end with it: the menu that follows starts as the first
+# did, also after an action that did not let go of the lock itself
+test_what_an_action_leaves_does_not_reach_the_menu_that_follows() {
+    fx_none
+    S_MENU=(restore)
+    # shellcheck disable=SC2034 # read by seerr.sh
+    _action_restore() {
+        BACKUP_DIR="set by the action"; _action_lock
+        [[ -f "$LOCK_FILE" ]] || echo "no lock" >> "$HOME/ran"
+        echo "restore [$BACKUP_DIR]" >> "$HOME/ran"
+    }
+    s_run_actions < <(printf ' '); t_eq 0 "$?"
+    t_eq "menu [],restore [set by the action],menu []" "$(paste -sd, "$HOME/ran")"
+    t_nofile "$LOCK_FILE"
+}
+
+# An action that failed has said why: the run ends there with its status, and what it held is let
+# go of. So does one that was interrupted.
+test_an_action_that_fails_ends_the_run() {
+    fx_none
+    S_MENU=(restore restore)
+    _action_restore() { _action_lock; echo restore >> "$HOME/ran"; exit 1; }
+    s_run_actions < <(printf '  '); t_eq 1 "$?"
+    t_eq "menu [],restore" "$(paste -sd, "$HOME/ran")" "the menu came back after an action that failed"
+    [[ "$(cat "$HOME/out")" != *"Press any key"* ]] || _t_die "a key was asked for after an action that failed"
+    t_nofile "$LOCK_FILE"
+    _action_restore() { echo restore >> "$HOME/ran"; exit 130; }
+    s_run_actions < <(printf '  '); t_eq 130 "$?"
+    t_eq "menu [],restore" "$(paste -sd, "$HOME/ran")" "the menu came back after an interrupt"
+}
+
+# Input that is closed after an action (a dropped session) ends the run
+test_closed_input_after_an_action_ends_the_run() {
+    fx_none
+    S_MENU=(restore restore)
+    _action_restore() { echo restore >> "$HOME/ran"; }
+    s_run_actions < /dev/null; t_eq 0 "$?"
+    t_eq "menu [],restore" "$(paste -sd, "$HOME/ran")"
 }
 
 # The run shows the options before the uninstall, and ends badly when the uninstall did

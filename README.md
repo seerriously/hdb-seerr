@@ -25,7 +25,7 @@ wget -qO seerr.sh https://gist.githubusercontent.com/seerriously/b41630b5df5bac6
 - **Install / Reinstall & Update** — Installs or updates to the latest Seerr release, with the Node version that release supports. Your settings and database are backed up first and put back if the new version does not start. An install made by the original script is carried over to `~/.config/seerr`. Your saved choices (`~/.config/seerr/install.conf`) are kept, and so is the port, unless something else has taken it: a free one is then picked and shown.
 - **Configure Subpath Proxy** — Shown only while the `[o]` toggle is **ON**. Sets the subpath proxy up again, with its port and settings, without rebuilding Seerr.
 - **Auto-Configure Apps Now** — Shown only while the `[a]` toggle is **ON** and Seerr is installed. Links the detected apps without rebuilding Seerr.
-- **Status / Help** — Checks the services, settings and proxy, says what is wrong and names the fix. It only looks: nothing is stopped, started or changed. Any key then brings the menu back.
+- **Status / Help** — Checks the services, settings and proxy, says what is wrong and names the fix. It only looks: nothing is stopped, started or changed.
 - **Restore Backup** — Puts back the settings and database from an earlier backup. Shown once there is a backup. Your current data is backed up first. It is refused while Seerr still keeps its data in `~/seerr/config`: run Reinstall / Update first, which carries the data over, and then restore.
 - **Uninstall Seerr** — Removes Seerr and keeps a backup of its settings and database. Only if no backup can be made does it ask whether to uninstall anyway, and a yes then removes Seerr without one. An older app folder that still holds data is kept too, and its new name is shown. It opens with three options for what else goes, all **OFF** until you press their key:
   - **`[b]` Backups** — takes no backup and removes every backup in `~/.config/seerr-backups/`. An uninstall that is refused because Seerr keeps its data in a folder of its own inside one that is removed goes ahead with this option, with no copy kept.
@@ -33,6 +33,8 @@ wget -qO seerr.sh https://gist.githubusercontent.com/seerriously/b41630b5df5bac6
   - **`[m]` Ombi** — also removes Ombi (`sudo box remove ombi`, `~/Apps/Ombi`, `~/.config/ombi`). Offered while the `[o]` toggle is **ON**, when Seerr is installed behind the subpath proxy, or when `~/.install/.ombi.lock` is there.
 
   `[a]` turns all of them on or off, Enter goes on and `q` cancels. A card then lists exactly what this uninstall removes, every backup and folder by name, and what it keeps. Nothing is removed before you answer it with `y`. With **Backups** and **Leftover files** on, nothing of Seerr's settings, database or app folders is kept.
+
+When an action is done, any key brings the menu back, so you can go on to the next one without starting the script again; **Exit** ends it. An action that fails or is interrupted ends the script, with what went wrong left on the screen.
 
 ## Existing Installs & Backups
 
