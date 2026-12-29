@@ -734,7 +734,29 @@ test_an_action_returns_to_the_menu_when_it_is_done() {
     s_run_actions < <(printf ' x'); t_eq 0 "$?"
     t_eq "menu [],restore,menu [],proxy,menu []" "$(paste -sd, "$HOME/ran")"
     t_eq 2 "$(grep -c 'Press any key to return to the menu' "$HOME/out")"
-    t_contains "$(cat "$HOME/out")" "Bye!"
+    [[ "$(cat "$HOME/out")" != *"Bye"* ]] || _t_die "a farewell was printed as the run ended"
+}
+
+# Exit ends the run with nothing said: no farewell, and no row in its place
+test_exit_ends_the_run_and_says_nothing() {
+    fx_none
+    S_MENU=()
+    s_run_actions < /dev/null; t_eq 0 "$?"
+    t_eq "menu []" "$(paste -sd, "$HOME/ran")"
+    t_eq "" "$(cat "$HOME/out")" "what Exit printed"
+}
+
+# The run ends as the menu leaves the terminal: the cursor shown again, and a blank row under the key bar
+test_exit_leaves_the_terminal_as_the_menu_left_it() {
+    fx_none
+    eval "$(declare -f _main | sed 's/\[\[ ! -t 0 \]\]/! s_terminal/')"
+    s_terminal() { return 0; }
+    _preflight() { :; }
+    s_term 24 80
+    ( _main ) < <(printf 'q') > "$HOME/out" 2>&1; t_eq 0 "$?"
+    [[ "$(cat "$HOME/out")" != *"Bye"* ]] || _t_die "a farewell was printed after the menu"
+    t_called '^tput cnorm'
+    t_eq $'\n\nx' "$(tail -c 2 "$HOME/out"; printf x)" "the run ends with the blank row under the menu"
 }
 
 # What an action set, and the lock it held, end with it: the menu that follows starts as the first

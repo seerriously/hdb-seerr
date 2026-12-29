@@ -8107,10 +8107,8 @@ _main() {
     # and the run ends there with its status.
     while :; do
         _menu_until_action
-        if [[ "$MENU_ACTION" == "exit" ]]; then
-            _info "Bye!"
-            exit 0
-        fi
+        # Exit says nothing: the menu has shown the cursor again and ended below its key bar
+        [[ "$MENU_ACTION" != "exit" ]] || exit 0
         # Each action runs in a process of its own. What it sets, the lock it holds and a change it
         # has in progress end with that process, which undoes and lets go as a whole run does when
         # it ends, so the menu that follows starts as the first one did. The traps are set again:
