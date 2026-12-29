@@ -30,6 +30,11 @@ s_healthy_standalone() {
     loginctl() { echo "Linger=yes"; }
 }
 
+# A name and its value as Status / Help prints them  $1 = name  $2 = value
+_t_field() {
+    printf '  %s%-15s%s %s' "$C_TEXT" "$1:" "$C_RESET" "$2"
+}
+
 # Every file and folder of the sandbox HOME, with the content of each file
 _t_tree() {
     (cd "$HOME" && find . -not -path './.fake*' | sort && find . -type f -not -path './.fake/*' | sort | xargs cksum)
@@ -64,7 +69,7 @@ test_status_names_ombi_and_the_fix() {
 
 test_status_all_passing_gives_the_cache_advice() {
     s_healthy_proxy; local out; out="$(_action_status)"
-    t_contains "$out" "clear its cache and cookies"; t_contains "$out" "Seerr: https://host.test$OMBI_BASE_PATH"
+    t_contains "$out" "clear its cache and cookies"; t_contains "$out" "$(_t_field Seerr "https://host.test$OMBI_BASE_PATH")"
     t_eq "" "$(grep 'problem' <<< "$out" || true)"
     t_contains "$out" "Browsers keep pages from Ombi and from the moments Seerr was still starting."
 }
@@ -141,8 +146,9 @@ test_status_shows_one_line_per_check_with_its_mark() {
     [[ "$out" != *"SUBPATH PROXY"* ]] || _t_die "a proxy heading in standalone mode"
     t_contains "$out" "$G_CHECK$C_RESET  App                  v3.5.2"
     t_contains "$out" "Proxy leftovers      none"
-    t_contains "$out" "Logs: ~/.logs/seerr.log, ~/.logs/seerr-runtime.log, ~/.logs/seerr-proxy.log"
-    t_contains "$out" "Newest backup: none"
+    # shellcheck disable=SC2088 # the text that is printed, not a path
+    t_contains "$out" "$(_t_field Logs "~/.logs/seerr.log, ~/.logs/seerr-runtime.log, ~/.logs/seerr-proxy.log")"
+    t_contains "$out" "$(_t_field "Newest backup" none)"
     [[ "$out" != *"Why:"* && "$out" != *"Fix:"* ]] || _t_die "a passing check has a reason or a fix"
 }
 
@@ -186,7 +192,7 @@ test_status_explains_a_setup_that_could_not_be_read() {
     local out; out="$(_action_status)"
     t_contains "$out" "$(printf '?%s  %-20s %s' "$C_RESET" Setup "no usable answer (HTTP 000)")"
     t_contains "$out" "$why"; t_contains "$out" "$fix"
-    t_contains "$out" "Newest backup: none"
+    t_contains "$out" "$(_t_field "Newest backup" none)"
     [[ "$out" != *"lost its settings"* && "$out" != *"Restore Backup"* ]] || _t_die "a stopped Seerr was said to have lost its settings"
     # Running, and answering with an error
     fake_unit seerr.service active enabled 4242 0
@@ -203,7 +209,7 @@ test_status_without_an_install_says_so_in_one_line() {
     fx_none
     local out; out="$(_action_status)"
     t_contains "$out" 'Seerr is not installed. Run "Install Seerr" to install it.'
-    t_contains "$out" "Newest backup: none"
+    t_contains "$out" "$(_t_field "Newest backup" none)"
     [[ "$out" != *"SEERR"* && "$out" != *"Why:"* && "$out" != *"problem"* ]] || _t_die "checks were listed"
     t_eq 0 "$(grep -c -- '^  .*-.*  [A-Z]' <<< "$out")"
     t_nofile "$BACKUP_ROOT"
@@ -218,7 +224,7 @@ test_status_names_the_newest_backup_and_set_aside_files() {
     done
     mkdir -p "$BACKUP_ROOT/replaced-20260201-000000" "$BACKUP_ROOT/replaced-20261201-000000"
     local out; out="$(_action_status)"
-    t_contains "$out" "Newest backup: $BACKUP_ROOT/20260301-000000-update"
+    t_contains "$out" "$(_t_field "Newest backup" "$BACKUP_ROOT/20260301-000000-update")"
     t_contains "$out" "Files set aside by an earlier recovery are kept in $BACKUP_ROOT/replaced-20261201-000000"
     [[ "$out" != *replaced-20260201* ]] || _t_die "more than the newest set-aside folder was named"
 }
@@ -274,4 +280,26 @@ test_quick_problem_for_a_marker() {
     _status_quick_problem; t_eq 1 "$?"
     mkdir -p "$BACKUP_ROOT"; echo 'PHASE=started' > "$MARKER_FILE"
     local out; out="$(_status_quick_problem)"; t_eq 0 "$?"; t_eq "" "$out" "the quick check prints nothing"
+}
+
+# At a terminal the address, the logs and the advice are styled as everywhere else in the script
+test_status_styles_the_address_the_logs_and_the_advice_at_a_terminal() {
+    s_healthy_proxy
+    # shellcheck disable=SC2034 # read by seerr.sh
+    STYLE_RICH=1
+    tput() { [[ "${1:-}" != "cols" ]] || echo 200; }
+    local out; out="$(_action_status)"
+    t_contains "$out" "$(_t_field Seerr "${C_URL}https://host.test$OMBI_BASE_PATH${C_RESET}")"
+    t_contains "$out" "${C_PATH}~/.logs/seerr.log${C_RESET}, ${C_PATH}~/.logs/seerr-runtime.log${C_RESET}, ${C_PATH}~/.logs/seerr-proxy.log${C_RESET}"
+    t_contains "$out" "  ${C_CYAN}${G_INFO}${C_RESET}  ${C_TEXT}If your browser still shows a proxy error"
+}
+
+# What an earlier run left behind is a notice where nothing has to be done, and a warning where
+# something does
+test_status_says_what_was_left_behind_as_a_notice_or_a_warning() {
+    s_healthy_standalone; mkdir -p "$BACKUP_ROOT/replaced-20261201-000000"
+    printf 'BACKUP=x\nPHASE=changing\n' > "$MARKER_FILE"
+    local out; out="$(_action_status)"
+    t_contains "$out" "  ${C_CYAN}${G_INFO}${C_RESET}  ${C_TEXT}Files set aside by an earlier recovery are kept in $BACKUP_ROOT/replaced-20261201-000000"
+    t_contains "$out" "  ${C_AMBER}${G_WARN}${C_RESET}  ${C_AMBER}An earlier change was not finished."
 }

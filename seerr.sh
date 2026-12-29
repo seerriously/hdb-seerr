@@ -54,6 +54,8 @@ readonly C_ROW_BG=$'\033[48;5;236m'       # Active row highlight
 readonly C_BADGE_ON=$'\033[1;48;5;22;38;5;48m'
 readonly C_BADGE_OFF=$'\033[48;5;237;38;5;245m'
 readonly C_KEY=$'\033[1;48;5;237;38;5;253m'
+readonly C_URL=$'\033[4;38;5;81m'         # Every address: cyan, underlined
+readonly C_PATH=$'\033[38;5;147m'         # Every file and folder: soft blue-violet
 
 # Pure-ASCII-encoded UTF-8 glyphs (keeps source ASCII-clean while rendering modern TUI)
 readonly G_TL=$'\xe2\x95\xad'      # ╭
@@ -66,6 +68,7 @@ readonly G_RING=$'\xe2\x97\x8b'    # ○
 readonly G_CHECK=$'\xe2\x9c\x94'   # ✔
 readonly G_CROSS=$'\xe2\x9c\x96'   # ✖
 readonly G_WARN=$'\xe2\x9a\xa0'    # ⚠
+readonly G_INFO=$'\xe2\x84\xb9'    # ℹ
 readonly G_PTR=$'\xe2\x9d\xaf'     # ❯
 readonly G_BULLET=$'\xe2\x80\xa2'  # •
 readonly G_UD=$'\xe2\x86\x95'      # ↕
@@ -116,11 +119,119 @@ _start_log() {
     LOG_STARTED=1
 }
 
-# Styled log helpers
-_step() { printf '  %b%s%b  %b%s%b\n' "$C_ACCENT" "$G_DIAMOND" "$C_RESET" "$C_TEXT" "$1" "$C_RESET"; }
-_ok()   { printf '  %b%s%b  %b%s%b\n' "$C_GREEN" "$G_CHECK" "$C_RESET" "$C_TEXT" "$1" "$C_RESET"; }
-_warn() { printf '  %b%s%b  %b%s%b\n' "$C_AMBER" "$G_WARN" "$C_RESET" "$C_AMBER" "$1" "$C_RESET"; }
-_info() { printf '     %b%s%b\n' "$C_MUTED" "$1" "$C_RESET"; }
+# --- How messages are styled -------------------------------------------------
+# Everything the script says goes through the helpers below, so that it looks the same everywhere:
+# an address is always in C_URL and a file or folder always in C_PATH, a warning is always _warn and
+# a notice always _note, and a line too long for the terminal is folded with what follows set in
+# under the text. The colouring of addresses and files and the folding are for a terminal only:
+# what goes to a file or into a variable is left as it was written.
+
+# "" = styled at a terminal only. 1 or 0 = always or never.
+STYLE_RICH="${STYLE_RICH:-}"
+# A word with the spaces before it, and what follows
+readonly STYLE_RE_WORD='^( *)([^ ]+)(.*)$'
+# The brackets and quotes before a word, and the ones after it with the punctuation of the sentence
+readonly STYLE_RE_LEAD="^([([{\"']+)(.+)\$"
+readonly STYLE_RE_TRAIL="^(.*[^].,;:!?)}\"'])([].,;:!?)}\"']+)\$"
+readonly STYLE_RE_URL='^https?://[^/]'
+# A path from the root, the home folder or a folder beside: /x, ~/x, ./x, ../x
+readonly STYLE_RE_PATH='^(~|\.\.?)?/[[:alnum:]._<~-]'
+# A file known by its name alone: seerr.sh, env.conf, settings.json, db.sqlite3-wal
+readonly STYLE_RE_FILE='^[[:alnum:]_.-]+\.(sh|mjs|json|conf|service|log|lock|sqlite3(-wal|-shm)?)$'
+# The colour a line of a card begins in
+readonly STYLE_RE_COLOR=$'^(\033\\[[0-9;]*m)+'
+
+# True when what is written to a file descriptor is styled for a terminal  $1 = file descriptor
+_style_rich() {
+    case "$STYLE_RICH" in
+        1) return 0 ;;
+        0) return 1 ;;
+    esac
+    [[ -t "$1" ]]
+}
+
+# Set REPLY to a text as it is printed. At a terminal every address and every file or folder in it
+# gets its colour, and the text is folded at the width of the terminal (110 columns at most), the
+# lines after the first set in to where the text starts. Elsewhere it is left as it is.
+# $1 = text  $2 = the colour the text is printed in, "" for none  $3 = the column the text starts
+# in, or - for a text that is not folded  $4 = columns of the first line that a label before the
+# text takes (optional)  $5 = the file descriptor it is printed to (optional, 1)
+_style_text() {
+    local text="$1" base="$2" indent="$3" col="${4:-0}" fd="${5:-1}"
+    local width=0 pad="" out="" line gap word pre post color first=1
+    REPLY="$text"
+    _style_rich "$fd" || return 0
+    if [[ "$indent" != "-" ]]; then
+        width="$(_term_size cols)"
+        ((width <= 110)) || width=110
+        width=$((width - indent - 1))
+        ((width >= 20)) || width=20
+        printf -v pad '%*s' "$indent" ''
+    fi
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$first" -eq 0 ]]; then
+            out+=$'\n'"$pad"
+            col=0
+        fi
+        first=0
+        while [[ "$line" =~ $STYLE_RE_WORD ]]; do
+            gap="${BASH_REMATCH[1]}" word="${BASH_REMATCH[2]}" line="${BASH_REMATCH[3]}"
+            if ((width > 0 && col > 0 && col + ${#gap} + ${#word} > width)); then
+                out+=$'\n'"$pad"
+                gap="" col=0
+            fi
+            col=$((col + ${#gap} + ${#word}))
+            # The brackets, quotes and full stops around a word are not part of an address or a name
+            pre="" post="" color=""
+            if [[ "$word" =~ $STYLE_RE_LEAD ]]; then
+                pre="${BASH_REMATCH[1]}" word="${BASH_REMATCH[2]}"
+            fi
+            if [[ "$word" =~ $STYLE_RE_TRAIL ]]; then
+                word="${BASH_REMATCH[1]}" post="${BASH_REMATCH[2]}"
+            fi
+            if [[ "$word" =~ $STYLE_RE_URL ]]; then
+                color="$C_URL"
+            elif [[ "$word" =~ $STYLE_RE_PATH || "$word" =~ $STYLE_RE_FILE ]]; then
+                color="$C_PATH"
+            fi
+            if [[ -n "$color" ]]; then
+                out+="${gap}${pre}${color}${word}${C_RESET}${base}${post}"
+            else
+                out+="${gap}${pre}${word}${post}"
+            fi
+        done
+    done <<< "$text"
+    REPLY="$out"
+}
+
+# One line of a message: a mark in column 2 and the text from column 5
+# $1 = the colour of the mark  $2 = the mark  $3 = the colour of the text  $4 = text
+_say() {
+    _style_text "$4" "$3" 5
+    printf '  %b%s%b  %b%s%b\n' "$1" "$2" "$C_RESET" "$3" "$REPLY" "$C_RESET"
+}
+
+# A step that begins, a step that went well, and a detail of either
+_step() { _say "$C_ACCENT" "$G_DIAMOND" "$C_TEXT" "$1"; }
+_ok()   { _say "$C_GREEN" "$G_CHECK" "$C_TEXT" "$1"; }
+_info() {
+    _style_text "$1" "$C_MUTED" 5
+    printf '     %b%s%b\n' "$C_MUTED" "$REPLY" "$C_RESET"
+}
+# The two admonitions. A warning: something is wrong, or will be unless the user acts. A notice:
+# something worth knowing that needs nothing done.
+_warn() { _say "$C_AMBER" "$G_WARN" "$C_AMBER" "$1"; }
+_note() { _say "$C_CYAN" "$G_INFO" "$C_TEXT" "$1"; }
+
+# A name and what it stands for, the values of the lines that follow each other in one column
+# $1 = name  $2 = value
+_field() {
+    _style_text "$2" "" 18
+    printf '  %b%-15s%b %s\n' "$C_TEXT" "$1:" "$C_RESET" "$REPLY"
+}
+
+# A heading over a group of lines  $1 = heading
+_heading() { printf '  %b%s%b\n' "$C_BOLD" "$1" "$C_RESET"; }
 
 # 1 once _fail has said why the run ends. What is printed as the run ends was then printed at a
 # terminal that had just been written to, not after an interrupt, whose terminal can be gone.
@@ -128,7 +239,9 @@ FAIL_SAID=0
 
 _fail() {
     FAIL_SAID=1
-    printf '\n  %b%s  ERROR:%b %b%s%b\n' "$C_RED" "$G_CROSS" "$C_RESET" "$C_TEXT" "$1" "$C_RESET" >&2
+    # "ERROR: " takes 7 columns of the first line
+    _style_text "$1" "$C_TEXT" 5 7 2
+    printf '\n  %b%s  ERROR:%b %b%s%b\n' "$C_RED" "$G_CROSS" "$C_RESET" "$C_TEXT" "$REPLY" "$C_RESET" >&2
     if [[ "$LOG_STARTED" -eq 1 && -s "$log" ]]; then
         _log_tail
         TXN_LOG_SHOWN=1
@@ -142,7 +255,8 @@ _fail() {
 }
 
 _log_tail() {
-    printf '  %b--- Last 20 lines of %s ---%b\n' "$C_MUTED" "$log" "$C_RESET" >&2
+    _style_text "--- Last 20 lines of $log ---" "$C_MUTED" 2 0 2
+    printf '  %b%s%b\n' "$C_MUTED" "$REPLY" "$C_RESET" >&2
     tail -n 20 "$log" >&2
 }
 
@@ -1638,7 +1752,8 @@ _can_ask() {
 # Ask a question whose default answer is yes: Enter alone, y or yes. Status 0 for yes, 1 for no and
 # 2 when no answer could be read. One whole line is read, as by every question.  $1 = question
 _ask_yes() {
-    printf '  %s [Y/n] ' "$1"
+    _style_text "$1" "" 2
+    printf '  %s [Y/n] ' "$REPLY"
     _read_answer || return 2
     [[ -z "$ANSWER" || "$ANSWER" == [yY] || "$ANSWER" == [yY][eE][sS] ]]
 }
@@ -5121,7 +5236,7 @@ _print_ready() {
         host="$(_env_conf_get HOST)"
         address="http://${host:-$(hostname -f)}:$(_env_conf_get PORT)"
     fi
-    printf '\n  %b%s  Ready:%b %b%s%b\n\n' "$C_GREEN" "$G_CHECK" "$C_RESET" "$C_CYAN" "$address" "$C_RESET"
+    printf '\n  %b%s  Ready:%b %b%s%b\n\n' "$C_GREEN" "$G_CHECK" "$C_RESET" "$C_URL" "$address" "$C_RESET"
 }
 
 # Write proxy.mjs and seerr-proxy.service and have systemd read them. Nothing is asked and nothing
@@ -5179,10 +5294,14 @@ _draw_card() {
         "$border_color" "$G_TL" "$G_HZ" "$C_RESET" \
         "$title_color" "$title" "$C_RESET"
 
-    local line
+    # A line is as wide as it was written: its addresses and files are coloured, and it is not folded
+    local line base
     for line in "${lines[@]}"; do
+        base=""
+        [[ ! "$line" =~ $STYLE_RE_COLOR ]] || base="${BASH_REMATCH[0]}"
+        _style_text "$line" "$base" -
         printf '  %b%s%b  %s\033[K\n' \
-            "$border_color" "$G_VT" "$C_RESET" "$line"
+            "$border_color" "$G_VT" "$C_RESET" "$REPLY"
     done
 
     printf '  %b%s%s%b\033[K\n' \
@@ -6394,11 +6513,12 @@ _status_label() {
 # Print one line per check, the proxy's under a heading of their own in proxy mode. A problem and an
 # unknown also get their reason and fix.
 _status_print_checks() {
-    local i color mark headed=0
-    printf '  %bSEERR%b\n' "$C_BOLD" "$C_RESET"
+    local i color mark headed=0 detail
+    _heading "SEERR"
     for ((i = 0; i < ${#CHK_ID[@]}; i++)); do
         if [[ "$CHK_MODE" -eq 1 && "${CHK_GROUP[i]}" == "proxy" && "$headed" -eq 0 ]]; then
-            printf '\n  %bSUBPATH PROXY%b\n' "$C_BOLD" "$C_RESET"
+            printf '\n'
+            _heading "SUBPATH PROXY"
             headed=1
         fi
         case "${CHK_STATE[i]}" in
@@ -6407,10 +6527,19 @@ _status_print_checks() {
             unknown) color="$C_AMBER" mark="?" ;;
             *) color="$C_MUTED" mark="-" ;;
         esac
-        printf '  %b%s%b  %-20s %s\n' "$color" "$mark" "$C_RESET" "$(_status_label "${CHK_ID[i]}")" "${CHK_DETAIL[i]}"
+        # The detail starts in column 26, and the reason and the fix in column 13
+        _style_text "${CHK_DETAIL[i]}" "" 26
+        detail="$REPLY"
+        printf '  %b%s%b  %-20s %s\n' "$color" "$mark" "$C_RESET" "$(_status_label "${CHK_ID[i]}")" "$detail"
         [[ "${CHK_STATE[i]}" == "problem" || "${CHK_STATE[i]}" == "unknown" ]] || continue
-        [[ -z "${CHK_WHY[i]}" ]] || printf '       Why:  %s\n' "${CHK_WHY[i]}"
-        [[ -z "${CHK_FIX[i]}" ]] || printf '       Fix:  %s\n' "${CHK_FIX[i]}"
+        if [[ -n "${CHK_WHY[i]}" ]]; then
+            _style_text "${CHK_WHY[i]}" "" 13
+            printf '       Why:  %s\n' "$REPLY"
+        fi
+        if [[ -n "${CHK_FIX[i]}" ]]; then
+            _style_text "${CHK_FIX[i]}" "" 13
+            printf '       Fix:  %s\n' "$REPLY"
+        fi
     done
 }
 
@@ -6427,24 +6556,37 @@ _status_print_guidance() {
     host="$(hostname -f 2>/dev/null)" || host=""
 
     if ((n > 0)); then
-        printf '\n  %s problem(s) found. Start with: %s\n' "$n" "${critical:-$first}"
+        printf '\n'
+        _warn "$n problem(s) found. Start with: ${critical:-$first}"
         while IFS= read -r fix; do
-            [[ -z "$fix" ]] || printf '     - %s\n' "$fix"
+            [[ -n "$fix" ]] || continue
+            # Each fix under the text of the line above, its own text from column 7
+            _style_text "$fix" "" 7
+            printf '     - %s\n' "$REPLY"
         done <<< "$fixes"
     elif [[ "$CHK_MODE" -eq 1 ]]; then
-        printf '\n  Seerr: https://%s%s\n' "$host" "$OMBI_BASE_PATH"
-        printf '  %s\n' "If your browser still shows a proxy error, clear its cache and cookies for this site or try a private window. Browsers keep pages from Ombi and from the moments Seerr was still starting."
+        printf '\n'
+        _field "Seerr" "https://${host}${OMBI_BASE_PATH}"
+        _note "If your browser still shows a proxy error, clear its cache and cookies for this site or try a private window. Browsers keep pages from Ombi and from the moments Seerr was still starting."
     fi
 
     if [[ "$(_chk_state proxy_answers)" == "pass" && "$(_chk_state public_url)" == "problem" ]]; then
-        printf '\n  %s\n' "Seerr and its proxy work on this machine, but the public address does not reach them. That route belongs to the host's web server, and this script cannot repair it. Contact your host's support and give them: https://${host}${OMBI_BASE_PATH} should lead to port $(_detect_ombi_port)."
+        printf '\n'
+        _note "Seerr and its proxy work on this machine, but the public address does not reach them. That route belongs to the host's web server, and this script cannot repair it. Contact your host's support and give them: https://${host}${OMBI_BASE_PATH} should lead to port $(_detect_ombi_port)."
     fi
 }
 
-# What is shown with or without an install: an unfinished change, set-aside files, logs and backups
+# What is shown with or without an install: where the logs and the newest backup are, then what an
+# earlier run left behind, a warning where it needs something done and a notice where it does not
 _status_print_notes() {
     local aside newest
     printf '\n'
+    # shellcheck disable=SC2088 # shown as it is written here, not used as a path
+    _field "Logs" "~/.logs/seerr.log, ~/.logs/seerr-runtime.log, ~/.logs/seerr-proxy.log"
+    newest="$(_backup_list | head -n 1)"
+    _field "Newest backup" "${newest:-none}"
+    aside="$(_replaced_dirs | tail -n 1)"
+    [[ -z "$aside" ]] || _note "Files set aside by an earlier recovery are kept in $aside"
     [[ ! -f "$MARKER_FILE" ]] ||
         _warn "An earlier change was not finished. The next action you run deals with it first."
     # Left by a run that turned Ombi off and could tell nobody. Behind a proxy that works, Ombi is
@@ -6452,11 +6594,6 @@ _status_print_notes() {
     if [[ -f "$OMBI_OFF_FILE" ]] && ! { [[ "$DET_INSTALLED" -eq 1 && "$DET_MODE" -eq 1 ]] && _checks_critical_ok; }; then
         _recover_ombi_note "$(cat "$OMBI_OFF_FILE" 2>/dev/null)" "and ended before it could say so"
     fi
-    aside="$(_replaced_dirs | tail -n 1)"
-    [[ -z "$aside" ]] || printf '  Files set aside by an earlier recovery are kept in %s\n' "$aside"
-    printf '  Logs: ~/.logs/seerr.log, ~/.logs/seerr-runtime.log, ~/.logs/seerr-proxy.log\n'
-    newest="$(_backup_list | head -n 1)"
-    printf '  Newest backup: %s\n' "${newest:-none}"
 }
 
 # Run every check and explain the result
@@ -6465,7 +6602,7 @@ _action_status() {
     printf '\n'
     # Data that cannot be read can look like none, so that is left to the checks
     if [[ "$DET_INSTALLED" -ne 1 && -z "$DET_UNREADABLE" ]]; then
-        _info 'Seerr is not installed. Run "Install Seerr" to install it.'
+        _note 'Seerr is not installed. Run "Install Seerr" to install it.'
     else
         _resolve_latest_tag || true
         _run_checks "$DET_MODE" full
@@ -6517,7 +6654,8 @@ _read_answer() {
 # $1 = question
 _confirm() {
     _can_ask || return 1
-    printf '  %s [y/N]: ' "$1"
+    _style_text "$1" "" 2
+    printf '  %s [y/N]: ' "$REPLY"
     _read_answer || return 1
     [[ "$ANSWER" == [yY] || "$ANSWER" == [yY][eE][sS] ]]
 }
@@ -6622,14 +6760,14 @@ _restore_choose_backup() {
         return 1
     fi
 
-    printf '  Backups, newest first:\n'
+    _heading "Backups, newest first:"
     while IFS= read -r dir; do
         [[ -n "$dir" ]] || continue
         if _restore_usable "$dir"; then
             choices+=("$dir")
             printf '  %d) %s\n' "${#choices[@]}" "$(_backup_describe "$dir")"
         else
-            printf '  -  damaged, cannot be restored: %s\n' "$dir"
+            _warn "damaged, cannot be restored: $dir"
         fi
     done < <(_backup_list)
     if ((${#choices[@]} == 0)); then
