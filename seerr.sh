@@ -10,7 +10,7 @@ readonly SYSTEMD_DIR="$HOME/.config/systemd/user"
 readonly LOG_DIR="$HOME/.logs"
 readonly INSTALL_DIR="$HOME/.install"
 readonly LEDGER_FILE="$CONFIG_DIR/install.conf"
-readonly SEERR_NVM_TAG="v0.40.3"
+readonly SEERR_NVM_REPO="nvm-sh/nvm"
 readonly SEERR_BUILD_CPUS="6"
 readonly SEERR_REPO="seerr-team/seerr"
 # Where the base script's installs keep their data: inside the app folder
@@ -1591,28 +1591,98 @@ _load_nvm() {
     [[ -s "$NVM_DIR/nvm.sh" ]] && \. "$NVM_DIR/nvm.sh"
 }
 
-_deps() {
+# Print the version the loaded nvm says it is, without a "v". Nothing when it does not say.
+_nvm_version() {
+    local said=""
+    # nvm is not written for "set -u", which is switched off inside the substitution only
+    said="$(set +u; nvm --version 2>> "$log")" || true
+    [[ ! "$said" =~ ^v?([0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6})$ ]] || printf '%s\n' "${BASH_REMATCH[1]}"
+}
+
+# Install nvm, or bring the one that is there up to nvm's latest release: nvm's own installer does
+# both, and leaves the Node versions where they are. The latest release is looked up on every run,
+# so no version of nvm is named in this script. An nvm that is there is never a reason to stop: it is
+# kept as it is when the latest release cannot be found or does not install, and a newer one is never
+# replaced by an older one.
+_nvm_ensure() {
+    local present=0 have="" kept="The nvm that is installed" tag="" latest="" now="" failed=""
+    local nvm_script latest_num SEMVER_NUM
     _load_nvm
-    if [[ ! -s "${NVM_DIR}/nvm.sh" ]]; then
-        _step "Installing nvm (${SEERR_NVM_TAG})..."
-        local nvm_script
-        nvm_script="$(mktemp)"
-        curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
-            "https://raw.githubusercontent.com/nvm-sh/nvm/${SEERR_NVM_TAG}/install.sh" \
-            -o "$nvm_script" >> "$log" 2>&1 || {
-            rm -f "$nvm_script"
-            _fail "Failed to download nvm installer"
-        }
-        bash "$nvm_script" >> "$log" 2>&1 || {
-            rm -f "$nvm_script"
-            _fail "nvm failed to install"
-        }
-        rm -f "$nvm_script"
-        _load_nvm
-        _ok "nvm installed"
-    else
-        _ok "nvm already installed"
+    if [[ -s "${NVM_DIR}/nvm.sh" ]]; then
+        present=1
+        have="$(_nvm_version)"
+        [[ -z "$have" ]] || kept="nvm ${have}"
     fi
+
+    _step "Finding the latest nvm release..."
+    tag="$(_github_latest_tag "$SEERR_NVM_REPO")" || tag=""
+    # The tag goes into the address of the installer, so only nvm's own form of it is taken
+    if [[ ! "$tag" =~ ^v([0-9]{1,6})\.([0-9]{1,6})\.([0-9]{1,6})$ ]]; then
+        [[ "$present" -eq 1 ]] || \
+            _fail "Could not find the latest nvm release (GitHub API and releases page gave no answer). Nothing was changed."
+        _warn "Could not find the latest nvm release (GitHub API and releases page gave no answer)." \
+            "${kept} is kept as it is."
+        return 0
+    fi
+    latest="${tag#v}"
+    _semver_num "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
+    latest_num="$SEMVER_NUM"
+    # An nvm that does not say which version it is may be a broken one: the installer runs over it
+    if [[ "$have" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+        _semver_num "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
+        if ((SEMVER_NUM == latest_num)); then
+            _ok "nvm ${have} is the latest release"
+            return 0
+        fi
+        if ((SEMVER_NUM > latest_num)); then
+            _ok "nvm ${have} is newer than the latest release (${latest})"
+            return 0
+        fi
+    fi
+
+    if [[ "$present" -eq 1 ]]; then
+        _step "Updating nvm${have:+ from ${have}} to ${latest}..."
+    else
+        _step "Installing nvm ${latest}..."
+    fi
+    nvm_script="$(mktemp)"
+    if ! curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+        "https://raw.githubusercontent.com/${SEERR_NVM_REPO}/${tag}/install.sh" \
+        -o "$nvm_script" >> "$log" 2>&1; then
+        failed="Failed to download nvm installer"
+    elif ! bash "$nvm_script" >> "$log" 2>&1; then
+        failed="nvm failed to install"
+    fi
+    rm -f "$nvm_script"
+    # Also after an update: until it is loaded again, nvm is still the old one in this shell
+    _load_nvm
+    if [[ "$present" -eq 0 ]]; then
+        [[ -z "$failed" && -s "${NVM_DIR}/nvm.sh" ]] || _fail "${failed:-nvm failed to install}"
+        now="$(_nvm_version)"
+        _ok "nvm ${now:-$latest} installed"
+        return 0
+    fi
+
+    [[ -s "${NVM_DIR}/nvm.sh" ]] || _fail "The update of nvm to ${latest} failed and left no nvm behind; see ${log}."
+    now="$(_nvm_version)"
+    if [[ -z "$failed" && "$now" == "$latest" ]]; then
+        _ok "nvm updated${have:+ from ${have}} to ${latest}"
+        return 0
+    fi
+    kept="The nvm that is installed"
+    [[ -z "$now" ]] || kept="nvm ${now}"
+    if [[ "$now" == "$latest" ]]; then
+        _warn "nvm is now ${latest}, but its installer ended with an error; see ${log}."
+    elif [[ -n "$failed" ]]; then
+        _warn "nvm could not be updated to ${latest}; see ${log}." "${kept} is kept as it is."
+    else
+        _warn "The installer of nvm ${latest} ended without an error, but nvm says it is ${now:-an unknown version}; see ${log}." \
+            "${kept} is kept as it is."
+    fi
+}
+
+_deps() {
+    _nvm_ensure
 
     _step "Finding a Node LTS version for ${REL_NODE_RANGE}..."
     # The log's size tells whether nvm wrote anything that a message could send the user to
@@ -2769,21 +2839,18 @@ _rollback() {
     exit 1
 }
 
-# Find the tag of the latest Seerr release and keep it in LATEST_RELEASE_TAG (looked up once per
-# run). The GitHub API allows 60 anonymous requests an hour per IP address, which the users of a
-# shared host can use up between them, so when the API gives no answer the tag is read from where
-# the releases/latest page redirects to, which has no such limit.
-_resolve_latest_tag() {
-    if [[ -n "$LATEST_RELEASE_TAG" ]]; then
-        return 0
-    fi
-    local tag="" url=""
+# Print the tag of the latest release of a GitHub repository  $1 = owner/name
+# The GitHub API allows 60 anonymous requests an hour per IP address, which the users of a shared
+# host can use up between them, so when the API gives no answer the tag is read from where the
+# releases/latest page redirects to, which has no such limit. Status 1 without a tag.
+_github_latest_tag() {
+    local repo="$1" tag="" url=""
     tag="$(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 20 \
-        "https://api.github.com/repos/${SEERR_REPO}/releases/latest" 2>/dev/null \
+        "https://api.github.com/repos/${repo}/releases/latest" 2>/dev/null \
         | jq -r '.tag_name // empty' 2>/dev/null)"
     if [[ -z "$tag" ]]; then
         url="$(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 20 -o /dev/null -w '%{url_effective}' \
-            "https://github.com/${SEERR_REPO}/releases/latest" 2>/dev/null)"
+            "https://github.com/${repo}/releases/latest" 2>/dev/null)"
         if [[ "$url" == */releases/tag/* ]]; then
             tag="${url##*/releases/tag/}"
         fi
@@ -2791,6 +2858,17 @@ _resolve_latest_tag() {
     if [[ ! "$tag" =~ ^[A-Za-z0-9._+-]+$ ]]; then
         return 1
     fi
+    printf '%s\n' "$tag"
+}
+
+# Find the tag of the latest Seerr release and keep it in LATEST_RELEASE_TAG (looked up once per
+# run)
+_resolve_latest_tag() {
+    if [[ -n "$LATEST_RELEASE_TAG" ]]; then
+        return 0
+    fi
+    local tag=""
+    tag="$(_github_latest_tag "$SEERR_REPO")" || return 1
     LATEST_RELEASE_TAG="$tag"
 }
 

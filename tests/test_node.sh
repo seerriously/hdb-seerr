@@ -11,7 +11,8 @@ s_lts() {
     nvm() { case "$1 ${2:-}" in "ls-remote --lts") s_listing ;; esac; }
 }
 
-# The same listing, with the other nvm commands _deps uses recorded and answered
+# The same listing, with the other nvm commands _deps uses recorded and answered. nvm is installed,
+# and says it is version $1; without $1 it does not say.
 s_nvm() {
     # shellcheck disable=SC2329 # called by seerr.sh
     nvm() {
@@ -19,10 +20,40 @@ s_nvm() {
         case "$1" in
             ls-remote) s_listing ;;
             which) printf '%s\n' "$HOME/.fake/bin/node" ;;
+            --version) cat "$HOME/.nvm/version" 2>/dev/null ;;
         esac
     }
+    rm -rf "$HOME/.nvm"
     mkdir -p "$HOME/.nvm"
     printf ':\n' > "$HOME/.nvm/nvm.sh"
+    [[ -z "${1:-}" ]] || printf '%s\n' "$1" > "$HOME/.nvm/version"
+}
+
+S_NVM_LATEST="api.github.com/repos/nvm-sh/nvm/releases/latest"
+
+# What GitHub says nvm's latest release is  $1 = tag
+s_nvm_latest() {
+    fake_http "$S_NVM_LATEST" 200 "{\"tag_name\":\"$1\"}"
+}
+
+# What downloading the installer of an nvm release gives  $1 = tag  $2 = HTTP status  $3 = the script
+s_nvm_installer() {
+    fake_http "raw.githubusercontent.com/nvm-sh/nvm/$1/install.sh" "$2" "$3"
+}
+
+# nvm's latest release is $1, and its installer works: it is recorded, and it leaves an nvm that says
+# it is that version and that records being loaded
+s_nvm_release() {
+    local script
+    script="$(cat <<EOF
+printf 'nvm installer $1 into %s\n' "\$NVM_DIR" >> "\$HOME/.fake/calls"
+mkdir -p "\$NVM_DIR"
+printf '%s\n' 'printf "nvm.sh loaded\n" >> "\$HOME/.fake/calls"' > "\$NVM_DIR/nvm.sh"
+printf '%s\n' '${1#v}' > "\$NVM_DIR/version"
+EOF
+)"
+    s_nvm_latest "$1"
+    s_nvm_installer "$1" 200 "$script"
 }
 
 # The archive of the release as its folder is now
@@ -375,6 +406,135 @@ test_deps_does_not_send_the_user_to_a_log_nvm_left_empty() {
     out="$( (_deps) 2>&1 )"; t_eq 1 "$?"
     t_contains "$out" "Could not read the list of Node versions: the download server could not be reached"
     [[ "$out" != *"$log"* ]] || _t_die "sent to a log with nothing about it: $out"
+}
+
+test_deps_installs_the_latest_nvm_when_there_is_none() {
+    fx_ours standalone; s_nvm; rm -rf "$HOME/.nvm"; s_nvm_release v0.42.0
+    REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
+    local out; out="$(_deps)"; t_eq 0 "$?"
+    t_called "^nvm installer v0\.42\.0 into $HOME/\.nvm\$"
+    t_called '^nvm\.sh loaded$'
+    t_contains "$out" "nvm 0.42.0 installed"
+    t_called '^nvm install -b v22\.24\.0$'
+}
+
+# nvm goes on answering as the old version until it is loaded again
+test_deps_updates_an_older_nvm_and_loads_it_again() {
+    fx_ours standalone; s_nvm 0.40.3; s_nvm_release v0.42.0
+    REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
+    local out; out="$(_deps)"; t_eq 0 "$?"
+    t_called "^nvm installer v0\.42\.0 into $HOME/\.nvm\$"
+    t_called '^nvm\.sh loaded$'
+    t_contains "$out" "nvm updated from 0.40.3 to 0.42.0"
+    t_called '^nvm install -b v22\.24\.0$'
+}
+
+test_deps_leaves_an_nvm_alone_that_is_the_latest_or_newer() {
+    fx_ours standalone; REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
+    local have out
+    for have in 0.42.0 0.42.1 1.0.0; do
+        s_nvm "$have"; s_nvm_release v0.42.0
+        out="$(_deps)"; t_eq 0 "$?" "$have"
+        t_contains "$out" "nvm $have"
+    done
+    t_not_called '^nvm installer'
+    t_not_called 'install\.sh'
+    t_called '^nvm install -b v22\.24\.0$'
+}
+
+# An nvm that does not say which version it is may be a broken one, which the installer puts right
+test_deps_installs_over_an_nvm_that_does_not_say_its_version() {
+    fx_ours standalone; s_nvm; s_nvm_release v0.42.0
+    REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
+    local out; out="$(_deps)"; t_eq 0 "$?"
+    t_called '^nvm installer v0\.42\.0 '
+    t_contains "$out" "nvm updated to 0.42.0"
+}
+
+test_deps_keeps_the_nvm_that_is_there_when_the_latest_cannot_be_found() {
+    fx_ours standalone; s_nvm 0.40.3; REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
+    local answer out
+    for answer in none nightly 'v0.42.0/../../x' v0.42; do
+        [[ "$answer" == none ]] || s_nvm_latest "$answer"
+        out="$(_deps)"; t_eq 0 "$?" "$answer"
+        t_contains "$out" "Could not find the latest nvm release"
+        t_contains "$out" "nvm 0.40.3 is kept as it is"
+    done
+    t_not_called 'install\.sh'
+    t_called '^nvm install -b v22\.24\.0$'
+}
+
+test_deps_keeps_the_nvm_that_is_there_when_the_update_fails() {
+    fx_ours standalone; s_nvm 0.40.3; s_nvm_latest v0.42.0
+    REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
+    local how out
+    for how in download run; do
+        case "$how" in
+            download) s_nvm_installer v0.42.0 404 "" ;;
+            run) s_nvm_installer v0.42.0 200 "printf 'fatal: unable to access the repository\n' >&2; exit 1" ;;
+        esac
+        out="$(_deps)"; t_eq 0 "$?" "$how"
+        t_contains "$out" "nvm could not be updated to 0.42.0"
+        # shellcheck disable=SC2154 # set by seerr.sh
+        t_contains "$out" "see $log"
+        t_contains "$out" "nvm 0.40.3 is kept as it is"
+        [[ "$out" != *"nvm updated"* ]] || _t_die "called an update: $out"
+    done
+    t_contains "$(cat "$log")" "fatal: unable to access the repository"
+    t_called '^nvm install -b v22\.24\.0$'
+}
+
+# The installer ended well and nvm still says the old version: said as it is, not as an update
+test_deps_does_not_call_an_nvm_updated_that_still_says_the_old_version() {
+    fx_ours standalone; s_nvm 0.40.3; s_nvm_latest v0.42.0; s_nvm_installer v0.42.0 200 ":"
+    REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
+    local out; out="$(_deps)"; t_eq 0 "$?"
+    t_contains "$out" "nvm says it is 0.40.3"
+    [[ "$out" != *"nvm updated"* ]] || _t_die "called an update: $out"
+    t_called '^nvm install -b v22\.24\.0$'
+}
+
+test_deps_stops_when_there_is_no_nvm_and_none_can_be_installed() {
+    fx_ours standalone; REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
+    local how out
+    # in this order: once GitHub has said what the latest release is, it goes on saying so
+    for how in 'lookup/Could not find the latest nvm release' 'download/Failed to download nvm installer' \
+        'run/nvm failed to install' 'nothing/nvm failed to install'; do
+        s_nvm; rm -rf "$HOME/.nvm"
+        case "${how%%/*}" in
+            download) s_nvm_latest v0.42.0; s_nvm_installer v0.42.0 404 "" ;;
+            run) s_nvm_installer v0.42.0 200 "exit 1" ;;
+            nothing) s_nvm_installer v0.42.0 200 ":" ;;
+        esac
+        out="$( (_deps) 2>&1 )"; t_eq 1 "$?" "$how"
+        t_contains "$out" "${how#*/}"
+    done
+    t_not_called '^nvm (install|use|which|ls-remote)'
+    t_not_called '^npm '
+}
+
+test_latest_tag_comes_from_the_api_and_else_from_the_releases_page() {
+    s_nvm_latest v0.42.0
+    t_eq "v0.42.0" "$(_github_latest_tag nvm-sh/nvm)"
+    # shellcheck disable=SC2329 # called by seerr.sh
+    curl() {
+        case "${!#}" in
+            https://api.github.com/repos/nvm-sh/nvm/releases/latest) return 22 ;;
+            https://github.com/nvm-sh/nvm/releases/latest) printf 'https://github.com/nvm-sh/nvm/releases/tag/v0.42.1' ;;
+        esac
+    }
+    t_eq "v0.42.1" "$(_github_latest_tag nvm-sh/nvm)"
+    # shellcheck disable=SC2329 # called by seerr.sh
+    curl() { printf 'https://github.com/login'; }
+    _github_latest_tag nvm-sh/nvm > /dev/null; t_eq 1 "$?"
+}
+
+test_resolve_latest_tag_asks_for_the_seerr_release_once() {
+    LATEST_RELEASE_TAG=""
+    fake_http "api.github.com/repos/seerr-team/seerr/releases/latest" 200 '{"tag_name":"v3.5.2"}'
+    _resolve_latest_tag; t_eq 0 "$?"; t_eq "v3.5.2" "$LATEST_RELEASE_TAG"
+    fake_http "api.github.com/repos/seerr-team/seerr/releases/latest" 200 '{"tag_name":"v3.6.0"}'
+    _resolve_latest_tag; t_eq 0 "$?"; t_eq "v3.5.2" "$LATEST_RELEASE_TAG"
 }
 
 test_release_fetch_reads_engines_and_pnpm() {
