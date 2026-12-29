@@ -1,0 +1,828 @@
+#!/bin/bash
+# The health checks: each reports pass, problem, not applicable or unknown, and reads only.
+
+# A healthy standalone install, detected
+_t_start() {
+    fx_ours standalone
+    fake_unit seerr.service active enabled 4242 0
+    _detect
+    CHK_MODE=0
+}
+
+# Run one check on its own and compare its state  $1 = id  $2 = state
+_t_check() {
+    _chk_reset
+    "_chk_$1"
+    t_eq "$2" "$(_chk_state "$1")" "state of $1"
+}
+
+_t_node_script() {
+    printf '%s\n' '#!/bin/sh' "exit $1" > "$HOME/.fake/bin/node"
+}
+
+test_chk_store() {
+    _chk_reset
+    t_eq "na" "$(_chk_state app)"
+    t_eq "0" "${#CHK_ID[@]}"
+    _chk_add one seerr problem 1 "the detail" "the why" "the fix"
+    _chk_add two proxy pass 0 "fine"
+    t_eq "problem pass" "$(_chk_state one) $(_chk_state two)"
+    t_eq "one|seerr|1|the detail|the why|the fix" \
+        "${CHK_ID[0]}|${CHK_GROUP[0]}|${CHK_CRITICAL[0]}|${CHK_DETAIL[0]}|${CHK_WHY[0]}|${CHK_FIX[0]}"
+    t_eq "two|proxy|0|fine||" \
+        "${CHK_ID[1]}|${CHK_GROUP[1]}|${CHK_CRITICAL[1]}|${CHK_DETAIL[1]}|${CHK_WHY[1]}|${CHK_FIX[1]}"
+    _chk_reset
+    t_eq "0" "${#CHK_ID[@]}"
+}
+
+test_installed_node_bin() {
+    _t_start
+    t_eq "$HOME/.fake/bin/node" "$(_installed_node_bin)"
+    sed -i "s|^ExecStart=.*|ExecStart=$HOME/gone/node dist/index.js|" "$HOME/.config/systemd/user/seerr.service"
+    t_eq "node" "$(_installed_node_bin)"                 # the one on PATH (the fake)
+    unset -f node
+    # shellcheck disable=SC2329 # called by seerr.sh
+    command() { [[ "${2:-}" != "node" ]] || return 1; builtin command "$@"; }
+    _installed_node_bin > /dev/null
+    t_eq 1 "$?"
+}
+
+test_settings_valid() {
+    _t_start
+    local f="$HOME/s.json" bad
+    _settings_valid "$f"; t_eq 1 "$?" "missing"
+    for bad in '' '[]' 'null' '{' '"text"'; do
+        printf '%s' "$bad" > "$f"
+        _settings_valid "$f"; t_eq 1 "$?" "[$bad]"
+    done
+    echo '{}' > "$f"
+    _settings_valid "$f"; t_eq 0 "$?"
+}
+
+test_seerr_url() {
+    _t_start
+    t_eq "http://10.0.0.5:12345" "$(_seerr_url)"
+    # shellcheck disable=SC2034 # read by the checks
+    DET_HOST=""
+    t_eq "http://127.0.0.1:12345" "$(_seerr_url)"
+}
+
+test_chk_app() {
+    _t_start
+    _t_check app pass
+    t_eq "v3.5.2" "${CHK_DETAIL[0]}"
+    LATEST_RELEASE_TAG=v3.5.2; _t_check app pass; t_eq "v3.5.2 (latest)" "${CHK_DETAIL[0]}"
+    LATEST_RELEASE_TAG=v3.6.0; _t_check app pass; t_eq "v3.5.2 (latest is v3.6.0)" "${CHK_DETAIL[0]}"
+    # shellcheck disable=SC2034 # read by the checks
+    LATEST_RELEASE_TAG="" DET_VERSION=""; _t_check app pass; t_eq "unknown" "${CHK_DETAIL[0]}"
+    rm -r "$HOME/seerr/dist"
+    _t_check app problem
+    t_eq 'run "Install Seerr"' "${CHK_FIX[0]}"
+    t_eq 1 "${CHK_CRITICAL[0]}"
+}
+
+test_chk_data_home() {
+    _t_start
+    _t_check data_home pass
+    t_eq 0 "${CHK_CRITICAL[0]}"
+    DET_DATA_KIND=none; _t_check data_home pass
+    DET_DATA_KIND=legacy; _t_check data_home problem
+    t_eq 'run "Reinstall / Update"' "${CHK_FIX[0]}"
+    DET_DATA_KIND=home DET_LEGACY_HAS_DATA=1; _t_check data_home problem
+    t_eq 'run "Reinstall / Update"' "${CHK_FIX[0]}"
+}
+
+test_chk_data_home_unreadable() {
+    _t_start
+    # shellcheck disable=SC2034 # read by the checks
+    DET_UNREADABLE="$HOME/seerr/config" DET_DATA_KIND=other
+    _t_check data_home problem
+    t_eq "make $HOME/seerr/config readable, then run this script again" "${CHK_FIX[0]}"
+    t_eq 0 "${CHK_CRITICAL[0]}"
+}
+
+test_chk_data_home_linked() {
+    _t_start
+    # shellcheck disable=SC2034 # read by the checks
+    DET_DATA_KIND=linked DET_LEGACY_HAS_DATA=1
+    _t_check data_home problem
+    t_eq "remove the link, move the real folder to ~/.config/seerr, then run this script again" "${CHK_FIX[0]}"
+}
+
+test_chk_data_home_other() {
+    _t_start
+    # shellcheck disable=SC2034 # read by the checks
+    DET_DATA_KIND=other DET_DATA_DIR="$HOME/elsewhere"
+    _t_check data_home problem
+    t_eq "this script does not manage that folder: see CONFIG_DIRECTORY in ~/seerr/env.conf" "${CHK_FIX[0]}"
+}
+
+test_chk_settings() {
+    _t_start
+    _t_check settings pass
+    t_eq 1 "${CHK_CRITICAL[0]}"
+    rm "$HOME/.config/seerr/settings.json"
+    _t_check settings problem                              # there is a database, so it was set up
+    t_eq 'run "Restore Backup"' "${CHK_FIX[0]}"
+    rm "$HOME/.config/seerr/db/db.sqlite3"
+    _t_check settings na
+}
+
+test_chk_settings_rejects_empty_and_non_object() {        # Review Focus 3
+    fx_ours standalone; _detect; CHK_MODE=0
+    : > "$HOME/.config/seerr/settings.json"; _chk_reset; _chk_settings; t_eq "problem" "$(_chk_state settings)"
+    echo '[]' > "$HOME/.config/seerr/settings.json"; _chk_reset; _chk_settings; t_eq "problem" "$(_chk_state settings)"
+    echo '{"a":1}' > "$HOME/.config/seerr/settings.json"; _chk_reset; _chk_settings; t_eq "pass" "$(_chk_state settings)"
+}
+
+test_chk_settings_never_shows_its_contents() {
+    _t_start
+    echo '["SEERRKEY"]' > "$HOME/.config/seerr/settings.json"
+    _t_check settings problem
+    [[ "${CHK_DETAIL[0]}${CHK_WHY[0]}${CHK_FIX[0]}" != *SEERRKEY* ]] || _t_die "the key is shown"
+}
+
+test_chk_unreadable_data_is_not_reported_as_absent() {
+    _t_start
+    # shellcheck disable=SC2329 # called by seerr.sh
+    _path_state() { return 2; }
+    _t_check settings problem
+    t_contains "${CHK_DETAIL[0]}" "cannot be read"
+    _t_check database problem
+    t_contains "${CHK_DETAIL[0]}" "cannot be read"
+}
+
+test_chk_database() {
+    _t_start
+    _t_check database pass
+    t_eq 1 "${CHK_CRITICAL[0]}"
+    : > "$HOME/.config/seerr/db/db.sqlite3"
+    _t_check database problem
+    t_eq 'run "Restore Backup"' "${CHK_FIX[0]}"
+    rm "$HOME/.config/seerr/db/db.sqlite3"
+    _t_check database problem
+}
+
+test_chk_database_na_for_postgres() {
+    fx_ours standalone; echo 'DB_TYPE=postgres' >> "$HOME/seerr/env.conf"; rm "$HOME/.config/seerr/db/db.sqlite3"
+    _detect; CHK_MODE=0; _chk_reset; _chk_database; t_eq "na" "$(_chk_state database)"
+}
+
+# A running, set-up install made by the base script: its data is inside the app folder
+test_healthy_base_install_has_no_critical_problem() {
+    fx_base; fake_unit seerr.service active enabled 4242 0; _detect
+    t_eq legacy "$DET_DATA_KIND"
+    _run_checks 0 quick
+    t_eq "pass pass" "$(_chk_state settings) $(_chk_state database)"
+    _checks_critical_ok; t_eq 0 "$?"
+}
+
+test_healthy_install_with_data_elsewhere_has_no_critical_problem() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0
+    mv "$HOME/.config/seerr" "$HOME/elsewhere"
+    printf '%s\n' PORT=12345 "CONFIG_DIRECTORY=$HOME/elsewhere" HOST=10.0.0.5 > "$HOME/seerr/env.conf"
+    _detect; t_eq other "$DET_DATA_KIND"
+    _run_checks 0 quick
+    t_eq "pass pass" "$(_chk_state settings) $(_chk_state database)"
+    _checks_critical_ok; t_eq 0 "$?"
+}
+
+# The folder in use is the one examined, whatever else holds a copy
+test_chk_settings_and_database_in_the_folder_in_use() {
+    fx_base_after_proxy
+    printf '%s\n' PORT=2725 > "$HOME/seerr/env.conf"
+    _detect; t_eq legacy "$DET_DATA_KIND"
+    _t_check database pass
+    rm "$HOME/seerr/config/db/db.sqlite3"
+    _t_check database problem
+    rm "$HOME/seerr/config/settings.json"
+    _t_check settings na
+}
+
+test_chk_settings_missing_with_postgres_is_a_problem() {
+    _t_start
+    echo 'DB_TYPE=postgres' >> "$HOME/seerr/env.conf"
+    rm "$HOME/.config/seerr/settings.json" "$HOME/.config/seerr/db/db.sqlite3"
+    _t_check settings problem
+    t_eq "missing" "${CHK_DETAIL[0]}"
+}
+
+test_chk_env_conf() {
+    _t_start
+    _t_check env_conf pass
+    t_eq 0 "${CHK_CRITICAL[0]}"
+    local bad
+    for bad in "PORT=abc" "CONFIG_DIRECTORY=$HOME/seerr/config"; do
+        printf '%s\n' PORT=12345 "CONFIG_DIRECTORY=$HOME/.config/seerr" HOST=10.0.0.5 "$bad" > "$HOME/seerr/env.conf"
+        _t_check env_conf problem
+        t_eq 'run "Reinstall / Update"' "${CHK_FIX[0]}"
+    done
+    rm "$HOME/seerr/env.conf"
+    _t_check env_conf problem
+}
+
+test_chk_env_conf_proxy_mode_needs_loopback() {
+    _t_start
+    CHK_MODE=1
+    _t_check env_conf problem                             # HOST=10.0.0.5
+    t_eq 'run "Reinstall / Update"' "${CHK_FIX[0]}"
+    printf '%s\n' PORT=12345 "CONFIG_DIRECTORY=$HOME/.config/seerr/" HOST=127.0.0.1 > "$HOME/seerr/env.conf"
+    _t_check env_conf pass
+    printf '%s\n' PORT=12345 "CONFIG_DIRECTORY=$HOME/.config/seerr" > "$HOME/seerr/env.conf"
+    _t_check env_conf problem
+}
+
+test_chk_env_conf_missing_host_is_fine_standalone() {
+    fx_base; _detect
+    printf '%s\n' PORT=2725 "CONFIG_DIRECTORY=$HOME/.config/seerr" > "$HOME/seerr/env.conf"
+    _detect; CHK_MODE=0; _chk_reset; _chk_env_conf
+    t_eq "pass" "$(_chk_state env_conf)"; t_contains "${CHK_DETAIL[0]}" "every interface"
+}
+
+test_chk_service() {
+    _t_start
+    _t_check service pass
+    t_eq 1 "${CHK_CRITICAL[0]}"
+    local state
+    for state in "inactive enabled" "active disabled" "failed enabled"; do
+        # shellcheck disable=SC2086 # two words on purpose
+        fake_unit seerr.service $state 4242 0
+        _t_check service problem
+        t_eq 'run "Reinstall / Update", then read ~/.logs/seerr-runtime.log' "${CHK_FIX[0]}"
+    done
+    fake_unit seerr.service active enabled 4242 2
+    _t_check service pass
+    rm "$HOME/.config/systemd/user/seerr.service"
+    _t_check service problem
+}
+
+test_chk_service_detects_restart_loop() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 5; _detect; CHK_MODE=0; _chk_reset; _chk_service
+    t_eq "problem" "$(_chk_state service)"; t_contains "${CHK_FIX[0]}" "seerr-runtime.log"
+}
+
+test_chk_answers() {
+    _t_start
+    _t_check answers problem
+    t_eq 'wait a minute, then read ~/.logs/seerr-runtime.log' "${CHK_FIX[0]}"
+    t_eq 1 "${CHK_CRITICAL[0]}"
+    fake_http /api/v1/status 401 ''
+    _t_check answers pass                                  # any answer proves it listens
+    t_called '^curl .*--max-time 5 .*http://10.0.0.5:12345/api/v1/status'
+}
+
+test_chk_answers_without_a_port() {
+    _t_start
+    fake_http /api/v1/status 200 '{}'
+    # shellcheck disable=SC2034 # read by the checks
+    DET_PORT=""
+    _t_check answers problem
+    t_not_called '^curl '
+}
+
+test_chk_initialized() {
+    fx_ours standalone; _detect; CHK_MODE=0
+    fake_http /api/v1/settings/public 200 '{"initialized":true}';  _chk_reset; _chk_initialized; t_eq "pass" "$(_chk_state initialized)"
+    fake_http /api/v1/settings/public 200 '{"initialized":false}'; _chk_reset; _chk_initialized; t_eq "na" "$(_chk_state initialized)"
+    t_eq "not set up yet" "${CHK_DETAIL[0]}"
+    t_eq 'run "Restore Backup"' "${CHK_FIX[0]}"
+    t_eq 1 "${CHK_CRITICAL[0]}"
+}
+
+test_chk_initialized_no_answer() {
+    _t_start
+    _t_check initialized unknown
+    t_eq "no usable answer (HTTP 000)" "${CHK_DETAIL[0]}"
+    t_called '^sleep 2$'
+    fake_http /api/v1/settings/public 502 'Bad gateway'
+    _t_check initialized unknown
+    t_eq "no usable answer (HTTP 502)" "${CHK_DETAIL[0]}"
+}
+
+test_chk_initialized_error_reply_is_not_an_unused_install() {
+    _t_start
+    fake_http /api/v1/settings/public 500 '{"message":"boom"}'
+    _t_check initialized unknown
+    t_eq "no usable answer (HTTP 500)" "${CHK_DETAIL[0]}"
+    t_eq 1 "${CHK_CRITICAL[0]}"
+    fake_http /api/v1/settings/public 200 '{"other":1}'
+    _t_check initialized unknown
+    t_eq "no usable answer (HTTP 200)" "${CHK_DETAIL[0]}"
+}
+
+test_chk_initialized_asks_once_more() {
+    _t_start
+    # shellcheck disable=SC2329 # called by seerr.sh
+    curl() {
+        if [[ -e "$HOME/.fake/asked" ]]; then
+            printf '{"initialized":true}\n200'
+        else
+            : > "$HOME/.fake/asked"
+            printf '{"message":"boom"}\n500'
+        fi
+    }
+    _t_check initialized pass
+    t_called '^sleep 2$'
+}
+
+test_chk_linger() {
+    _t_start
+    _t_check linger problem                                # the fake loginctl says nothing
+    t_eq "loginctl enable-linger $(id -un)" "${CHK_FIX[0]}"
+    t_eq 0 "${CHK_CRITICAL[0]}"
+    # shellcheck disable=SC2329 # called by seerr.sh
+    loginctl() { printf 'Linger=yes\n'; }
+    _t_check linger pass
+    # shellcheck disable=SC2329 # called by seerr.sh
+    loginctl() { printf 'Linger=no\n'; }
+    _t_check linger problem
+    unset -f loginctl
+    # shellcheck disable=SC2329 # called by seerr.sh
+    command() { [[ "${2:-}" != "loginctl" ]] || return 1; builtin command "$@"; }
+    _t_check linger pass
+}
+
+# Until the version comparison exists there is nothing to judge by
+test_chk_node_na_without_version_comparison() {
+    _t_start
+    unset -f _semver_satisfies
+    _t_check node na
+    t_eq 0 "${CHK_CRITICAL[0]}"
+    t_eq 'run "Reinstall / Update"' "${CHK_FIX[0]}"
+}
+
+test_chk_sqlite() {
+    _t_start
+    _t_check sqlite pass
+    t_eq 0 "${CHK_CRITICAL[0]}"
+    _t_node_script 1
+    _t_check sqlite problem
+    t_eq 'run "Reinstall / Update"' "${CHK_FIX[0]}"
+    echo 'DB_TYPE=postgres' >> "$HOME/seerr/env.conf"
+    _t_check sqlite na
+}
+
+test_run_checks_full_in_table_order() {
+    _t_start
+    _run_checks 0 full
+    t_eq 0 "$CHK_MODE"
+    t_contains " ${CHK_ID[*]} " " app data_home settings database env_conf service answers initialized linger node sqlite "
+}
+
+test_quick_run_makes_no_network_request() {
+    fx_ours proxy; fake_unit seerr.service active enabled 4242 0; _detect; _run_checks 1 quick
+    t_eq 1 "$CHK_MODE"
+    t_not_called '^(curl|node) '
+    local id
+    for id in answers initialized node sqlite proxy_answers public_url; do
+        [[ " ${CHK_ID[*]} " != *" $id "* ]] || _t_die "$id ran in a quick check"
+    done
+}
+
+test_critical_ok() {
+    fx_ours standalone; fake_unit seerr.service inactive enabled; _detect; _run_checks 0 quick
+    _checks_critical_ok; t_eq 1 "$?"
+}
+
+test_critical_ok_ignores_other_problems() {
+    _t_start
+    _chk_reset
+    _checks_critical_ok; t_eq 0 "$?" "nothing ran"
+    _chk_add linger seerr problem 0 "off"
+    _chk_add initialized seerr na 1 "not set up yet"
+    _checks_critical_ok; t_eq 0 "$?"
+}
+
+test_checks_write_nothing() {
+    _t_start
+    fake_http /api/v1/settings/public 200 '{"initialized":true}'
+    local before after
+    before="$(cd "$HOME" && find seerr .config -type f -exec cksum {} + | sort)"
+    _run_checks 0 full
+    after="$(cd "$HOME" && find seerr .config -type f -exec cksum {} + | sort)"
+    t_eq "$before" "$after"
+    t_not_called '^(sudo|pkill) |^systemctl .*(start|stop|restart|enable|disable|reload) '
+}
+
+# Behind the proxy the one privileged call is the read-only box status, made when systemctl is silent
+test_checks_write_nothing_in_proxy_mode() {
+    fx_ours proxy
+    fake_unit seerr.service active enabled 4242 0
+    fake_unit seerr-proxy.service active enabled 4343 0
+    _detect
+    # shellcheck disable=SC2329 # called by seerr.sh
+    systemctl() { [[ "$1" == "--user" ]] || return 1; t_systemctl "$@"; }
+    fake_http /api/v1/settings/public 200 '{"initialized":true}'
+    local before after calls
+    before="$(cd "$HOME" && find seerr .config .install -type f -exec cksum {} + | sort)"
+    _run_checks 1 full
+    after="$(cd "$HOME" && find seerr .config .install -type f -exec cksum {} + | sort)"
+    t_eq "$before" "$after"
+    calls="$(grep -E '^(sudo|pkill|kill) |^systemctl .*(start|stop|restart|enable|disable|reload|mask|kill) ' "$HOME/.fake/calls" | sort -u)"
+    t_eq "sudo -n box status ombi" "$calls"
+}
+
+# A healthy install behind the subpath proxy, detected
+_t_proxy() {
+    fx_ours proxy
+    fake_unit seerr.service active enabled 4242 0
+    fake_unit seerr-proxy.service active enabled 4343 0
+    _detect
+    CHK_MODE=1
+}
+
+_t_unit_line() {
+    sed -i "s|^Environment=$1=.*|Environment=$1=$2|" "$HOME/.config/systemd/user/seerr-proxy.service"
+}
+
+test_port_owner() {
+    _t_proxy
+    t_eq "" "$(_port_owner 5054)"
+    fake_listen 15054 other
+    t_eq "" "$(_port_owner 5054)"                          # another port that ends the same way
+    fake_listen 5054 node 4343
+    t_eq "node" "$(_port_owner 5054)"
+    fake_listen 5054 Ombi
+    t_eq "Ombi" "$(_port_owner 5054)"                      # anything but the proxy comes first
+    t_eq "" "$(_port_owner '')"
+    t_called '^ss -Hltnp'
+}
+
+test_ombi_running() {
+    _t_proxy
+    _ombi_running; t_eq 1 "$?"
+    fake_ombi 1
+    _ombi_running; t_eq 0 "$?"
+}
+
+test_ombi_state_from_the_unit() {
+    _t_proxy
+    fake_ombi_unit activating enabled
+    _ombi_state
+    t_eq "unit 1 1" "$OMBI_STATE_SOURCE $OMBI_ENABLED $OMBI_ACTIVE"
+    fake_ombi_unit failed disabled
+    _ombi_state
+    t_eq "unit 0 0" "$OMBI_STATE_SOURCE $OMBI_ENABLED $OMBI_ACTIVE"
+    fake_ombi 1
+    _ombi_state
+    t_eq "unit 0 1" "$OMBI_STATE_SOURCE $OMBI_ENABLED $OMBI_ACTIVE"
+    t_not_called '^sudo '
+}
+
+test_ombi_state_falls_back_to_box_status_then_to_the_process() {
+    fx_ours proxy
+    # shellcheck disable=SC2329 # called by seerr.sh
+    systemctl() { [[ "$1" == "--user" ]] || return 1; t_systemctl "$@"; }
+    _ombi_state; t_eq "box" "$OMBI_STATE_SOURCE"; t_eq "0" "$OMBI_ENABLED"; t_called '^sudo -n box status ombi'
+    # shellcheck disable=SC2329 # called by seerr.sh
+    sudo() { return 1; }; fake_ombi 1; _ombi_state; t_eq "process" "$OMBI_STATE_SOURCE"; t_eq "unknown" "$OMBI_ENABLED"; t_eq "1" "$OMBI_ACTIVE"
+    fake_ombi 0; _ombi_state; t_eq "0" "$OMBI_ACTIVE"
+}
+
+# box prints noise first and exits 3 for a stopped service: only the two status lines count
+test_ombi_state_reads_box_status_lines_not_its_exit_status() {
+    _t_proxy
+    # shellcheck disable=SC2329 # called by seerr.sh
+    systemctl() { [[ "$1" == "--user" ]] || return 1; t_systemctl "$@"; }
+    # shellcheck disable=SC2329 # called by seerr.sh
+    sudo() {
+        printf 'tput: unknown terminal\n     Loaded: loaded (/etc/systemd/system/ombi@.service; enabled; vendor preset: enabled)\n     Active: inactive (dead)\n'
+        return 3
+    }
+    _ombi_state
+    t_eq "box 1 0" "$OMBI_STATE_SOURCE $OMBI_ENABLED $OMBI_ACTIVE"
+    # shellcheck disable=SC2329 # called by seerr.sh
+    sudo() {
+        printf '     Loaded: loaded (/etc/systemd/system/ombi@.service; disabled; vendor preset: enabled)\n     Active: active (running) since today\n'
+    }
+    _ombi_state
+    t_eq "box 0 1" "$OMBI_STATE_SOURCE $OMBI_ENABLED $OMBI_ACTIVE"
+}
+
+test_ombi_is_back() {
+    _t_proxy
+    _ombi_is_back; t_eq 1 "$?" "off"
+    fake_listen 5054 node 4343
+    _ombi_is_back; t_eq 1 "$?" "the proxy holds the port"
+    fake_listen 5054 Ombi
+    _ombi_is_back; t_eq 0 "$?" "something else holds the port"
+}
+
+test_chk_ombi_route() {
+    _t_proxy
+    _t_check ombi_route pass
+    t_eq 0 "${CHK_CRITICAL[0]}"
+    echo 'OMBIPORT=abc' > "$HOME/.install/.ombi.lock"
+    _t_check ombi_route problem
+    t_eq 'run "Configure Subpath Proxy"' "${CHK_FIX[0]}"
+    rm "$HOME/.install/.ombi.lock"
+    _t_check ombi_route problem
+}
+
+test_ombi_running_again_is_explained() {
+    fx_ours proxy; fake_ombi 1; _detect; CHK_MODE=1; _chk_reset; _chk_ombi_stopped
+    t_eq "problem" "$(_chk_state ombi_stopped)"; t_contains "${CHK_DETAIL[0]}" "holding port 5054"
+    t_contains "${CHK_WHY[0]}" "Swizzin panel"; t_eq 'run "Configure Subpath Proxy"' "${CHK_FIX[0]}"
+    t_contains "${CHK_WHY[0]}" "$OMBI_BASE_PATH"
+    t_eq 0 "${CHK_CRITICAL[0]}"
+}
+
+test_ombi_enabled_but_not_running_is_found() {
+    fx_ours proxy; fake_ombi 0; fake_ombi_unit inactive enabled; _detect; CHK_MODE=1; _chk_reset; _chk_ombi_stopped
+    t_eq "problem" "$(_chk_state ombi_stopped)"; t_contains "${CHK_DETAIL[0]}" "enabled again (not running)"
+    t_not_called '^sudo '                                   # the service state is readable without sudo
+}
+
+test_ombi_off_passes() {
+    fx_ours proxy; fake_unit seerr-proxy.service active enabled 4343 0
+    fake_ombi 0; fake_ombi_unit inactive disabled; fake_listen 5054 node 4343; _detect; CHK_MODE=1; _chk_reset; _chk_ombi_stopped
+    t_eq "pass" "$(_chk_state ombi_stopped)"
+}
+
+test_chk_proxy_service() {
+    _t_proxy
+    _t_check proxy_service pass
+    t_eq 1 "${CHK_CRITICAL[0]}"
+    local state
+    for state in "inactive enabled" "active disabled"; do
+        # shellcheck disable=SC2086 # two words on purpose
+        fake_unit seerr-proxy.service $state 4343 0
+        _t_check proxy_service problem
+        t_eq 'run "Configure Subpath Proxy"' "${CHK_FIX[0]}"
+    done
+    fake_unit seerr-proxy.service active enabled 4343 0
+    rm "$HOME/.config/systemd/user/seerr-proxy.service"
+    _t_check proxy_service problem
+}
+
+test_chk_proxy_config() {
+    _t_proxy
+    _t_check proxy_config pass
+    t_eq 0 "${CHK_CRITICAL[0]}"
+    local key
+    for key in PROXY_PORT TARGET_PORT BASE_PATH; do
+        cp "$HOME/.config/systemd/user/seerr-proxy.service" "$HOME/unit.good"
+        _t_unit_line "$key" 999
+        _t_check proxy_config problem
+        t_eq 'run "Configure Subpath Proxy"' "${CHK_FIX[0]}"
+        cp "$HOME/unit.good" "$HOME/.config/systemd/user/seerr-proxy.service"
+    done
+    rm "$HOME/.config/systemd/user/seerr-proxy.service"
+    _t_check proxy_config problem
+}
+
+test_chk_port_owner() {
+    _t_proxy
+    _t_check port_owner pass
+    t_eq 0 "${CHK_CRITICAL[0]}"
+    t_eq "nothing is listening on port 5054" "${CHK_DETAIL[0]}"
+    fake_listen 5054 node 4343
+    _t_check port_owner pass
+    t_eq "port 5054 is held by this script's proxy" "${CHK_DETAIL[0]}"
+    fake_listen 5054 Ombi
+    _t_check port_owner problem
+    t_eq "port 5054 is held by Ombi" "${CHK_DETAIL[0]}"
+    t_eq 'run "Configure Subpath Proxy"' "${CHK_FIX[0]}"
+}
+
+# Node 24 names its main thread MainThread, and newer ones node-MainThread
+test_proxy_is_recognised_by_its_process() {
+    local name
+    _t_proxy
+    for name in MainThread node-MainThread; do
+        rm -f "$HOME/.fake/listen"
+        fake_listen 5054 "$name" 4343
+        _t_check ombi_stopped pass
+        _t_check port_owner pass
+        t_eq "port 5054 is held by this script's proxy" "${CHK_DETAIL[0]}"
+    done
+    t_called '^systemctl --user show --property=MainPID --value seerr-proxy.service'
+}
+
+test_another_node_process_is_not_the_proxy() {
+    _t_proxy
+    fake_listen 5054 node 999
+    _port_holder 5054
+    t_eq "other node" "$PORT_HOLDER_STATE $PORT_HOLDER_NAME"
+    _t_check port_owner problem
+    _t_check ombi_stopped problem
+    t_contains "${CHK_DETAIL[0]}" "holding port 5054"
+}
+
+# Without a MainPID only the name is left, and only for a running proxy service
+test_port_holder_without_a_main_pid() {
+    local name
+    _t_proxy
+    for name in node MainThread node-MainThread; do
+        rm -f "$HOME/.fake/listen"
+        fake_listen 5054 "$name" 999
+        fake_unit seerr-proxy.service active enabled 0 0
+        _port_holder 5054; t_eq ours "$PORT_HOLDER_STATE" "$name, running"
+        fake_unit seerr-proxy.service inactive enabled 0 0
+        _port_holder 5054; t_eq other "$PORT_HOLDER_STATE" "$name, stopped"
+    done
+    fake_unit seerr-proxy.service active enabled 0 0
+    rm "$HOME/.fake/listen"
+    fake_listen 5054 Ombi 999
+    _port_holder 5054; t_eq other "$PORT_HOLDER_STATE"
+}
+
+test_port_holder_states() {
+    _t_proxy
+    _port_holder 5054; t_eq "free " "$PORT_HOLDER_STATE $PORT_HOLDER_NAME"
+    fake_listen 15054 Ombi
+    _port_holder 5054; t_eq free "$PORT_HOLDER_STATE" "another port"
+    fake_listen 5054 node 4343
+    _port_holder 5054; t_eq "ours node" "$PORT_HOLDER_STATE $PORT_HOLDER_NAME"
+    fake_listen 5054 -
+    _port_holder 5054; t_eq "hidden " "$PORT_HOLDER_STATE $PORT_HOLDER_NAME"
+    fake_listen 5054 Ombi 77
+    _port_holder 5054; t_eq "other Ombi" "$PORT_HOLDER_STATE $PORT_HOLDER_NAME"
+    # several processes on one socket
+    # shellcheck disable=SC2329 # called by seerr.sh
+    ss() { printf 'LISTEN 0 511 *:5054 *:* users:(("node",pid=4343,fd=3),("x y",pid=8,fd=4))\n'; }
+    _port_holder 5054; t_eq "other x y" "$PORT_HOLDER_STATE $PORT_HOLDER_NAME"
+}
+
+test_port_holder_unknown() {
+    _t_proxy
+    _port_holder ''; t_eq unknown "$PORT_HOLDER_STATE" "no port"
+    # shellcheck disable=SC2329 # called by seerr.sh
+    ss() { return 127; }
+    _port_holder 5054; t_eq "unknown " "$PORT_HOLDER_STATE $PORT_HOLDER_NAME"
+    _ombi_is_back; t_eq 1 "$?" "unknown does not say that Ombi is back"
+}
+
+test_chk_port_owner_hidden_and_unknown() {
+    _t_proxy
+    fake_listen 5054 -
+    _t_check port_owner unknown
+    t_eq "port 5054 is held by a process of another account" "${CHK_DETAIL[0]}"
+    t_eq "The proxy cannot use a port that another account holds." "${CHK_WHY[0]}"
+    t_eq "if the proxy does not start, contact the host's support" "${CHK_FIX[0]}"
+    t_eq 0 "${CHK_CRITICAL[0]}"
+    _ombi_is_back; t_eq 1 "$?" "hidden does not say that Ombi is back"
+    _t_check ombi_stopped pass
+    # shellcheck disable=SC2329 # called by seerr.sh
+    ss() { return 1; }
+    _t_check port_owner unknown
+    t_eq "could not read the listening ports" "${CHK_DETAIL[0]}"
+    t_eq 0 "${CHK_CRITICAL[0]}"
+}
+
+test_chk_trust_proxy() {
+    _t_proxy
+    _t_check trust_proxy problem                           # the fixture has it off
+    t_eq 'run "Configure Subpath Proxy"' "${CHK_FIX[0]}"
+    t_eq 0 "${CHK_CRITICAL[0]}"
+    echo '{"network":{"trustProxy":true}}' > "$HOME/.config/seerr/settings.json"
+    _t_check trust_proxy pass
+}
+
+test_chk_proxy_answers() {
+    _t_proxy
+    local u="http://127.0.0.1:5054$OMBI_BASE_PATH/api/v1/status"
+    _t_check proxy_answers problem
+    t_eq 'run "Configure Subpath Proxy"' "${CHK_FIX[0]}"
+    t_eq 1 "${CHK_CRITICAL[0]}"
+    fake_http "$u" 200 '{"version":"3.5.2"}'; _t_check proxy_answers pass
+    fake_http "$u" 200 '<html></html>';       _t_check proxy_answers problem
+    fake_http "$u" 502 '{"version":"3.5.2"}'; _t_check proxy_answers problem
+    t_called '^curl .*--max-time 5 .*http://127.0.0.1:5054/'
+}
+
+test_public_url_three_answers() {
+    fx_ours proxy; _detect; CHK_MODE=1; local u="https://host.test$OMBI_BASE_PATH/api/v1/status"
+    fake_http "$u" 200 '{"version":"3.5.2"}'; _chk_reset; _chk_public_url; t_eq "pass"    "$(_chk_state public_url)"
+    fake_http "$u" 302 '';                    _chk_reset; _chk_public_url; t_eq "unknown" "$(_chk_state public_url)"
+    fake_http "$u" 200 '<html>login</html>';  _chk_reset; _chk_public_url; t_eq "unknown" "$(_chk_state public_url)"
+    fake_http "$u" 502 '';                    _chk_reset; _chk_public_url; t_eq "problem" "$(_chk_state public_url)"
+}
+
+test_chk_public_url_other_answers() {
+    _t_proxy
+    local u="https://host.test$OMBI_BASE_PATH/api/v1/status" code
+    _t_check public_url problem                            # no answer
+    t_eq "contact your host's support: the web server route does not reach Seerr" "${CHK_FIX[0]}"
+    t_eq 0 "${CHK_CRITICAL[0]}"
+    for code in 301 401 403; do
+        fake_http "$u" "$code" ''
+        _t_check public_url unknown
+        t_eq "$u" "${CHK_DETAIL[0]}"
+    done
+    for code in 404 503; do
+        fake_http "$u" "$code" ''
+        _t_check public_url problem
+    done
+    t_called '^curl .*--max-time 10 https://host.test/'
+}
+
+test_chk_public_url_without_a_host_name() {
+    _t_proxy
+    # shellcheck disable=SC2329 # called by seerr.sh
+    hostname() { return 1; }
+    _t_check public_url unknown
+    t_eq "could not read this host's name" "${CHK_DETAIL[0]}"
+    # shellcheck disable=SC2329 # called by seerr.sh
+    hostname() { :; }
+    _t_check public_url unknown
+    t_eq "could not read this host's name" "${CHK_DETAIL[0]}"
+    t_not_called '^curl '
+}
+
+test_chk_public_url_untrusted_certificate() {
+    _t_proxy
+    # shellcheck disable=SC2329 # called by seerr.sh
+    curl() { printf '\n000'; return 60; }
+    _t_check public_url unknown
+    t_contains "${CHK_DETAIL[0]}" "certificate"
+    [[ "${CHK_DETAIL[0]}" != *"no answer"* ]] || _t_die "reported as no answer"
+}
+
+test_chk_public_url_unlisted_code() {
+    _t_proxy
+    local u="https://host.test$OMBI_BASE_PATH/api/v1/status" code
+    for code in 500 504; do
+        fake_http "$u" "$code" ''
+        _t_check public_url unknown
+        t_eq "$u answered HTTP $code" "${CHK_DETAIL[0]}"
+        [[ "${CHK_WHY[0]}" != *"login page"* ]] || _t_die "called a login page"
+    done
+    fake_http "$u" 302 ''
+    _t_check public_url unknown
+    t_contains "${CHK_WHY[0]}" "login page"
+}
+
+# M5
+test_services_with_an_unreadable_restart_count() {
+    _t_proxy
+    # shellcheck disable=SC2329 # called by seerr.sh
+    systemctl() { [[ "$*" != *NRestarts* ]] || return 1; t_systemctl "$@"; }
+    _t_check service pass
+    t_eq "enabled and running (restart count not readable)" "${CHK_DETAIL[0]}"
+    _t_check proxy_service pass
+    t_eq "enabled and running (restart count not readable)" "${CHK_DETAIL[0]}"
+}
+
+# M6
+test_chk_no_proxy_leftover_with_unreadable_settings() {
+    _t_start
+    local bad
+    for bad in '{' '' '[]'; do
+        printf '%s' "$bad" > "$HOME/.config/seerr/settings.json"
+        _t_check no_proxy_leftover unknown
+        t_eq "settings.json could not be read" "${CHK_DETAIL[0]}"
+    done
+    rm "$HOME/.config/seerr/settings.json"
+    _t_check no_proxy_leftover pass
+}
+
+test_chk_no_proxy_leftover() {
+    _t_start
+    _t_check no_proxy_leftover pass
+    t_eq 0 "${CHK_CRITICAL[0]}"
+    local f="$HOME/.config/seerr/settings.json"
+    echo '{"network":{"trustProxy":true},"main":{"applicationUrl":"https://seerr.example.org"}}' > "$f"
+    _t_check no_proxy_leftover pass                        # the user's own proxy
+    echo '{"network":{"trustProxy":true},"main":{"applicationUrl":"https://host.test/someone/ombi"}}' > "$f"
+    _t_check no_proxy_leftover problem
+    t_eq 'run "Reinstall / Update"' "${CHK_FIX[0]}"
+    echo '{}' > "$f"
+    : > "$HOME/.config/systemd/user/seerr-proxy.service"
+    _t_check no_proxy_leftover problem
+}
+
+test_run_checks_proxy_and_standalone() {
+    _t_proxy
+    _run_checks 1 full
+    t_contains " ${CHK_ID[*]} " " sqlite ombi_route ombi_stopped proxy_service proxy_config port_owner trust_proxy proxy_answers public_url "
+    [[ " ${CHK_ID[*]} " != *" no_proxy_leftover "* ]] || _t_die "standalone check ran in proxy mode"
+    _run_checks 0 full
+    t_contains " ${CHK_ID[*]} " " sqlite no_proxy_leftover "
+    [[ " ${CHK_ID[*]} " != *" ombi_"* && " ${CHK_ID[*]} " != *" proxy_answers "* ]] || _t_die "proxy checks ran"
+}
+
+test_checks_snapshot() {
+    _chk_reset
+    t_eq "" "$(_checks_snapshot)"
+    _chk_add app seerr pass 1 "x"
+    _chk_add linger seerr problem 0 "off"
+    t_eq $'app=pass\nlinger=problem' "$(_checks_snapshot)"
+}
+
+# shellcheck disable=SC2034 # read by the checks
+test_failed_since_only_counts_new_critical_problems() {
+    CHK_ID=(service answers trust_proxy); CHK_STATE=(problem pass problem); CHK_CRITICAL=(1 1 0)
+    t_eq "service" "$(_checks_failed_since $'service=pass\nanswers=pass\ntrust_proxy=pass')"
+    t_eq ""        "$(_checks_failed_since $'service=problem\nanswers=pass\ntrust_proxy=pass')"   # already failing before
+    t_eq "service" "$(_checks_failed_since $'answers=pass')"                                      # was not applicable before
+    _checks_failed_since $'service=pass' > /dev/null; t_eq 1 "$?"
+    _checks_failed_since $'service=problem' > /dev/null; t_eq 0 "$?"
+}
+
+# shellcheck disable=SC2034 # read by the checks
+test_failed_since_notices_lost_setup() {
+    CHK_ID=(answers initialized); CHK_STATE=(pass na); CHK_CRITICAL=(1 1)
+    t_eq "initialized" "$(_checks_failed_since $'answers=pass\ninitialized=pass')"
+    t_eq ""            "$(_checks_failed_since $'answers=pass\ninitialized=na')"
+}

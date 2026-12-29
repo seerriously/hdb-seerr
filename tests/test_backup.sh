@@ -559,11 +559,47 @@ test_restore_refuses_a_settings_backup_that_lost_the_unused_database() {
     _expect_incomplete "$b" "$b/app-config/"
     _expect_incomplete_data "$b" app-config "$b/app-config/"
 }
-test_restore_refuses_a_manifest_that_does_not_name_the_data_in_use() {
+test_restore_refuses_a_manifest_that_does_not_name_its_parts() {
     fx_ours standalone; _detect; _backup_create update full; local b="$BACKUP_DIR"
     _change_data
-    sed -i '/^DATA_IN_USE=/d' "$b/manifest"
+    sed -i '/^PART=/d' "$b/manifest"
     _expect_not_restorable "$b"
+}
+test_manifest_names_every_part_and_its_kind() {
+    fx_base_after_proxy; _detect; _backup_create proxy settings
+    t_eq "app settings|units settings|config-home settings|app-config full" \
+        "$(sed -n 's/^PART=//p' "$BACKUP_DIR/manifest" | tr '\n' '|' | sed 's/|$//')"
+}
+# With the data somewhere else, a stored folder can hold data with nothing about it listed as absent
+test_restore_refuses_a_backup_that_lost_a_stored_folder_with_no_data_in_use() {
+    fx_ours standalone
+    echo WAL > "$HOME/.config/seerr/db/db.sqlite3-wal"; echo SHM > "$HOME/.config/seerr/db/db.sqlite3-shm"
+    printf '%s\n' PORT=12345 "CONFIG_DIRECTORY=$HOME/elsewhere" > "$HOME/seerr/env.conf"
+    _detect; _backup_create uninstall settings; local b="$BACKUP_DIR"
+    t_eq "none 1" "$(_manifest_get "$b" DATA_IN_USE) $(_manifest_get "$b" HAS_UNUSED_DATA)"
+    rm -rf "$b/config-home/db"
+    _expect_not_restorable "$b"
+}
+# A restore that was killed half way leaves the -wal and -shm under another name
+test_restore_puts_back_what_a_killed_restore_set_aside() {
+    fx_ours standalone; _detect; _backup_create update full; local b="$BACKUP_DIR"
+    local db="$HOME/.config/seerr/db/db.sqlite3"
+    echo NEWDB > "$db"; echo WAL > "$db-wal.restore-old"; echo SHM > "$db-shm.restore-old"
+    # shellcheck disable=SC2329 # called by seerr.sh
+    cp() { [[ "${*: -1}" != */db.sqlite3.restore-tmp ]] || return 1; command cp "$@"; }
+    _backup_restore_all "$b" > /dev/null; t_eq 1 "$?"
+    t_eq "NEWDB WAL SHM" "$(cat "$db") $(cat "$db-wal" 2>&1) $(cat "$db-shm" 2>&1)"
+    t_eq "" "$(find "$HOME" -name '*.restore-*')"
+}
+# The name is taken by a newer file, which stays where it is
+test_restore_keeps_a_wal_that_has_its_own_name() {
+    fx_ours standalone; _detect; _backup_create update full; local b="$BACKUP_DIR"
+    local db="$HOME/.config/seerr/db/db.sqlite3"
+    echo NEWDB > "$db"; echo NEWER > "$db-wal"; echo OLDER > "$db-wal.restore-old"
+    # shellcheck disable=SC2329 # called by seerr.sh
+    cp() { [[ "${*: -1}" != */db.sqlite3.restore-tmp ]] || return 1; command cp "$@"; }
+    _backup_restore_all "$b" > /dev/null; t_eq 1 "$?"
+    t_eq "NEWER" "$(cat "$db-wal")"
 }
 # With the data somewhere else, only what one of the two folders held was taken from it
 test_restore_accepts_backups_of_an_install_with_its_data_elsewhere() {
@@ -783,4 +819,17 @@ test_list_puts_dated_folders_before_renamed_ones() {
     local name
     for name in keep-1 20260101-000001-a zzz 20260102-000001-a; do _fake_backup "$name" full 0 0; done
     t_eq "$(printf "$BACKUP_ROOT/%s\n" 20260102-000001-a 20260101-000001-a zzz keep-1)" "$(_backup_list)"
+}
+
+# The killed restore had replaced the database already: what it set aside belongs to the one that is
+# gone, and must not end up beside the restored one, also when this restore fails
+test_restore_does_not_put_a_set_aside_wal_beside_a_restored_database() {
+    fx_ours standalone; _detect; _backup_create update full; local b="$BACKUP_DIR"
+    local db="$HOME/.config/seerr/db/db.sqlite3"
+    echo WAL > "$db-wal.restore-old"; echo SHM > "$db-shm.restore-old"
+    # shellcheck disable=SC2329 # called by seerr.sh
+    cp() { [[ "${*: -1}" != */db.sqlite3.restore-tmp ]] || return 1; command cp "$@"; }
+    _backup_restore_all "$b" > /dev/null; t_eq 1 "$?"
+    t_same "$b/config-home/db/db.sqlite3" "$db"
+    t_eq "" "$(find "$HOME" -name 'db.sqlite3-*')"
 }

@@ -1,0 +1,569 @@
+#!/bin/bash
+# Changes to settings.json: a working link is left alone, a broken one is repaired, a new one is added
+# only when the app answers, and an unknown shape is never overwritten.
+# shellcheck disable=SC2329 # the stubs are called by seerr.sh
+
+USER_LINK='{"id":0,"name":"My Radarr","hostname":"host.test","port":443,"apiKey":"KEY1","useSsl":true,"baseUrl":"/u/radarr","activeProfileId":7,"activeProfileName":"Ultra","activeDirectory":"/data/m","is4k":false,"tags":[3],"isDefault":true,"syncEnabled":true,"minimumAvailability":"announced","preventSearch":true,"tagRequests":true}'
+ARR=127.0.0.1:7878/u/radarr/api/v3
+
+_t_settings() {
+    printf '%s\n' "$HOME/.config/seerr/settings.json"
+}
+
+# Edit settings.json the way a user or Seerr would  $@ = jq arguments
+_t_edit() {
+    jq "$@" "$(_t_settings)" > "$HOME/t" && mv "$HOME/t" "$(_t_settings)"
+}
+
+_t_radarr_xml() {
+    printf '<Config>\n  <BindAddress>*</BindAddress>\n  <Port>7878</Port>\n  <ApiKey>%s</ApiKey>\n  <UrlBase>/u/radarr</UrlBase>\n  <EnableSsl>False</EnableSsl>\n</Config>\n' "$1" > "$HOME/radarr.xml"
+}
+
+_t_no_apps() {
+    _find_radarr_xml() { return 1; }
+    _find_sonarr_xml() { return 1; }
+    _find_tautulli_ini() { return 1; }
+}
+
+s_radarr() {
+    fx_ours standalone
+    _t_radarr_xml KEY1
+    _t_no_apps
+    _find_radarr_xml() { echo "$HOME/radarr.xml"; }
+    fake_http "$ARR/qualityprofile" 200 '[{"id":4,"name":"HD-1080p"}]'
+    fake_http "$ARR/rootfolder" 200 '[{"path":"/m"}]'
+    fake_http "$ARR/system/status" 200 '{"version":"5"}'
+}
+
+s_tautulli() {
+    fx_ours standalone
+    _t_no_apps
+    printf 'http_host = 0.0.0.0\nhttp_port = 8181\napi_key = TKEY\nhttp_root = /u/tautulli\nenable_https = 0\n' > "$HOME/t.ini"
+    _find_tautulli_ini() { echo "$HOME/t.ini"; }
+}
+
+put_radarr() {
+    # shellcheck disable=SC2016 # $r is a jq variable
+    _t_edit --argjson r "$1" '.radarr = $r'
+}
+
+_t_sum() {
+    cksum < "$(_t_settings)"
+}
+
+# No working or temporary file may be left beside settings.json
+_t_no_leftovers() {
+    t_eq "" "$(find "$HOME/.config/seerr" -name 'settings.*' ! -name settings.json ! -name settings.old.json)"
+}
+
+# --- Links to Radarr and Sonarr --------------------------------------------
+
+test_working_public_link_is_byte_for_byte_unchanged() {
+    s_radarr; put_radarr "[$USER_LINK]"; fake_http https://host.test:443/u/radarr/api/v3/system/status 200 '{"version":"5"}'
+    local before; before="$(_t_sum)"
+    fake_unit seerr.service active enabled 4242 0
+    _settings_apply 0 1 > "$HOME/out"; t_eq "0" "$SETTINGS_CHANGED"
+    t_eq "$before" "$(_t_sum)"
+    t_contains "$(cat "$HOME/out")" "nothing to change"; t_not_called '^systemctl --user (stop|restart) seerr'
+    t_contains "$(cat "$HOME/out")" "Radarr: already linked, left unchanged"
+    _t_no_leftovers
+}
+
+test_working_link_gets_only_missing_keys_and_no_connection_field() {
+    s_radarr
+    # A link with no URL base and no SSL key, although config.xml has a URL base
+    put_radarr "[$(jq -c 'del(.baseUrl,.useSsl,.tagRequests) | .port=80' <<< "$USER_LINK")]"
+    fake_http http://host.test:80/api/v3/system/status 200 '{"version":"5"}'
+    _settings_apply 0 1 > "$HOME/out"
+    t_eq 'false|false|false|7|host.test|80' \
+        "$(jq -r '.radarr[0]|[has("baseUrl"),has("useSsl"),.tagRequests,.activeProfileId,.hostname,.port]|map(tostring)|join("|")' "$(_t_settings)")"
+    t_eq "1" "$(grep -c ' → ' "$HOME/out")"
+    t_contains "$(cat "$HOME/out")" "Radarr: already linked, missing options filled in"
+    t_eq "" "$(grep 'already linked, left unchanged' "$HOME/out" || true)"
+}
+
+# --- Profile, folder and anime values are chosen only for a new link --------
+
+# A Sonarr link with the user's own profile and folder, and no anime profile or folder
+USER_SONARR='{"id":0,"name":"My Sonarr","hostname":"host.test","port":443,"apiKey":"KEY1","useSsl":true,"baseUrl":"/u/radarr","activeProfileId":7,"activeProfileName":"Ultra","activeDirectory":"/data/tv","is4k":false,"tags":[],"isDefault":true,"syncEnabled":true,"preventSearch":false,"tagRequests":false,"seriesType":"standard","animeSeriesType":"anime","animeTags":[],"enableSeasonFolders":true,"monitorNewItems":"all"}'
+USER_PUBLIC=https://host.test:443/u/radarr/api/v3
+
+# The stub app answers on the same port and URL base, whichever of the two it stands for
+s_sonarr() {
+    fx_ours standalone
+    _t_radarr_xml KEY1
+    _t_no_apps
+    _find_sonarr_xml() { echo "$HOME/radarr.xml"; }
+    fake_http "$ARR/qualityprofile" 200 '[{"id":4,"name":"HD-1080p"}]'
+    fake_http "$ARR/rootfolder" 200 '[{"path":"/m"}]'
+    fake_http "$ARR/system/status" 200 '{"version":"4"}'
+}
+
+# The keys of the first entry of an app that begin with "active", as sorted JSON
+_t_active() {
+    jq -cS --arg app "$1" '.[$app][0] | with_entries(select(.key | startswith("active")))' "$(_t_settings)"
+}
+
+# $1 = radarr|sonarr  $2 = the entry, which the public address answers for
+_t_working_link_stays() {
+    # shellcheck disable=SC2016 # $app and $e are jq variables
+    _t_edit --arg app "$1" --argjson e "$2" '.[$app] = [$e]'
+    fake_http "$USER_PUBLIC/system/status" 200 '{"version":"5"}'
+    fake_http "$USER_PUBLIC/qualityprofile" 200 '[{"id":4,"name":"HD-1080p"}]'
+    fake_http "$USER_PUBLIC/rootfolder" 200 '[{"path":"/m"}]'
+    fake_unit seerr.service active enabled 4242 0
+    local before; before="$(_t_sum)"
+    _settings_apply 0 1 > "$HOME/out"; t_eq 0 "$?"; t_eq "0" "$SETTINGS_CHANGED"
+    t_eq "$before" "$(_t_sum)"
+    t_not_called '^systemctl --user (stop|start|restart) seerr'
+    t_contains "$(cat "$HOME/out")" "already linked, left unchanged"
+}
+
+test_working_sonarr_link_without_anime_keys_is_unchanged() {
+    s_sonarr
+    _t_working_link_stays sonarr "$USER_SONARR"
+}
+
+test_working_radarr_link_without_a_profile_name_is_unchanged() {
+    s_radarr
+    _t_working_link_stays radarr "$(jq -c 'del(.activeProfileName,.activeDirectory)' <<< "$USER_LINK")"
+}
+
+test_repaired_sonarr_link_gets_no_anime_keys() {
+    s_sonarr
+    _settings_apply 0 1 >/dev/null
+    # The user cleared the anime values in Seerr, and the link broke later
+    _t_edit '.sonarr[0] |= (del(.activeAnimeProfileId,.activeAnimeProfileName,.activeAnimeDirectory) | .hostname = "gone.test")'
+    local active; active="$(_t_active sonarr)"
+    _settings_apply 0 1 > "$HOME/out"; t_eq 0 "$?"
+    t_contains "$(cat "$HOME/out")" "Sonarr: connection repaired"
+    t_eq "127.0.0.1" "$(jq -r '.sonarr[0].hostname' "$(_t_settings)")"
+    t_eq "$active" "$(_t_active sonarr)"
+    t_eq "1" "$(grep -c ' → ' "$HOME/out")"
+}
+
+test_repaired_radarr_link_gets_no_profile_name() {
+    s_radarr
+    put_radarr "[$(jq -c 'del(.activeProfileName,.activeDirectory)' <<< "$USER_LINK")]"
+    _settings_apply 0 1 > "$HOME/out"; t_eq 0 "$?"
+    t_contains "$(cat "$HOME/out")" "Radarr: connection repaired"
+    t_eq '{"activeProfileId":7}' "$(_t_active radarr)"
+}
+
+test_repair_changes_only_the_connection_fields() {
+    s_radarr
+    local link; link="$(jq -c 'del(.tagRequests,.syncEnabled,.tags,.isDefault,.id,.name)' <<< "$USER_LINK")"
+    put_radarr "[$link]"
+    _settings_apply 0 1 >/dev/null; t_eq 0 "$?"
+    t_eq "$(jq -cS '.hostname="127.0.0.1" | .port=7878 | .useSsl=false' <<< "$link")" \
+        "$(jq -cS '.radarr[0]' "$(_t_settings)")"
+}
+
+test_broken_link_gets_only_its_connection_repaired() {
+    s_radarr; put_radarr "[$USER_LINK]"          # the public address does not answer
+    _settings_apply 0 1 > "$HOME/out"; local e; e="$(jq -c '.radarr[0]' "$(_t_settings)")"
+    t_eq '127.0.0.1|7878|false|/u/radarr|KEY1' "$(jq -r '[.hostname,.port,.useSsl,.baseUrl,.apiKey]|map(tostring)|join("|")' <<< "$e")"
+    t_eq '7|Ultra|/data/m|announced|true|My Radarr|[3]' "$(jq -r '[.activeProfileId,.activeProfileName,.activeDirectory,.minimumAvailability,.preventSearch,.name,(.tags|tostring)]|map(tostring)|join("|")' <<< "$e")"
+    t_contains "$(cat "$HOME/out")" "radarr[0].hostname: host.test → 127.0.0.1"
+    t_contains "$(cat "$HOME/out")" "Radarr: connection repaired"
+}
+
+test_stale_key_is_refreshed_and_masked_in_the_report() {
+    s_radarr; put_radarr "[$(jq -c '.hostname="127.0.0.1"|.port=7878|.useSsl=false|.apiKey="XOLDKEY99"' <<< "$USER_LINK")]"
+    _arr_api_get() { [[ "$3" == KEY1 ]] && echo '{"version":"5"}'; }     # the stored key is refused, the one from config.xml works
+    _settings_apply 0 1 > "$HOME/out"
+    t_eq "KEY1" "$(jq -r '.radarr[0].apiKey' "$(_t_settings)")"
+    t_contains "$(cat "$HOME/out")" "radarr[0].apiKey: ****EY99 → ****"; t_eq "" "$(grep OLDKEY99 "$HOME/out" || true)"
+}
+
+test_link_that_neither_address_answers_is_unchanged() {
+    s_radarr; put_radarr "[$USER_LINK]"; fake_http 127.0.0.1:7878 502 ''
+    local before; before="$(_t_sum)"
+    _settings_apply 0 1 > "$HOME/out"
+    t_eq "$before" "$(_t_sum)"
+    t_contains "$(cat "$HOME/out")" 'Radarr: not answering, left unchanged. Start it and run "Auto-Configure Apps" again'
+}
+
+test_another_instances_server_is_untouched_and_ours_is_added() {
+    s_radarr; local other='{"id":5,"name":"Friend","hostname":"other.host","port":7878,"apiKey":"OTHER","is4k":true,"isDefault":true}'
+    put_radarr "[$other]"; _settings_apply 0 1 >/dev/null
+    t_eq "$(jq -cS . <<< "$other")" "$(jq -cS '.radarr[0]' "$(_t_settings)")"
+    t_eq '6|KEY1|4|HD-1080p|/m|true' "$(jq -r '.radarr[1]|[.id,.apiKey,.activeProfileId,.activeProfileName,.activeDirectory,.isDefault]|map(tostring)|join("|")' "$(_t_settings)")"
+}
+
+test_second_instance_keeps_its_place_and_values_when_ours_is_repaired() {
+    s_radarr
+    local second='{"id":2,"name":"4K","hostname":"127.0.0.1","port":7979,"apiKey":"KEY4K","is4k":true,"isDefault":true}'
+    local ours; ours="$(jq -c '.id=9' <<< "$USER_LINK")"
+    put_radarr "[$second,$ours]"
+    _settings_apply 0 1 >/dev/null
+    t_eq "2" "$(jq '.radarr|length' "$(_t_settings)")"
+    t_eq "$(jq -cS . <<< "$second")" "$(jq -cS '.radarr[0]' "$(_t_settings)")"
+    t_eq '9|127.0.0.1' "$(jq -r '.radarr[1]|[.id,.hostname]|map(tostring)|join("|")' "$(_t_settings)")"
+}
+
+test_unknown_shape_is_skipped() {
+    s_radarr; put_radarr '"oops"'; _settings_apply 0 1 > "$HOME/out"
+    t_eq '"oops"' "$(jq -c '.radarr' "$(_t_settings)")"; t_contains "$(cat "$HOME/out")" "unknown shape"
+    local shape
+    for shape in '{"servers":[{"id":1}]}' 'false' '3'; do
+        put_radarr "$shape"
+        local before; before="$(_t_sum)"
+        _settings_apply 0 1 > "$HOME/out"
+        t_eq "$before" "$(_t_sum)" "radarr = $shape"
+        t_contains "$(cat "$HOME/out")" "Radarr: settings have an unknown shape, left unchanged"
+    done
+}
+
+test_sonarr_is_added_with_its_own_keys() {
+    fx_ours standalone; _t_radarr_xml KEY1; _t_no_apps
+    _find_sonarr_xml() { echo "$HOME/radarr.xml"; }
+    fake_http "$ARR/qualityprofile" 200 '[{"id":2,"name":"Any"},{"id":3,"name":"Web-1080p"}]'
+    fake_http "$ARR/rootfolder" 200 '[{"path":"/tv"}]'
+    _settings_apply 0 1 >/dev/null
+    t_eq '3|3|/tv|/tv|true|false' "$(jq -r '.sonarr[0]|[.activeProfileId,.activeAnimeProfileId,.activeDirectory,.activeAnimeDirectory,.enableSeasonFolders,has("minimumAvailability")]|map(tostring)|join("|")' "$(_t_settings)")"
+}
+
+test_entry_without_a_numeric_id_does_not_fail_the_run() {
+    s_radarr
+    local odd='{"id":"5","name":"Friend","hostname":"other.host","port":7878,"apiKey":"OTHER"}'
+    local numbered='{"id":2,"name":"4K","hostname":"other.host","port":7979,"apiKey":"KEY4K","is4k":true}'
+    put_radarr "[$odd,$numbered,{\"id\":null,\"apiKey\":\"NONE\"}]"
+    _settings_apply 0 1 > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_eq '3|KEY1' "$(jq -r '.radarr[3]|[.id,.apiKey]|map(tostring)|join("|")' "$(_t_settings)")"
+    t_eq "$(jq -cS . <<< "$odd")" "$(jq -cS '.radarr[0]' "$(_t_settings)")"
+}
+
+test_app_with_ssl_enabled_is_reached_over_http_on_its_port() {
+    s_radarr
+    # EnableSsl adds an HTTPS listener on SslPort; Port stays plain HTTP
+    sed -i 's|<EnableSsl>False</EnableSsl>|<EnableSsl>True</EnableSsl>\n  <SslPort>9898</SslPort>|' "$HOME/radarr.xml"
+    fake_http https://127.0.0.1:7878 502 ''
+    _settings_apply 0 1 > "$HOME/out"; t_eq 0 "$?"
+    t_eq '127.0.0.1|7878|false' "$(jq -r '.radarr[0]|[.hostname,.port,.useSsl]|map(tostring)|join("|")' "$(_t_settings)")"
+    # A link that no longer answers is repaired the same way
+    _t_edit '.radarr[0] |= (.hostname = "gone.test" | .useSsl = true)'
+    _settings_apply 0 1 > "$HOME/out"; t_eq 0 "$?"
+    t_contains "$(cat "$HOME/out")" "Radarr: connection repaired"
+    t_eq '127.0.0.1|7878|false' "$(jq -r '.radarr[0]|[.hostname,.port,.useSsl]|map(tostring)|join("|")' "$(_t_settings)")"
+    t_not_called 'https://127\.0\.0\.1'
+}
+
+test_app_that_does_not_answer_adds_nothing() {
+    s_radarr; fake_http 127.0.0.1:7878 502 ''; _settings_apply 0 1 > "$HOME/out"
+    t_eq "0" "$(jq '.radarr|length' "$(_t_settings)")"; t_contains "$(cat "$HOME/out")" 'run "Auto-Configure Apps" again'
+}
+
+test_nothing_is_guessed_for_a_new_link() {
+    s_radarr
+    fake_http "$ARR/qualityprofile" 200 '[]'
+    _settings_apply 0 1 > "$HOME/out"
+    t_eq "0" "$(jq '.radarr|length' "$(_t_settings)")"; t_contains "$(cat "$HOME/out")" "not answering"
+    fake_http "$ARR/qualityprofile" 200 '[{"id":4,"name":"HD-1080p"}]'
+    fake_http "$ARR/rootfolder" 200 '{"message":"error"}'
+    _settings_apply 0 1 > "$HOME/out"
+    t_eq "0" "$(jq '.radarr|length' "$(_t_settings)")"; t_contains "$(cat "$HOME/out")" "not answering"
+    fake_http "$ARR/rootfolder" 200 '[]'
+    _settings_apply 0 1 > "$HOME/out"
+    t_eq "0" "$(jq '.radarr|length' "$(_t_settings)")"
+    t_contains "$(cat "$HOME/out")" "Radarr: no root folder yet, not added"
+    mkdir -p "$HOME/media/Movies"
+    _settings_apply 0 1 >/dev/null
+    t_eq "$HOME/media/Movies" "$(jq -r '.radarr[0].activeDirectory' "$(_t_settings)")"
+}
+
+# --- Writing and restarting -------------------------------------------------
+
+test_second_run_writes_nothing() {
+    s_radarr; _settings_apply 0 1 >/dev/null; t_eq "1" "$SETTINGS_CHANGED"
+    local before; before="$(_t_sum)"; : > "$HOME/.fake/calls"
+    fake_unit seerr.service active enabled 4242 0; _settings_apply 0 1 >/dev/null
+    t_eq "0" "$SETTINGS_CHANGED"; t_eq "$before" "$(_t_sum)"; t_not_called '^systemctl --user stop'
+}
+
+test_active_seerr_is_stopped_for_the_write_and_started_again() {
+    s_radarr; fake_unit seerr.service active enabled 4242 0
+    _settings_apply 0 1 >/dev/null
+    t_eq "1" "$SETTINGS_CHANGED"
+    t_eq "stop start" "$(grep -oE '^systemctl --user (stop|start|restart) seerr' "$HOME/.fake/calls" | awk '{ print $3 }' | tr '\n' ' ' | sed 's/ $//')"
+    t_eq "active" "$(systemctl --user is-active seerr)"
+    _t_no_leftovers
+}
+
+test_stopped_seerr_is_not_started() {
+    s_radarr; fake_unit seerr.service inactive enabled
+    _settings_apply 0 1 >/dev/null
+    t_eq "1" "$SETTINGS_CHANGED"; t_not_called '^systemctl --user (stop|start|restart) seerr'
+}
+
+test_failed_write_leaves_the_original_and_starts_seerr_again() {
+    s_radarr; fake_unit seerr.service active enabled 4242 0
+    local before; before="$(_t_sum)"
+    mv() { return 1; }
+    _settings_apply 0 1 > "$HOME/out"; t_eq 1 "$?"
+    t_eq "0" "$SETTINGS_CHANGED"; t_eq "$before" "$(_t_sum)"
+    t_eq "active" "$(systemctl --user is-active seerr)"
+    t_called '^systemctl --user stop seerr'
+    _t_no_leftovers
+}
+
+test_nothing_is_written_when_seerr_cannot_be_stopped() {
+    s_radarr; fake_unit seerr.service active enabled 4242 0
+    local before; before="$(_t_sum)"
+    systemctl() { [[ "$2" != stop ]] || return 1; t_systemctl "$@"; }
+    _settings_apply 0 1 >/dev/null; t_eq 1 "$?"
+    t_eq "$before" "$(_t_sum)"
+    _t_no_leftovers
+}
+
+_t_service_calls() {
+    grep -oE '^systemctl --user (stop|start|restart) seerr' "$HOME/.fake/calls" | awk '{ print $3 }' | tr '\n' ' ' | sed 's/ $//'
+}
+
+test_seerr_is_stopped_first_in_every_running_state() {
+    s_radarr
+    local original state
+    original="$(cat "$(_t_settings)")"
+    for state in active activating reloading deactivating; do
+        printf '%s\n' "$original" > "$(_t_settings)"
+        : > "$HOME/.fake/calls"
+        fake_unit seerr.service "$state" enabled 4242 0
+        _settings_apply 0 1 >/dev/null; t_eq 0 "$?" "$state"
+        t_eq "1" "$SETTINGS_CHANGED" "$state"
+        t_eq "stop start" "$(_t_service_calls)" "$state"
+    done
+}
+
+test_seerr_that_is_not_running_is_not_stopped() {
+    s_radarr
+    local original state
+    original="$(cat "$(_t_settings)")"
+    for state in inactive failed unknown; do
+        printf '%s\n' "$original" > "$(_t_settings)"
+        : > "$HOME/.fake/calls"
+        fake_unit seerr.service "$state" enabled
+        _settings_apply 0 1 >/dev/null; t_eq 0 "$?" "$state"
+        t_eq "1" "$SETTINGS_CHANGED" "$state"
+        t_not_called '^systemctl --user (stop|start|restart) seerr'
+    done
+}
+
+test_nothing_is_written_without_an_answer_about_seerr() {
+    s_radarr
+    local before; before="$(_t_sum)"
+    # The user bus cannot be reached
+    systemctl() { [[ "$2" != is-active ]] || return 1; t_systemctl "$@"; }
+    _settings_apply 0 1 > "$HOME/out"; t_eq 1 "$?"
+    t_eq "0" "$SETTINGS_CHANGED"; t_eq "$before" "$(_t_sum)"
+    t_contains "$(cat "$HOME/out")" "Could not tell whether Seerr is running"
+    t_not_called '^systemctl --user (stop|start|restart) seerr'
+    _t_no_leftovers
+}
+
+test_nothing_is_written_when_seerr_is_still_up_after_the_stop() {
+    s_radarr; fake_unit seerr.service active enabled 4242 0
+    local before; before="$(_t_sum)"
+    # The stop reports success, and the service carries on
+    systemctl() { [[ "$2" != stop ]] || return 0; t_systemctl "$@"; }
+    _settings_apply 0 1 > "$HOME/out"; t_eq 1 "$?"
+    t_eq "0" "$SETTINGS_CHANGED"; t_eq "$before" "$(_t_sum)"
+    t_contains "$(cat "$HOME/out")" "Could not confirm that Seerr stopped"
+    t_called '^systemctl --user start seerr'
+    _t_no_leftovers
+}
+
+test_the_file_as_seerr_left_it_is_the_one_changed() {
+    s_radarr; fake_unit seerr.service active enabled 4242 0
+    systemctl() {
+        # Seerr writes its settings while it shuts down
+        [[ "$2" != stop ]] || _t_edit '.main.applicationTitle = "written on stop"'
+        t_systemctl "$@"
+    }
+    _settings_apply 0 1 >/dev/null
+    t_eq "written on stop|1" "$(jq -r '[.main.applicationTitle,(.radarr|length)]|map(tostring)|join("|")' "$(_t_settings)")"
+}
+
+test_old_settings_are_used_when_asked() {
+    fx_ours standalone; _t_no_apps
+    cp "$(_t_settings)" "$HOME/.config/seerr/settings.old.json"
+    echo '{broken' > "$(_t_settings)"
+    # shellcheck disable=SC2034 # read by _settings_apply
+    SETTINGS_USE_OLD=1
+    _settings_apply 0 0 > "$HOME/out"; t_eq 0 "$?"
+    t_eq "1" "$SETTINGS_CHANGED"; t_eq "SEERRKEY" "$(jq -r '.main.apiKey' "$(_t_settings)")"
+    t_contains "$(cat "$HOME/out")" "settings.old.json"
+}
+
+test_old_settings_are_used_only_once() {
+    fx_ours standalone; _t_no_apps
+    cp "$(_t_settings)" "$HOME/.config/seerr/settings.old.json"
+    echo '{broken' > "$(_t_settings)"
+    SETTINGS_USE_OLD=1
+    _settings_apply 0 0 >/dev/null; t_eq 0 "$?"
+    t_eq "0" "$SETTINGS_USE_OLD"
+    _t_edit '.main.applicationTitle = "written in between"'
+    _settings_apply 0 0 >/dev/null; t_eq 0 "$?"
+    t_eq "0" "$SETTINGS_CHANGED"
+    t_eq "written in between" "$(jq -r '.main.applicationTitle' "$(_t_settings)")"
+}
+
+test_proxy_mode_only_sets_trust_proxy_and_url() {
+    fx_ours proxy; _t_no_apps
+    _settings_apply 1 0 > "$HOME/out"
+    t_contains "$(cat "$HOME/out")" "main.applicationUrl: \"\" → https://host.test$OMBI_BASE_PATH"
+    t_contains "$(cat "$HOME/out")" "network.trustProxy: false → true"; t_eq "2" "$(grep -c ' → ' "$HOME/out")"
+}
+
+test_standalone_mode_changes_nothing() {
+    fx_ours standalone; _t_no_apps
+    _t_edit '.main.applicationUrl="https://my.domain" | .network.trustProxy=true'
+    _settings_apply 0 0 >/dev/null; t_eq "0" "$SETTINGS_CHANGED"       # the user's own URL and proxy setting are not undone
+}
+
+test_invalid_settings_are_never_merged_into() {             # Review Focus 3
+    s_radarr
+    local bad
+    for bad in '[]' 'null' '' '{broken'; do
+        printf '%s' "$bad" > "$(_t_settings)"
+        _settings_apply 0 1 >/dev/null 2>&1; t_eq 1 "$?" "[$bad]"; t_eq "$bad" "$(cat "$(_t_settings)")"
+        _apply_base_settings 1 0 >/dev/null 2>&1; t_eq 1 "$?" "base [$bad]"; t_eq "$bad" "$(cat "$(_t_settings)")"
+    done
+    _t_no_leftovers
+}
+
+test_new_settings_file_gets_the_login_defaults() {
+    fx_ours proxy; _t_no_apps
+    rm "$(_t_settings)"
+    # The node that seerr.service starts is the one that creates the file
+    # shellcheck disable=SC2016 # $1 and CONFIG_DIRECTORY belong to the script being written
+    printf '%s\n' '#!/bin/sh' 'echo "{\"main\":{},\"network\":{}}" > "$CONFIG_DIRECTORY/settings.json"' > "$HOME/.fake/bin/node"
+    _apply_base_settings 1 1 >/dev/null; t_eq 0 "$?"
+    t_eq 'false|true|false|true' "$(jq -r '[.main.localLogin,.main.mediaServerLogin,.main.newPlexLogin,.network.trustProxy]|map(tostring)|join("|")' "$(_t_settings)")"
+    # An existing file keeps the login options chosen in Seerr
+    _t_edit '.main.localLogin = true'
+    _apply_base_settings 1 1 >/dev/null
+    t_eq "true" "$(jq -r '.main.localLogin' "$(_t_settings)")"
+}
+
+# The node that seerr.service starts, making an empty settings.json as Seerr does
+_t_node_makes_settings() {
+    # shellcheck disable=SC2016 # CONFIG_DIRECTORY belongs to the script being written
+    printf '%s\n' '#!/bin/sh' 'echo "{\"main\":{},\"network\":{}}" > "$CONFIG_DIRECTORY/settings.json"' > "$HOME/.fake/bin/node"
+}
+
+test_missing_settings_file_is_made_only_when_something_goes_in_it() {
+    fx_ours proxy; _t_no_apps; _t_node_makes_settings
+    rm "$(_t_settings)"
+    fake_unit seerr.service active enabled 4242 0
+    _settings_apply 0 0 >/dev/null; t_eq 0 "$?"; t_eq "0" "$SETTINGS_CHANGED"; t_nofile "$(_t_settings)"
+    _settings_apply 1 0 >/dev/null; t_eq 0 "$?"; t_eq "1" "$SETTINGS_CHANGED"
+    t_eq 'true|false' "$(jq -r '[.network.trustProxy,(.main|has("localLogin"))]|map(tostring)|join("|")' "$(_t_settings)")"
+    t_eq "stop start" "$(grep -oE '^systemctl --user (stop|start|restart) seerr' "$HOME/.fake/calls" | awk '{ print $3 }' | tr '\n' ' ' | sed 's/ $//')"
+    _t_no_leftovers
+}
+
+test_missing_settings_file_gets_login_defaults_and_links_with_the_apps() {
+    s_radarr; _t_node_makes_settings
+    rm "$(_t_settings)"
+    _settings_apply 0 1 > "$HOME/out"; t_eq 0 "$?"; t_eq "1" "$SETTINGS_CHANGED"
+    t_eq 'false|KEY1' "$(jq -r '[.main.localLogin,.radarr[0].apiKey]|map(tostring)|join("|")' "$(_t_settings)")"
+    t_contains "$(cat "$HOME/out")" "Radarr: added"
+}
+
+test_auto_config_restarts_seerr_only_for_a_change() {
+    s_radarr; fake_unit seerr.service active enabled 4242 0; fake_http /api/v1/status 200 '{}'
+    _apply_auto_config 0 1 > "$HOME/out"
+    t_contains "$(cat "$HOME/out")" "Seerr restarted"; t_eq "active" "$(systemctl --user is-active seerr)"
+    : > "$HOME/.fake/calls"
+    _apply_auto_config 0 1 > "$HOME/out"
+    t_contains "$(cat "$HOME/out")" "nothing to change"; t_not_called '^systemctl --user (stop|start|restart) seerr'
+}
+
+test_proxy_action_applies_the_proxy_settings() {
+    fx_ours proxy; _t_no_apps
+    fake_unit seerr.service active enabled 4242 0; fake_http /api/v1/status 200 '{}'
+    _proxy_setup 0 <<< "" > "$HOME/out" 2>&1
+    t_eq "true" "$(jq -r '.network.trustProxy' "$(_t_settings)")"
+    t_contains "$(cat "$HOME/out")" "network.trustProxy: false → true"
+}
+
+# --- The report -------------------------------------------------------------
+
+test_report_masks_secrets_and_names_missing_values() {
+    printf '%s' '{"a":{"apiKey":"12345678","Token":"abcdefghi","clientSecret":"","gone":1},"list":[{"tags":[]}]}' > "$HOME/old"
+    printf '%s' '{"a":{"apiKey":"87654321x","Token":"","clientSecret":"s","PASSWORD":"hunter2hunter2"},"list":[{"tags":[5]}]}' > "$HOME/new"
+    local out; out="$(_settings_diff_report "$HOME/old" "$HOME/new")"
+    t_contains "$out" 'a.apiKey: **** → ****321x'
+    t_contains "$out" 'a.Token: ****fghi → ""'
+    t_contains "$out" 'a.clientSecret: "" → ****'
+    t_contains "$out" 'a.PASSWORD: (not set) → ****ter2'
+    t_contains "$out" 'a.gone: 1 → (not set)'
+    t_contains "$out" 'list[0].tags[0]: (not set) → 5'
+    t_eq "6" "$(wc -l <<< "$out" | tr -d ' ')"
+    t_eq "nothing to change" "$(_settings_diff_report "$HOME/old" "$HOME/old")"
+}
+
+test_api_keys_are_not_printed_or_put_on_a_command_line() {
+    local key=0123456789abcdef0123456789abcdef
+    s_radarr; _t_radarr_xml "$key"
+    _settings_apply 0 1 > "$HOME/out" 2>&1
+    t_eq "$key" "$(jq -r '.radarr[0].apiKey' "$(_t_settings)")"
+    t_contains "$(cat "$HOME/out")" "radarr[0].apiKey: (not set) → ****cdef"
+    t_eq "" "$(grep -h "$key" "$HOME/out" "$HOME/.fake/calls" || true)"
+}
+
+# --- Tautulli ---------------------------------------------------------------
+
+LOCAL_TAUTULLI=http://127.0.0.1:8181/u/tautulli/api/v2
+OK_REPLY='{"response":{"result":"success"}}'
+
+put_tautulli() {
+    # shellcheck disable=SC2016 # $t is a jq variable
+    _t_edit --argjson t "$1" '.tautulli = $t'
+}
+
+test_tautulli_working_link_is_unchanged() {
+    s_tautulli
+    put_tautulli '{"hostname":"host.test","port":443,"useSsl":true,"urlBase":"/u/tautulli","apiKey":"TKEY","externalUrl":"https://x"}'
+    fake_http 'https://host.test:443/u/tautulli/api/v2' 200 "$OK_REPLY"
+    _settings_apply 0 1 >/dev/null; t_eq "0" "$SETTINGS_CHANGED"
+}
+
+test_tautulli_key_goes_to_curl_on_stdin_with_the_status_command() {
+    s_tautulli
+    fake_http "$LOCAL_TAUTULLI" 200 "$OK_REPLY"
+    curl() { cat >> "$HOME/sent"; _t_curl "$@"; }
+    _settings_apply 0 1 >/dev/null
+    t_contains "$(cat "$HOME/sent")" "apikey=TKEY&cmd=status"
+    t_not_called 'TKEY'
+    t_eq '127.0.0.1|8181|false|/u/tautulli|TKEY' "$(jq -r '.tautulli|[.hostname,.port,.useSsl,.urlBase,.apiKey]|map(tostring)|join("|")' "$(_t_settings)")"
+}
+
+test_tautulli_broken_link_is_repaired_only_when_the_local_one_answers() {
+    s_tautulli
+    put_tautulli '{"hostname":"host.test","port":443,"useSsl":true,"apiKey":"TKEY","externalUrl":"https://x"}'
+    fake_http "$LOCAL_TAUTULLI" 200 '{"response":{"result":"error"}}'
+    local before; before="$(_t_sum)"
+    _settings_apply 0 1 > "$HOME/out"
+    t_eq "$before" "$(_t_sum)"; t_contains "$(cat "$HOME/out")" "Tautulli: not answering, left unchanged"
+    fake_http "$LOCAL_TAUTULLI" 200 "$OK_REPLY"
+    _settings_apply 0 1 > "$HOME/out"
+    t_contains "$(cat "$HOME/out")" "Tautulli: connection repaired"
+    t_eq '127.0.0.1|8181|false|/u/tautulli|https://x' "$(jq -r '.tautulli|[.hostname,.port,.useSsl,.urlBase,.externalUrl]|map(tostring)|join("|")' "$(_t_settings)")"
+}
+
+test_tautulli_is_not_added_without_an_answer_or_over_another_server_or_shape() {
+    s_tautulli
+    local before; before="$(_t_sum)"
+    _settings_apply 0 1 > "$HOME/out"
+    t_eq "$before" "$(_t_sum)" "no answer"; t_contains "$(cat "$HOME/out")" "Tautulli: not answering"
+    fake_http "$LOCAL_TAUTULLI" 200 "$OK_REPLY"
+    put_tautulli '{"hostname":"other.host","port":8181,"apiKey":"OTHER"}'
+    before="$(_t_sum)"
+    _settings_apply 0 1 > "$HOME/out"
+    t_eq "$before" "$(_t_sum)" "another server"; t_contains "$(cat "$HOME/out")" "different Tautulli"
+    put_tautulli '[]'
+    before="$(_t_sum)"
+    _settings_apply 0 1 > "$HOME/out"
+    t_eq "$before" "$(_t_sum)" "a list"; t_contains "$(cat "$HOME/out")" "Tautulli: settings have an unknown shape, left unchanged"
+}

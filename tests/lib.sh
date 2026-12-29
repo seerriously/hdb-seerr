@@ -345,16 +345,21 @@ _t_pkill() {
     fake_ombi 0
 }
 
+# $1 = port  $2 = process name, - for a listener ss shows no process of  $3 = pid
 fake_listen() {
-    printf '%s %s\n' "$1" "$2" >> "$HOME/.fake/listen"
+    printf '%s %s %s\n' "$1" "$2" "${3:-1}" >> "$HOME/.fake/listen"
 }
 
 _t_ss() {
     _t_record "ss $*"
-    local port name
+    local port name pid
     [[ -f "$HOME/.fake/listen" ]] || return 0
-    while read -r port name; do
-        printf 'LISTEN 0 511 127.0.0.1:%s 0.0.0.0:* users:(("%s",pid=1,fd=3))\n' "$port" "$name"
+    while read -r port name pid; do
+        if [[ "$name" == "-" ]]; then
+            printf 'LISTEN 0 511 127.0.0.1:%s 0.0.0.0:*\n' "$port"
+        else
+            printf 'LISTEN 0 511 127.0.0.1:%s 0.0.0.0:* users:(("%s",pid=%s,fd=3))\n' "$port" "$name" "$pid"
+        fi
     done < "$HOME/.fake/listen"
 }
 

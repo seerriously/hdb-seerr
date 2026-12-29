@@ -106,12 +106,33 @@ test_env_conf_set_refuses_what_is_not_a_file() {
     _env_conf_set 2725 @keep; t_eq 1 "$?"
     t_eq "" "$(find "$HOME/seerr/env.conf" -mindepth 1)"
 }
+test_env_conf_set_refuses_a_line_ending_in_a_backslash() {
+    fx_base
+    local file="$HOME/seerr/env.conf" text before out
+    # The second line of each would swallow the line after it: kept, at the end of the file, a
+    # comment, one of the three keys, and one with a CRLF ending
+    for text in 'PORT=1\nOPTS=a \\\nB=2\n' 'PORT=1\nOPTS=a\\\n' 'PORT=1\n# old \\\nA=b\n' \
+        'A=b\nPORT=1\\\nB=2\n' 'PORT=1\nOPTS=a\\\r\n'; do
+        # shellcheck disable=SC2059 # the text is the format, for its \n and \r
+        printf "$text" > "$file"
+        before="$(cksum < "$file")"
+        out="$(_env_conf_set 2725 127.0.0.1)"; t_eq 1 "$?"
+        t_contains "$out" "Line 2 of $file"
+        t_eq "$before" "$(cksum < "$file")"
+        t_eq "$file" "$(echo "$file"*)"
+    done
+}
+test_env_conf_set_allows_a_backslash_inside_a_line() {
+    fx_base; printf '%s\n' 'PORT=1' 'A=b\c' 'D=e\ ' > "$HOME/seerr/env.conf"
+    _env_conf_set 2725 @keep; t_eq 0 "$?"
+    t_eq "$(printf '%s\n' 'PORT=2725' 'A=b\c' 'D=e\ ' "CONFIG_DIRECTORY=$HOME/.config/seerr")" "$(cat "$HOME/seerr/env.conf")"
+}
 test_service_keeps_other_env_lines_and_writes_the_unit() {
     fx_ours standalone; printf 'LOG_LEVEL=debug\n' >> "$HOME/seerr/env.conf"
     fake_http /api/v1/status 200 '{}'
     _service 12345 10.0.0.5 > /dev/null; t_eq 0 "$?"
     t_eq "debug" "$(_env_conf_get LOG_LEVEL)"; t_eq "10.0.0.5" "$(_env_conf_get HOST)"
-    t_contains "$(cat "$HOME/.config/systemd/user/seerr.service")" "ExecStart=node dist/index.js"
+    t_contains "$(cat "$HOME/.config/systemd/user/seerr.service")" "ExecStart=$HOME/.fake/bin/node dist/index.js"
 }
 test_write_seerr_unit_names_the_node_given() {
     fx_none; _write_seerr_unit /opt/node/bin/node; t_eq 0 "$?"
@@ -181,12 +202,44 @@ test_carry_over_keeps_a_standalone_host() {
     fx_base; echo 'HOST=10.0.0.5' >> "$HOME/seerr/env.conf"; _detect; _backup_create update full
     _adopt_legacy 0 /usr/bin/node; t_eq "10.0.0.5" "$(_env_conf_get HOST)"; t_eq "0" "$ADOPT_LISTEN_ALL"
 }
+test_carry_over_treats_an_empty_host_as_none() {
+    fx_base; _detect; _backup_create update full
+    local line
+    for line in 'HOST=' 'HOST=""' ' HOST =  '; do
+        printf 'PORT=2725\n%s\n' "$line" > "$HOME/seerr/env.conf"
+        rm -rf "$HOME/.config/seerr/settings.json" "$HOME/.config/seerr/db"    # as the backup found it
+        _adopt_legacy 0 /usr/bin/node > /dev/null; t_eq 0 "$?"; t_eq "1" "$ADOPT_LISTEN_ALL" "listen all for [$line]"
+    done
+}
 test_legacy_in_use_replaces_stale_home_data() {
     fx_base_after_proxy; sed -i '/^CONFIG_DIRECTORY=/d' "$HOME/seerr/env.conf"      # the old script was run again
     _detect; t_eq "legacy" "$DET_DATA_KIND"; _backup_create update full
     _adopt_legacy 0 /usr/bin/node; t_eq "carried" "$ADOPT_RESULT"
     t_same "$HOME/seerr/config/db/db.sqlite3" "$HOME/.config/seerr/db/db.sqlite3"
     t_file "$BACKUP_DIR/config-home/db/db.sqlite3"        # what was replaced is in the backup
+}
+test_replaced_home_data_is_reported() {
+    fx_base_after_proxy; sed -i '/^CONFIG_DIRECTORY=/d' "$HOME/seerr/env.conf"
+    _detect; _backup_create update full; _adopt_legacy 0 /usr/bin/node
+    _adopt_finish > "$HOME/out"; t_eq 0 "$?"
+    local out; out="$(< "$HOME/out")"
+    t_contains "$out" "in $HOME/.config/seerr that was not in use"
+    t_contains "$out" "$BACKUP_DIR"; t_contains "$out" "Restore Backup"
+    t_eq "" "$(_adopt_finish)"                              # said once
+}
+test_replaced_home_data_is_reported_when_the_rename_fails() {
+    fx_base_after_proxy; sed -i '/^CONFIG_DIRECTORY=/d' "$HOME/seerr/env.conf"
+    _detect; _backup_create update full; _adopt_legacy 0 /usr/bin/node
+    # shellcheck disable=SC2329 # called by seerr.sh
+    mv() { return 1; }
+    _adopt_finish > "$HOME/out"; t_eq 1 "$?"
+    t_contains "$(< "$HOME/out")" "in $HOME/.config/seerr that was not in use"
+    t_contains "$(< "$HOME/out")" "$BACKUP_DIR"
+}
+test_plain_base_install_reports_nothing() {
+    fx_base; _detect; _backup_create update full; _adopt_legacy 0 /usr/bin/node
+    t_eq "" "$(_adopt_finish)"
+    t_eq "1" "$(_app_count 'config.adopted-*')"
 }
 test_home_in_use_sets_legacy_aside() {
     fx_base_after_proxy; _detect; _backup_create proxy full; local before out
@@ -293,6 +346,38 @@ test_failed_copy_leaves_the_legacy_folder() {
     t_eq "PORT=2725" "$(cat "$HOME/seerr/env.conf")"
     t_eq "" "$(find "$HOME/.config/seerr" -name '*tmp*')"
 }
+test_failed_copy_leaves_the_home_data() {
+    fx_base_after_proxy; sed -i '/^CONFIG_DIRECTORY=/d' "$HOME/seerr/env.conf"
+    _detect; _backup_create update full
+    # shellcheck disable=SC2329 # called by seerr.sh
+    cp() { [[ "$2" != */db/db.sqlite3 ]] || return 1; command cp "$@"; }
+    _expect_refused                                         # both folders as before, no *.adopt-tmp
+}
+test_copy_that_differs_leaves_both_folders() {
+    fx_base_after_proxy; sed -i '/^CONFIG_DIRECTORY=/d' "$HOME/seerr/env.conf"
+    _detect; _backup_create update full
+    # shellcheck disable=SC2329 # called by seerr.sh
+    cmp() { [[ "$*" != *.adopt-tmp* ]] || return 1; command cmp "$@"; }
+    _expect_refused
+    t_contains "$(< "$HOME/out")" "Could not copy"
+}
+test_temporary_files_of_a_killed_run_are_not_used() {
+    fx_base; mkdir -p "$HOME/.config/seerr/db"
+    echo stale > "$HOME/.config/seerr/db/db.sqlite3-wal.adopt-tmp"    # the legacy data has no wal
+    _detect; _backup_create update full
+    _adopt_legacy 0 /usr/bin/node > /dev/null; t_eq 0 "$?"
+    t_nofile "$HOME/.config/seerr/db/db.sqlite3-wal"
+    t_eq "" "$(find "$HOME/.config/seerr" -name '*tmp*')"
+}
+test_failed_unit_write_stops_the_adoption() {
+    fx_base; _detect; _backup_create update full
+    local before; before="$(_data_files | grep '^seerr/config/')"
+    # shellcheck disable=SC2329 # called by seerr.sh
+    _write_seerr_unit() { return 1; }
+    _adopt_legacy 0 /usr/bin/node > /dev/null; t_eq 1 "$?"
+    t_eq "$before" "$(_data_files | grep '^seerr/config/')"
+    t_eq "none" "$ADOPT_RESULT"; t_eq "" "$ADOPT_RENAME_TO"; t_eq "0" "$ADOPT_LISTEN_ALL"
+}
 test_failed_env_conf_write_stops_the_adoption() {
     fx_base; _detect; _backup_create update full
     # shellcheck disable=SC2329 # called by seerr.sh
@@ -343,4 +428,78 @@ test_finishing_twice_renames_once() {
     fx_base; _detect; _backup_create update full; _adopt_legacy 0 /usr/bin/node
     _adopt_finish; _adopt_finish; t_eq 0 "$?"
     t_eq "1" "$(_app_count 'config.adopted-*')"
+}
+
+# --- Finishing after an update has moved the app folder ------------------------
+
+# What an update does to the app folder: the old one, data and all, becomes ~/seerr.previous
+_new_build() {
+    mv "$HOME/seerr" "$HOME/seerr.previous"
+    mkdir -p "$HOME/seerr/config"
+    cp "$HOME/seerr.previous/env.conf" "$HOME/seerr/env.conf"
+}
+
+test_finish_renames_the_old_data_from_the_folder_named() {
+    fx_base; _detect; _backup_create update full; _adopt_legacy 0 /usr/bin/node
+    _new_build
+    local before to; before="$(cksum < "$HOME/seerr.previous/config/db/db.sqlite3")"
+    _adopt_finish "$HOME/seerr.previous/config"; t_eq 0 "$?"
+    t_eq "1" "$(_app_count 'config.adopted-*')"
+    to="$(find "$HOME/seerr" -maxdepth 1 -name 'config.adopted-*')"
+    t_eq "$before" "$(cksum < "$to/db/db.sqlite3")"; t_file "$to/settings.json"
+    t_nofile "$HOME/seerr.previous/config"
+    t_eq "2" "$(find "$HOME/seerr/config/db" "$HOME/seerr/config/logs" -maxdepth 0 -type d | wc -l | tr -d ' ')"
+    t_eq "" "$(find "$HOME/seerr/config" -type f)"
+    _detect; t_eq "home" "$DET_DATA_KIND"; t_eq "0" "$DET_LEGACY_HAS_DATA"
+}
+test_finish_names_where_set_aside_data_ended_up() {
+    fx_base_after_proxy; _detect; _backup_create proxy full; _adopt_legacy 1 /usr/bin/node
+    _new_build
+    _adopt_finish "$HOME/seerr.previous/config" > "$HOME/out"; t_eq 0 "$?"
+    local out to; out="$(< "$HOME/out")"
+    to="$(find "$HOME/seerr" -maxdepth 1 -name 'config.unused-*')"
+    t_file "$to/db/db.sqlite3"
+    t_contains "$out" "$to"; t_contains "$out" "$BACKUP_DIR"; t_contains "$out" "Restore Backup"
+    [[ "$out" != *seerr.previous* ]] || _t_die "the old data is no longer there: [$out]"
+}
+test_finish_with_a_named_folder_without_data_renames_nothing() {
+    fx_base_after_proxy; _detect; _backup_create proxy full
+    local before source out; before="$(_data_files)"
+    mkdir -p "$HOME/empty/db" "$HOME/empty/logs"
+    for source in "$HOME/no-such-folder" "$HOME/empty"; do
+        _adopt_legacy 1 /usr/bin/node
+        _adopt_finish "$source" > "$HOME/out"; t_eq 0 "$?"
+        out="$(< "$HOME/out")"
+        t_contains "$out" "not in use"; t_contains "$out" "$BACKUP_DIR"; t_contains "$out" "Restore Backup"
+        [[ "$out" != *config.unused-* && "$out" != *"$source"* ]] || _t_die "only the backup holds it: [$out]"
+        t_eq "0" "$(_app_count 'config.unused-*')"
+        t_eq "$before" "$(_data_files)"
+        t_eq "" "$ADOPT_RENAME_TO"
+    done
+    [[ -d "$HOME/empty/db" ]] || _t_die "the folder named was moved"
+}
+test_finish_reports_replaced_data_without_a_folder_to_rename() {
+    fx_base_after_proxy; sed -i '/^CONFIG_DIRECTORY=/d' "$HOME/seerr/env.conf"
+    _detect; _backup_create update full; _adopt_legacy 0 /usr/bin/node
+    _adopt_finish "$HOME/no-such-folder" > "$HOME/out"; t_eq 0 "$?"
+    t_contains "$(< "$HOME/out")" "in $HOME/.config/seerr that was not in use"
+    t_contains "$(< "$HOME/out")" "$BACKUP_DIR"
+    t_eq "0" "$(_app_count 'config.adopted-*')"
+}
+test_finish_leaves_data_that_turns_up_in_the_app_folder() {
+    fx_base; _detect; _backup_create update full; _adopt_legacy 0 /usr/bin/node
+    _new_build
+    mkdir -p "$HOME/seerr/config/db"; echo NEW > "$HOME/seerr/config/db/db.sqlite3"
+    _adopt_finish "$HOME/seerr.previous/config" > "$HOME/out"; t_eq 1 "$?"
+    t_eq "NEW" "$(cat "$HOME/seerr/config/db/db.sqlite3")"
+    t_contains "$(< "$HOME/out")" "settings or a database in $HOME/seerr/config"
+    t_eq "1" "$(_app_count 'config.adopted-*')"
+}
+test_finish_leaves_a_named_folder_it_cannot_read() {
+    fx_base; _detect; _backup_create update full; _adopt_legacy 0 /usr/bin/node
+    # shellcheck disable=SC2329 # called by seerr.sh
+    _data_state() { return 2; }
+    _adopt_finish "$HOME/seerr/config" > /dev/null; t_eq 1 "$?"
+    t_eq "0" "$(_app_count 'config.adopted-*')"
+    t_file "$HOME/seerr/config/db/db.sqlite3"
 }

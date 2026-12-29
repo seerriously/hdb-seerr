@@ -1,0 +1,570 @@
+#!/bin/bash
+# Node, pnpm and sqlite3 follow what the Seerr release being installed asks for.
+
+# The LTS listing as nvm prints it
+s_listing() {
+    printf '   v20.20.2   (Latest LTS: Iron)\n   v22.23.0   (LTS: Jod)\n   v22.24.0   (Latest LTS: Jod)\n   v24.24.0   (Latest LTS: Krypton)\n   v26.15.1   (Latest LTS: Lithium)\n'
+}
+
+s_lts() {
+    # shellcheck disable=SC2329 # called by seerr.sh
+    nvm() { case "$1 ${2:-}" in "ls-remote --lts") s_listing ;; esac; }
+}
+
+# The same listing, with the other nvm commands _deps uses recorded and answered
+s_nvm() {
+    # shellcheck disable=SC2329 # called by seerr.sh
+    nvm() {
+        _t_record "nvm $*"
+        case "$1" in
+            ls-remote) s_listing ;;
+            which) printf '%s\n' "$HOME/.fake/bin/node" ;;
+        esac
+    }
+    mkdir -p "$HOME/.nvm"
+    printf ':\n' > "$HOME/.nvm/nvm.sh"
+}
+
+# The archive of the release as its folder is now
+s_pack() {
+    # tar reads "C:/..." after -f as a remote host, so write through the shell
+    tar -czf - -C "$HOME/src" seerr-3.5.2 > "$HOME/rel.tgz"
+}
+
+# A downloaded release whose package.json is $1
+s_release() {
+    mkdir -p "$HOME/src/seerr-3.5.2"
+    printf '%s\n' "$1" > "$HOME/src/seerr-3.5.2/package.json"
+    printf '// new release\n' > "$HOME/src/seerr-3.5.2/new-release"
+    printf 'export default {\n  experimental: {\n    scrollRestoration: true,\n  },\n};\n' \
+        > "$HOME/src/seerr-3.5.2/next.config.mjs"
+    s_pack
+    # shellcheck disable=SC2034 # read by seerr.sh
+    LATEST_RELEASE_TAG=v3.5.2
+    # shellcheck disable=SC2329 # called by seerr.sh
+    curl() {
+        local a o="" p=""
+        for a in "$@"; do
+            [[ "$p" == "-o" ]] && o="$a"
+            p="$a"
+        done
+        cp "$HOME/rel.tgz" "$o"
+    }
+}
+
+test_semver_satisfies() {
+    local v r want
+    while IFS='/' read -r v r want; do
+        _semver_satisfies "$v" "$r"; t_eq "$want" "$?" "$v vs $r"
+    done <<'EOF'
+v22.24.0/^22.19.0/0
+v22.18.9/^22.19.0/1
+v23.0.0/^22.19.0/1
+v24.24.0/^22.19.0 || ^24.22.1/0
+v24.22.0/^22.19.0 || ^24.22.1/1
+v26.15.1/^22.19.0 || ^24.22.1/1
+v22.24.0/>=22.0/0
+v20.20.2/>=22.0/1
+v22.24.0/>=22 <25/0
+v25.0.0/>=22 <25/1
+v22.24.0/22.x/0
+v22.24.0/~22.24.0/0
+v22.25.0/~22.24.0/1
+v22.24.0/latest/2
+EOF
+}
+
+test_semver_operators_wildcards_and_unreadable_ranges() {
+    local v r want
+    while IFS='/' read -r v r want; do
+        _semver_satisfies "$v" "$r"; t_eq "$want" "$?" "$v vs [$r]"
+    done <<'EOF'
+22.24.0/*/0
+v22.24.0/x/0
+v22.24.0/22/0
+v22.24.0/22.24/0
+v22.24.0/=22.24.0/0
+v22.24.1/22.24.0/1
+v22.24.0/22.*/0
+v23.0.0/22.x.x/1
+v22.0.0/>22/1
+v23.0.0/>22/0
+v22.24.0/>22.23/0
+v22.24.9/>22.24/1
+v22.24.0/>22.24.0/1
+v22.24.0/<=22/0
+v23.0.0/<=22/1
+v22.24.0/<22.24.0/1
+v22.23.9/<22.24/0
+v22.24.0/~22/0
+v22.24.0/^22/0
+v22.24.0/>= 22.19.0 < 23/0
+v22.24.0/>=v22.19.0/0
+v22.24.0/  ^20 || ^22  /0
+v22.08.0/^22.8.0/0
+v0.2.5/^0.2.3/0
+v0.3.0/^0.2.3/1
+v0.0.4/^0.0.3/1
+v22.0.0-rc.1/>=20/1
+v22.0.0-rc.1/*/1
+garbage/>=20/1
+v22.24.0//2
+v22.24.0/^22 ||/2
+v22.24.0/|| ^22/2
+v22.24.0/18 - 22/2
+v22.24.0/>=/2
+v22.24.0/^22.19.0 || latest/2
+v22.24.0/>=22.0.0-0/2
+v22.24.0/22.24.0.1/2
+EOF
+}
+
+test_semver_refuses_a_number_after_a_wildcard() {
+    local v r want
+    while IFS='/' read -r v r want; do
+        _semver_satisfies "$v" "$r"; t_eq "$want" "$?" "$v vs [$r]"
+    done <<'EOF'
+v2.1.22/2.x.22/2
+v0.1.0/=0.*.0/2
+v22.24.0/x.24/2
+v22.24.0/*.*.0/2
+v22.24.0/x.24.0/2
+v22.24.0/^22.x.0/2
+v22.24.0/~22.*.0/2
+v22.24.0/>=22.x.1/2
+v22.24.0/^22 || 22.x.1/2
+v22.24.0/22.x.x/0
+v22.24.0/22.*.*/0
+v22.24.0/x.x.x/0
+EOF
+}
+
+test_pick_newest_lts_in_range() {
+    s_lts
+    t_eq "v22.24.0" "$(_node_pick_version '^22.19.0')"
+    t_eq "v24.24.0" "$(_node_pick_version '^22.19.0 || ^24.22.1')"
+    _node_pick_version '^30.0.0' >/dev/null; t_eq 1 "$?"
+}
+
+test_pick_fails_quietly_without_a_listing_or_a_readable_range() {
+    local out
+    s_lts
+    out="$(_node_pick_version 'latest')"; t_eq 1 "$?"; t_eq "" "$out"
+    # shellcheck disable=SC2329 # called by seerr.sh
+    nvm() { return 0; }
+    out="$(_node_pick_version '*')"; t_eq 2 "$?"; t_eq "" "$out"
+    # shellcheck disable=SC2329 # called by seerr.sh
+    nvm() { printf '            N/A\n'; }
+    out="$(_node_pick_version '*')"; t_eq 2 "$?"; t_eq "" "$out"
+    # shellcheck disable=SC2329 # called by seerr.sh
+    nvm() { printf 'v22.24.0\n'; return 3; }
+    out="$(_node_pick_version '*')"; t_eq 2 "$?"; t_eq "" "$out"
+}
+
+# nvm is not written for "set -u". As in v0.40.3, listing reads an unset variable in a subshell of
+# its own and answers N/A, and the other commands read one in the calling shell, which ends it.
+s_nvm_unset() {
+    s_nvm
+    # shellcheck disable=SC2329 # called by seerr.sh
+    nvm() {
+        local PATTERN
+        _t_record "nvm $*"
+        case "$1" in
+            ls-remote)
+                (printf '%s' "${PATTERN}"; s_listing) || { printf '            N/A\n'; return 3; }
+                ;;
+            which) printf '%s%s\n' "${PATTERN}" "$HOME/.fake/bin/node" ;;
+            *) : "${PATTERN}" ;;
+        esac
+    }
+}
+
+test_pick_reads_the_list_under_nvms_own_rules() {
+    s_nvm_unset
+    t_eq "v22.24.0" "$(_node_pick_version '^22.19.0')"
+    [[ $- == *u* ]] || _t_die "set -u was left off"
+}
+
+test_deps_runs_every_nvm_command_under_nvms_own_rules() {
+    fx_ours standalone; s_nvm_unset; REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
+    # not in a subshell, so that what _deps leaves behind can be seen
+    _deps > /dev/null; t_eq 0 "$?"
+    [[ $- == *u* ]] || _t_die "set -u was left off"
+    t_eq "v22.24.0" "$SEERR_NODE_VERSION"
+    t_eq "$HOME/.fake/bin/node" "$SEERR_NODE_BIN"
+}
+
+test_deps_says_which_nvm_step_failed() {
+    fx_ours standalone; s_nvm; REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
+    local step out
+    for step in 'install/failed to install' 'use/Failed to activate' 'which/did not say where'; do
+        FAILING="${step%%/*}"
+        # shellcheck disable=SC2329 # called by seerr.sh
+        nvm() {
+            [[ "$1" != "$FAILING" ]] || return 1
+            case "$1" in
+                ls-remote) s_listing ;;
+                which) printf '%s\n' "$HOME/.fake/bin/node" ;;
+            esac
+        }
+        out="$( (_deps) 2>&1 )"; t_eq 1 "$?" "$FAILING"
+        t_contains "$out" "${step#*/}"
+    done
+    t_not_called '^npm '
+}
+
+test_deps_says_when_the_list_of_node_versions_cannot_be_read() {
+    fx_ours standalone; s_nvm; REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
+    local answer out
+    for answer in fails empty; do
+        ANSWER="$answer"
+        # shellcheck disable=SC2329 # called by seerr.sh
+        nvm() {
+            _t_record "nvm $*"
+            printf 'nvm: could not reach the mirror (%s)\n' "$ANSWER" >&2
+            [[ "$ANSWER" == empty ]] || { printf '            N/A\n'; return 3; }
+        }
+        out="$( (_deps) 2>&1 )"; t_eq 1 "$?" "$answer"
+        t_contains "$out" "Could not read the list of Node versions"
+        # shellcheck disable=SC2154 # set by seerr.sh
+        t_contains "$out" "$log"
+        [[ "$out" != *"no Node LTS version matches"* ]] || _t_die "reported as a mismatch: $out"
+        t_contains "$(cat "$log")" "could not reach the mirror ($answer)"
+    done
+    t_not_called '^nvm (install|alias|uninstall)'
+}
+
+test_deps_stops_before_any_change_when_no_node_fits() {
+    fx_ours standalone; s_nvm; REL_NODE_RANGE='^30.0.0'; REL_PNPM_VERSION=10.24.0; local before out
+    before="$(cksum < "$HOME/seerr/env.conf")"
+    out="$( (_deps) 2>&1 )"; t_eq 1 "$?"; t_contains "$out" "no Node LTS version matches"
+    [[ "$out" != *"Could not read the list"* ]] || _t_die "reported as an unreadable list: $out"
+    t_eq "$before" "$(cksum < "$HOME/seerr/env.conf")"; t_not_called '^nvm (install|alias|uninstall)'
+}
+
+test_deps_installs_the_node_and_pnpm_the_release_names() {
+    fx_ours standalone; s_nvm; REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
+    # shellcheck disable=SC2329 # called by seerr.sh
+    pnpm() { _t_record "pnpm $*"; printf '10.1.0\n'; }
+    _deps > /dev/null; t_eq 0 "$?"
+    t_eq "v22.24.0" "$SEERR_NODE_VERSION"
+    t_eq "$HOME/.fake/bin/node" "$SEERR_NODE_BIN"
+    t_called '^nvm install -b v22\.24\.0$'
+    t_called '^nvm use v22\.24\.0$'
+    t_called '^nvm which v22\.24\.0$'
+    t_called '^npm install -g --force pnpm@10\.24\.0$'
+    t_not_called '^nvm (alias|uninstall)'
+}
+
+test_deps_keeps_a_pnpm_that_already_matches() {
+    fx_ours standalone; s_nvm; REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
+    # shellcheck disable=SC2329 # called by seerr.sh
+    pnpm() { _t_record "pnpm $*"; printf '10.24.0\n'; }
+    _deps > /dev/null; t_eq 0 "$?"
+    t_not_called '^npm '
+}
+
+test_deps_refuses_a_node_outside_the_range() {
+    fx_ours standalone; s_nvm; REL_NODE_RANGE='^24.22.1'; REL_PNPM_VERSION=10.24.0; local out
+    # the node fake still answers v22.24.0 after nvm use
+    out="$( (_deps) 2>&1 )"; t_eq 1 "$?"; t_contains "$out" "v22.24.0"
+    t_not_called '^npm '
+}
+
+# A source build of Node would take longer and more CPUs than the shared host allows
+test_deps_installs_node_from_a_binary_only() {
+    fx_ours standalone; s_nvm; REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
+    # shellcheck disable=SC2329 # called by seerr.sh
+    nvm() {
+        _t_record "nvm $*"
+        case "$1" in
+            ls-remote) s_listing ;;
+            install) [[ "${2:-}" == "-b" && "${3:-}" == "v22.24.0" ]] ;;
+            which) printf '%s\n' "$HOME/.fake/bin/node" ;;
+        esac
+    }
+    _deps > /dev/null; t_eq 0 "$?"
+    t_called '^nvm install -b v22\.24\.0$'
+}
+
+# nvm v0.40.3 with -b, when the binary cannot be downloaded: "install" says what INSTALL_SAYS holds
+# and ends with INSTALL_STATUS, which can be 0, and the version is not there afterwards
+s_nvm_download_fails() {
+    s_nvm
+    # shellcheck disable=SC2329 # called by seerr.sh
+    nvm() {
+        _t_record "nvm $*"
+        case "$1" in
+            ls-remote) s_listing ;;
+            install)
+                [[ -z "$INSTALL_SAYS" ]] || printf '%s\n' "$INSTALL_SAYS" >&2
+                return "$INSTALL_STATUS"
+                ;;
+            use | which) printf 'N/A: version "%s" is not yet installed.\n' "$2" >&2; return 3 ;;
+        esac
+    }
+}
+
+test_deps_says_that_the_node_download_failed() {
+    fx_ours standalone; s_nvm_download_fails; REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
+    local out
+    INSTALL_SAYS='Binary download failed. Download from source aborted.'
+    for INSTALL_STATUS in 0 3; do
+        out="$( (_deps) 2>&1 )"; t_eq 1 "$?" "install status $INSTALL_STATUS"
+        t_contains "$out" "Node v22.24.0 download failed"
+        # shellcheck disable=SC2154 # set by seerr.sh
+        t_contains "$out" "see $log"
+        t_contains "$out" "Nothing was changed."
+        t_contains "$(cat "$log")" "$INSTALL_SAYS"
+    done
+    t_not_called '^npm '
+}
+
+test_deps_does_not_send_the_user_to_a_log_nvm_left_empty() {
+    fx_ours standalone; s_nvm_download_fails; REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
+    local out
+    # the log already holds what ran earlier
+    printf 'an earlier step\n' > "$log"
+    INSTALL_SAYS="" INSTALL_STATUS=3
+    out="$( (_deps) 2>&1 )"; t_eq 1 "$?"
+    t_contains "$out" "Node v22.24.0 download failed: the download server could not be reached"
+    t_contains "$out" "Nothing was changed."
+    [[ "$out" != *"$log"* ]] || _t_die "sent to a log with nothing about it: $out"
+
+    printf 'an earlier step\n' > "$log"
+    # shellcheck disable=SC2329 # called by seerr.sh
+    nvm() { printf '            N/A\n'; return 3; }
+    out="$( (_deps) 2>&1 )"; t_eq 1 "$?"
+    t_contains "$out" "Could not read the list of Node versions: the download server could not be reached"
+    [[ "$out" != *"$log"* ]] || _t_die "sent to a log with nothing about it: $out"
+}
+
+test_release_fetch_reads_engines_and_pnpm() {
+    s_release '{"engines":{"node":"^22.19.0"},"packageManager":"pnpm@10.24.0+sha512.abc"}'
+    fx_ours standalone
+    _release_fetch > /dev/null
+    t_eq "^22.19.0" "$REL_NODE_RANGE"; t_eq "10.24.0" "$REL_PNPM_VERSION"; t_eq "v3.5.2" "$REL_TAG"
+    t_nofile "$HOME/seerr/new-release"
+    t_nofile "$HOME/seerr.previous"
+    t_not_called '^systemctl'
+}
+
+test_release_fetch_refuses_a_release_that_does_not_say_what_it_needs() {
+    local pkg out
+    for pkg in '{"packageManager":"pnpm@10.24.0"}' \
+        '{"engines":{"node":"^22.19.0"}}' \
+        '{"engines":{"node":"^22.19.0"},"packageManager":"yarn@4.0.0"}' \
+        'not json'; do
+        s_release "$pkg"
+        out="$( (_release_fetch) 2>&1 )"; t_eq 1 "$?" "$pkg"
+        t_contains "$out" "does not say"
+    done
+}
+
+test_release_fetch_stops_without_a_temporary_file() {
+    s_release '{"engines":{"node":"^22.19.0"},"packageManager":"pnpm@10.24.0"}'
+    fx_ours standalone
+    local out
+    # shellcheck disable=SC2329 # called by seerr.sh
+    mktemp() { return 1; }
+    out="$( (_release_fetch) 2>&1 )"; t_eq 1 "$?"
+    t_contains "$out" "temporary file"
+    t_not_called '^curl .*\.tar\.gz'
+}
+
+# A base install, its data inside the app folder, about to be replaced by the downloaded release.
+# $1, when given, is the release's next.config.mjs; "none" leaves the release without one.
+s_build() {
+    s_release '{"engines":{"node":"^22.19.0"},"packageManager":"pnpm@10.24.0"}'
+    case "${1:-}" in
+        "") ;;
+        none) rm -f "$HOME/src/seerr-3.5.2/next.config.mjs"; s_pack ;;
+        *) printf '%s\n' "$1" > "$HOME/src/seerr-3.5.2/next.config.mjs"; s_pack ;;
+    esac
+    fx_base
+    SEERR_NODE_BIN="$HOME/.fake/bin/node"
+    _release_fetch > /dev/null
+}
+
+# Every file and folder below $1, with what the files hold
+t_tree() {
+    (cd "$1" && find . | sort && find . -type f -exec cksum {} + | sort)
+}
+
+# A build that failed leaves the old install whole and does not look finished
+t_old_install_kept() {
+    t_eq "$1" "$(t_tree "$HOME/seerr.previous")" "the old install changed"
+    t_nofile "$HOME/seerr/committag.json"
+}
+
+test_build_refuses_while_an_older_copy_cannot_be_removed() {
+    s_build
+    mkdir -p "$HOME/seerr.previous/stuck"
+    : > "$HOME/seerr.previous/stuck/file"
+    local before out status
+    before="$(t_tree "$HOME/seerr")"
+    # rm reports the failure, or says nothing and the folder is still there
+    for status in 1 0; do
+        RM_STATUS="$status"
+        # shellcheck disable=SC2329 # called by seerr.sh
+        rm() { [[ "${!#}" != "$HOME/seerr.previous" ]] || return "$RM_STATUS"; command rm "$@"; }
+        out="$( (_seerr_build) 2>&1 )"; t_eq 1 "$?" "rm status $status"
+        t_contains "$out" "Could not remove $HOME/seerr.previous"
+        t_eq "$before" "$(t_tree "$HOME/seerr")" "the install changed"
+        t_nofile "$HOME/seerr.previous/seerr"
+    done
+    t_not_called '^pnpm '
+}
+
+test_build_never_moves_the_install_inside_a_leftover_folder() {
+    s_build
+    local before out
+    before="$(t_tree "$HOME/seerr")"
+    # a folder turns up between the removal and the move
+    # shellcheck disable=SC2329 # called by seerr.sh
+    mv() {
+        mkdir -p "$HOME/seerr.previous/leftover"
+        : > "$HOME/seerr.previous/leftover/file"
+        command mv "$@"
+    }
+    out="$( (_seerr_build) 2>&1 )"; t_eq 1 "$?"
+    t_contains "$out" "Could not move the existing install aside"
+    t_eq "$before" "$(t_tree "$HOME/seerr")" "the install changed"
+    t_nofile "$HOME/seerr.previous/seerr"
+}
+
+test_build_limits_the_cpus_of_the_build() {
+    s_build
+    _seerr_build > /dev/null; t_eq 0 "$?"
+    t_contains "$(cat "$HOME/seerr/next.config.mjs")" "cpus: 6,"
+    t_file "$HOME/seerr/committag.json"
+}
+
+t_refuses_to_build_unlimited() {
+    local before out
+    before="$(t_tree "$HOME/seerr")"
+    out="$( (_seerr_build) 2>&1 )"; t_eq 1 "$?"
+    t_contains "$out" "build configuration is not one this script can limit"
+    t_not_called '^pnpm .* build$'
+    t_old_install_kept "$before"
+}
+
+test_build_refuses_a_release_without_the_known_configuration_file() {
+    s_build none
+    t_refuses_to_build_unlimited
+}
+
+test_build_refuses_a_configuration_the_limit_cannot_go_into() {
+    s_build 'export default { reactStrictMode: true };'
+    t_refuses_to_build_unlimited
+}
+
+# $1 = what the failure must say
+t_build_fails_and_keeps_the_old_install() {
+    local before out
+    before="$(t_tree "$HOME/seerr")"
+    out="$( (_seerr_build) 2>&1 )"; t_eq 1 "$?"
+    t_contains "$out" "$1"
+    t_file "$HOME/seerr.previous/config/settings.json"
+    t_file "$HOME/seerr.previous/config/db/db.sqlite3"
+    t_old_install_kept "$before"
+}
+
+test_build_that_cannot_extract_keeps_the_old_install() {
+    s_build
+    printf 'not an archive\n' > "$TMP_TARBALL"
+    t_build_fails_and_keeps_the_old_install "Extraction failed"
+}
+
+test_build_whose_pnpm_install_fails_keeps_the_old_install() {
+    s_build
+    # shellcheck disable=SC2329 # called by seerr.sh
+    pnpm() { _t_record "pnpm $*"; [[ "$*" != *" install "* ]]; }
+    t_build_fails_and_keeps_the_old_install "Failed to install dependencies"
+}
+
+test_build_without_a_working_sqlite_keeps_the_old_install() {
+    s_build
+    printf '#!/bin/sh\nexit 1\n' > "$HOME/.fake/bin/node"
+    t_build_fails_and_keeps_the_old_install "sqlite3 could not be loaded or rebuilt"
+}
+
+test_build_whose_pnpm_build_fails_keeps_the_old_install() {
+    s_build
+    # shellcheck disable=SC2329 # called by seerr.sh
+    pnpm() { _t_record "pnpm $*"; [[ "${!#}" != build ]]; }
+    t_build_fails_and_keeps_the_old_install "Failed to build Seerr"
+}
+
+test_build_that_cannot_record_its_version_is_a_failed_build() {
+    s_build
+    local before how
+    before="$(t_tree "$HOME/seerr")"
+    # jq fails or succeeds, having written nothing, part of the file, or something that is not JSON
+    for how in '1/' '0/' '1/{"commitTag":' '0/{"commitTag":'; do
+        JQ_STATUS="${how%%/*}" JQ_TEXT="${how#*/}"
+        # shellcheck disable=SC2329 # called by seerr.sh
+        jq() {
+            if [[ "${1:-}" == "-n" ]]; then
+                printf '%s' "$JQ_TEXT"
+                return "$JQ_STATUS"
+            fi
+            command jq "$@"
+        }
+        # the old install is put back between the attempts
+        if [[ -e "$HOME/seerr.previous" ]]; then
+            rm -rf "$HOME/seerr"
+            mv "$HOME/seerr.previous" "$HOME/seerr"
+            _release_fetch > /dev/null
+        fi
+        out="$( (_seerr_build) 2>&1 )"; t_eq 1 "$?" "jq $how"
+        t_contains "$out" "Could not record"
+        t_old_install_kept "$before"
+    done
+}
+
+test_build_keeps_the_previous_install_and_leaves_services_alone() {
+    s_release '{"engines":{"node":"^22.19.0"},"packageManager":"pnpm@10.24.0"}'
+    fx_ours standalone
+    SEERR_NODE_BIN="$HOME/.fake/bin/node"
+    _release_fetch > /dev/null
+    _seerr_build > /dev/null; t_eq 0 "$?"
+    t_file "$HOME/seerr/new-release"
+    t_eq "v3.5.2" "$(command jq -r .commitTag < "$HOME/seerr/committag.json" | tr -d '\r')"
+    t_file "$HOME/seerr.previous/dist/index.js"
+    t_eq "" "$SEERR_BACKUP_DIR"
+    t_eq "0 0 0" "$SEERR_WAS_ACTIVE $PROXY_WAS_ACTIVE $RESTART_SEERR_ON_EXIT"
+    t_called '^pnpm --dir .*/seerr install --frozen-lockfile'
+    t_called '^pnpm --dir .*/seerr build'
+    t_not_called '^systemctl'
+}
+
+test_sqlite_is_rebuilt_only_when_it_does_not_load() {
+    fx_ours standalone; SEERR_NODE_BIN="$HOME/node"; printf '#!/bin/sh\nexit 0\n' > "$HOME/node"; chmod +x "$HOME/node"
+    _sqlite_ensure; t_eq 0 "$?"; t_not_called 'rebuild sqlite3'
+    printf '#!/bin/sh\n[ -f "%s/.fake/sqlite-built" ]\n' "$HOME" > "$HOME/node"
+    # shellcheck disable=SC2329 # called by seerr.sh
+    pnpm() { echo "pnpm $*" >> "$HOME/.fake/calls"; [[ "$*" == *"rebuild sqlite3"* ]] && touch "$HOME/.fake/sqlite-built"; return 0; }
+    _sqlite_ensure; t_eq 0 "$?"; t_called 'rebuild sqlite3'
+}
+
+test_sqlite_still_failing_reports_failure() {
+    fx_ours standalone; SEERR_NODE_BIN="$HOME/node"; printf '#!/bin/sh\nexit 1\n' > "$HOME/node"; chmod +x "$HOME/node"
+    _sqlite_ensure; t_eq 1 "$?"
+}
+
+test_service_runs_the_node_chosen_for_the_release() {
+    fx_ours standalone; fake_http /api/v1/status 200 '{}'
+    SEERR_NODE_BIN=/opt/node-new/bin/node
+    _service 12345 10.0.0.5 > /dev/null; t_eq 0 "$?"
+    t_contains "$(cat "$HOME/.config/systemd/user/seerr.service")" "ExecStart=/opt/node-new/bin/node dist/index.js"
+}
+
+test_chk_node_compares_the_service_node_with_the_release() {
+    fx_ours standalone; _detect
+    # shellcheck disable=SC2034 # read by seerr.sh
+    CHK_MODE=0
+    _chk_reset; _chk_node; t_eq "pass" "$(_chk_state node)"
+    printf '#!/bin/sh\necho v26.15.1\n' > "$HOME/.fake/bin/node"
+    _chk_reset; _chk_node; t_eq "problem" "$(_chk_state node)"; t_eq 'run "Reinstall / Update"' "${CHK_FIX[0]}"
+}

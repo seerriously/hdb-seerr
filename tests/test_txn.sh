@@ -10,11 +10,53 @@ _fake_process() {
 }
 
 test_lock_refuses_a_second_copy() {
-    _lock_acquire; t_eq 0 "$?"; t_eq "$$" "$(cat "$LOCK_FILE")"
-    # shellcheck disable=SC2329 # a fake, called by seerr.sh
-    _pid_is_this_script() { return 0; }
+    _fake_process "bash ./seerr.sh"
+    mkdir -p "$BACKUP_ROOT"; echo 4321 > "$LOCK_FILE"
+    _lock_acquire > /dev/null; t_eq 1 "$?"; t_eq 0 "$LOCK_HELD"
+}
+
+test_lock_holding_our_own_pid_is_ours() {
+    _fake_process "bash ./seerr.sh"
+    mkdir -p "$BACKUP_ROOT"; echo "$$" > "$LOCK_FILE"
     LOCK_HELD=0
-    _lock_acquire; t_eq 1 "$?"; t_eq 0 "$LOCK_HELD"
+    _lock_acquire; t_eq 0 "$?"; t_eq 1 "$LOCK_HELD"; t_eq "$$" "$(cat "$LOCK_FILE")"
+}
+
+# The lock appears with the pid already in it: it is linked into place, never created empty
+test_lock_appears_with_its_pid_and_leaves_no_temporary_file() {
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    ln() { _t_record "ln"; t_eq "$$" "$(cat "${*: -2:1}")" "the file linked into place"; command ln "$@"; }
+    _lock_acquire; t_eq 0 "$?"; t_eq "$$" "$(cat "$LOCK_FILE")"; t_called '^ln$'
+    t_eq ".lock" "$(ls -A "$BACKUP_ROOT")"
+}
+
+test_stale_lock_is_not_taken_over_while_another_copy_takes_it() {
+    _fake_process "vim notes.txt"
+    mkdir -p "$BACKUP_ROOT" "$LOCK_FILE.takeover"; echo 4321 > "$LOCK_FILE"
+    _lock_acquire > /dev/null; t_eq 1 "$?"; t_eq 0 "$LOCK_HELD"; t_eq 4321 "$(cat "$LOCK_FILE")"
+}
+
+test_takeover_left_behind_long_ago_is_removed() {
+    _fake_process "vim notes.txt"
+    mkdir -p "$BACKUP_ROOT" "$LOCK_FILE.takeover"; echo 4321 > "$LOCK_FILE"
+    touch -d '2 minutes ago' "$LOCK_FILE.takeover"
+    _lock_acquire; t_eq 0 "$?"; t_eq "$$" "$(cat "$LOCK_FILE")"
+    t_nofile "$LOCK_FILE.takeover"
+}
+
+# Another copy takes the stale lock over between the first look at it and our turn
+test_takeover_reads_the_lock_again() {
+    mkdir -p "$BACKUP_ROOT"; echo 4321 > "$LOCK_FILE"
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    _pid_is_this_script() { [[ "$1" == "5555" ]]; }
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    mkdir() {
+        [[ "${*: -1}" != *.takeover ]] || echo 5555 > "$LOCK_FILE"
+        command mkdir "$@"
+    }
+    _lock_acquire > /dev/null; t_eq 1 "$?"; t_eq 0 "$LOCK_HELD"; t_eq 5555 "$(cat "$LOCK_FILE")"
+    unset -f mkdir
+    t_nofile "$LOCK_FILE.takeover"
 }
 
 test_stale_lock_is_taken_over() {                         # Review Focus 4
@@ -102,6 +144,12 @@ test_marker_is_never_left_half_written() {
     t_eq "changing" "$(_marker_get PHASE)"; t_nofile "$MARKER_FILE.tmp"
 }
 
+test_marker_needs_a_backup() {
+    # shellcheck disable=SC2034 # read by _marker_write
+    BACKUP_DIR="" TXN_ACTION=update TXN_BUILD=0
+    _marker_write changing > /dev/null; t_eq 1 "$?"; t_nofile "$MARKER_FILE"; t_nofile "$MARKER_FILE.tmp"
+}
+
 test_wait_reads_env_conf_as_systemd_does() {
     fx_ours standalone
     printf 'PORT="23456"\r\nHOST= 10.0.0.9 \r\n' >> "$HOME/seerr/env.conf"
@@ -139,4 +187,796 @@ test_wait_does_not_go_on_unless_the_service_is_active() {
     # shellcheck disable=SC2329 # a fake, called by seerr.sh
     sleep() { n=$((n + 1)); }
     _wait_for_seerr 3 6; t_eq 1 "$?"; t_eq 3 "$n"
+}
+
+# A port that accepts connections without answering costs curl's own three seconds each time
+test_wait_counts_the_time_a_silent_port_takes() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0
+    local n=0
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    sleep() { n=$((n + 1)); }
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    curl() { _t_record "curl $*"; return 28; }
+    _wait_for_seerr 3 12; t_eq 1 "$?"; t_eq 3 "$n"
+    t_called '^curl .*--max-time 3'
+}
+
+# --- The transaction ---------------------------------------------------------
+
+t_begin() {
+    TXN_ACTION="$1"; TXN_MODE="$2"; _detect; _run_checks "$DET_MODE" quick
+    TXN_BASELINE="$(_checks_snapshot)"; TXN_BASELINE_OK=1; _txn_begin "$3" "$4"
+}
+_answering() {
+    fake_http /api/v1/status 200 '{"version":"3.5.2"}'
+}
+_states() {
+    printf '%s %s' "$(systemctl --user is-active seerr)" "$(systemctl --user is-active seerr-proxy)"
+}
+_newest_backup() {
+    printf '%s\n' "$BACKUP_ROOT"/2*
+}
+
+# Most tests run a commit or a rollback in a subshell, as both end the run. The test's own shell
+# still holds the transaction then: _cleanup leaves it alone once its marker is gone. A test that
+# ends with the marker there drops the transaction itself.
+_drop_transaction() {
+    # shellcheck disable=SC2034 # read by seerr.sh
+    TXN_ACTIVE=0
+}
+
+test_prepare_takes_the_lock_and_records_the_state() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering; fake_ombi_unit active enabled
+    _txn_prepare update 0 > /dev/null
+    t_eq "1 update 0" "$LOCK_HELD $TXN_ACTION $TXN_MODE"
+    t_eq "1 1" "$TXN_OMBI_WAS_ENABLED $TXN_OMBI_WAS_RUNNING"
+    t_contains "$TXN_BASELINE" "answers=pass"; t_eq 1 "$TXN_BASELINE_OK"
+    t_not_called ' (stop|start|restart|enable|disable)( |$)'; t_nofile "$MARKER_FILE"
+}
+test_prepare_refuses_data_kept_elsewhere() {
+    fx_ours standalone; printf 'CONFIG_DIRECTORY=%s\n' "$HOME/elsewhere" >> "$HOME/seerr/env.conf"
+    ( _txn_prepare update 0 ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "does not manage"; t_nofile "$LOCK_FILE"
+    t_not_called ' (stop|start|restart|enable|disable)( |$)'
+}
+test_prepare_stops_while_another_copy_runs() {
+    fx_ours standalone; _fake_process "bash ./seerr.sh"; mkdir -p "$BACKUP_ROOT"; echo 4321 > "$LOCK_FILE"
+    ( _txn_prepare update 0 ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "Another copy of seerr.sh is changing this install"
+    t_eq 4321 "$(cat "$LOCK_FILE")"
+}
+test_begin_that_cannot_back_up_restarts_what_it_stopped() {
+    fx_ours proxy; fake_unit seerr.service active enabled 4242 0; fake_unit seerr-proxy.service active enabled 4300 0
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    cmp() { return 1; }
+    ( t_begin update 1 full 1 ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "Could not make a backup. Nothing was changed."
+    t_eq "active active" "$(_states)"; t_nofile "$MARKER_FILE"
+}
+test_begin_needs_seerr_to_stop() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    systemctl() { [[ "$*" != "--user stop seerr" ]] || return 1; t_systemctl "$@"; }
+    ( t_begin update 0 full 0 ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "Nothing was changed"; t_nofile "$MARKER_FILE"
+    t_eq "" "$(ls -A "$BACKUP_ROOT" 2>/dev/null)"
+}
+test_begin_that_cannot_write_the_marker_restarts_seerr() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    _marker_write() { return 1; }
+    ( t_begin update 0 full 0 ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "Nothing was changed"; t_eq "active" "$(systemctl --user is-active seerr)"
+}
+test_interrupt_during_the_backup_restarts_seerr() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    _backup_create() { exit 130; }
+    ( trap _cleanup EXIT; t_begin update 0 full 0 ) > "$HOME/out" 2>&1; t_eq 130 "$?"
+    t_eq "active" "$(systemctl --user is-active seerr)"
+}
+test_begin_moves_an_old_previous_build_out_of_the_way() {
+    fx_ours standalone; mkdir -p "$HOME/seerr.previous/config"; echo OLD > "$HOME/seerr.previous/config/settings.json"
+    t_begin update 0 full 1 > "$HOME/out"
+    t_nofile "$HOME/seerr.previous"; t_eq "OLD" "$(cat "$HOME"/seerr.previous.kept-*/config/settings.json)"
+    mkdir -p "$HOME/seerr.previous/dist"
+    t_begin update 0 full 1 > "$HOME/out"
+    t_nofile "$HOME/seerr.previous"; _drop_transaction
+}
+test_rollback_returns_files_and_service_states() {
+    fx_ours proxy; fake_unit seerr.service active enabled 4242 0; fake_unit seerr-proxy.service active enabled 4300 0
+    _answering
+    t_begin update 1 full 1; local b="$BACKUP_DIR"
+    mv "$HOME/seerr" "$HOME/seerr.previous"; mkdir -p "$HOME/seerr"; echo NEWBUILD > "$HOME/seerr/marker"
+    echo NEWDB > "$HOME/.config/seerr/db/db.sqlite3"; echo WAL > "$HOME/.config/seerr/db/db.sqlite3-wal"
+    ( _rollback "test" ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_nofile "$HOME/seerr/marker"; t_file "$HOME/seerr/dist/index.js"; t_nofile "$HOME/seerr.previous"
+    t_same "$b/config-home/db/db.sqlite3" "$HOME/.config/seerr/db/db.sqlite3"; t_nofile "$HOME/.config/seerr/db/db.sqlite3-wal"
+    t_eq "active active" "$(_states)"
+    t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+}
+test_rollback_never_deletes_data_in_the_new_build() {
+    fx_ours standalone; _answering; t_begin update 0 full 1
+    mv "$HOME/seerr" "$HOME/seerr.previous"; mkdir -p "$HOME/seerr/config"; echo ONLY > "$HOME/seerr/config/settings.json"
+    ( _rollback "test" ) > "$HOME/out" 2>&1
+    t_file "$HOME/seerr/dist/index.js"; t_eq "ONLY" "$(cat "$HOME"/seerr.failed-*/config/settings.json)"
+}
+test_rollback_removes_what_the_action_created() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering; t_begin proxy 1 settings 0
+    echo unit > "$HOME/.config/systemd/user/seerr-proxy.service"; echo js > "$HOME/seerr/proxy.mjs"
+    ( _rollback "test" ) >/dev/null 2>&1
+    t_nofile "$HOME/.config/systemd/user/seerr-proxy.service"; t_nofile "$HOME/seerr/proxy.mjs"
+    t_called '^systemctl --user disable seerr-proxy'
+}
+# A restore that cannot copy settings.json back, as on a full disk
+_restore_fails() {
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    cp() { [[ "${*: -1}" != */.config/seerr/settings.json.restore-tmp ]] || return 1; command cp "$@"; }
+}
+# What a failed restore has to say: the backup, the cause and the marker
+_expect_restore_failure() {
+    local out; out="$(cat "$HOME/out")"
+    t_contains "$out" "$BACKUP_ROOT/2"; t_contains "$out" "Could not restore $HOME/.config/seerr/settings.json"
+    t_contains "$out" "$MARKER_FILE"; t_contains "$out" "Restore Backup"
+}
+test_rollback_starts_nothing_when_the_restore_fails() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; t_begin update 0 full 0
+    echo BROKEN > "$HOME/.config/seerr/settings.json"; _restore_fails
+    ( _rollback "test" ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_eq "inactive" "$(systemctl --user is-active seerr)"; t_file "$MARKER_FILE"
+    _expect_restore_failure
+    _drop_transaction
+}
+test_fail_inside_a_transaction_rolls_back() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering; t_begin update 0 full 0
+    echo BROKEN > "$HOME/.config/seerr/settings.json"
+    ( _fail "boom" ) >/dev/null 2>&1; t_eq 1 "$?"
+    t_same "$(_newest_backup)/config-home/settings.json" "$HOME/.config/seerr/settings.json"
+}
+test_interrupt_rolls_back_without_asking_about_ombi() {
+    fx_ours standalone; fake_ombi 1; fake_unit seerr.service active enabled 4242 0
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    _can_ask() { return 0; }
+    (
+        trap _cleanup EXIT
+        # shellcheck disable=SC2034 # read by _backup_create
+        TXN_OMBI_WAS_ENABLED=1 TXN_OMBI_WAS_RUNNING=1
+        t_begin proxy 1 settings 0
+        TXN_OMBI_STOPPED=1; fake_ombi 0; echo BROKEN > "$HOME/.config/seerr/settings.json"; exit 130
+    ) <<< "y" > "$HOME/out" 2>&1
+    t_contains "$(cat "$HOME/out")" "sudo box enable ombi"; t_not_called '^sudo box (enable|start) ombi'
+    t_contains "$(cat "$HOME/.config/seerr/settings.json")" "SEERRKEY"
+}
+# Ombi was on before, and the change stopped it
+_ombi_stopped_by_change() {
+    fx_ours standalone; _answering; _detect; _backup_root_dir="$1"
+    # shellcheck disable=SC2034 # read by _backup_create
+    TXN_OMBI_WAS_ENABLED="$1" TXN_OMBI_WAS_RUNNING="$1"
+    _backup_create proxy settings
+    # shellcheck disable=SC2034 # read by _txn_offer_ombi
+    TXN_OMBI_STOPPED=1
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    _can_ask() { return 0; }
+}
+test_rollback_turns_ombi_on_again_on_yes_only() {
+    _ombi_stopped_by_change 1
+    _txn_offer_ombi <<< "n" > "$HOME/out"
+    t_contains "$(cat "$HOME/out")" "sudo box start ombi"; t_not_called '^sudo box (enable|start) ombi'
+    _txn_offer_ombi <<< "y" > "$HOME/out"
+    t_called '^sudo box enable ombi'; t_called '^sudo box start ombi'
+}
+test_rollback_leaves_ombi_alone_when_its_state_was_unknown() {
+    _ombi_stopped_by_change unknown
+    _txn_offer_ombi <<< "y" > "$HOME/out"
+    t_eq "" "$(cat "$HOME/out")"; t_not_called '^sudo box (enable|start) ombi'
+}
+test_stopping_ombi_is_remembered() {
+    fake_ombi 1; _stop_and_disable_ombi 5054 > /dev/null; t_eq 1 "$TXN_OMBI_STOPPED"
+}
+test_commit_rolls_back_on_a_new_critical_failure() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering
+    t_begin auto-config 0 settings 0; fake_unit seerr.service failed enabled
+    ( _txn_commit ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "service"; t_contains "$(cat "$HOME/out")" "The change was undone"
+}
+test_commit_that_cannot_record_the_start_rolls_back() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering; t_begin auto-config 0 settings 0
+    echo BROKEN > "$HOME/.config/seerr/settings.json"
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    _marker_write() { return 1; }
+    ( _txn_commit ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/.config/seerr/settings.json")" "SEERRKEY"
+}
+test_commit_keeps_going_when_the_check_was_already_failing() {
+    fx_ours proxy; fake_unit seerr.service active enabled 4242 0; fake_unit seerr-proxy.service failed enabled
+    _answering
+    t_begin auto-config 1 settings 0; ( _txn_commit ) > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_contains "$(cat "$HOME/out")" 'run "Configure Subpath Proxy"'; t_nofile "$MARKER_FILE"
+    t_contains "$(cat "$HOME/out")" "settings.json was not changed"
+}
+test_commit_after_a_build_requires_an_answer() {
+    fx_ours standalone; fake_unit seerr.service inactive enabled      # was already down before
+    t_begin update 0 full 1; fake_unit seerr.service active enabled 4242 0       # running but never answers
+    TXN_BASELINE+=$'\nanswers=problem'
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    _wait_for_seerr() { return 1; }
+    ( _txn_commit ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "answers"
+}
+test_commit_finishes_adoption_and_prunes() {
+    fx_base; fake_unit seerr.service active enabled 4242 0; fake_proc_env 4242 PORT=2725
+    _answering; fake_http /api/v1/settings/public 200 '{"initialized":true}'
+    t_begin proxy 0 settings 0; t_eq "full" "$(_manifest_get "$BACKUP_DIR" KIND)"     # adoption forces a full backup
+    _adopt_legacy 0 /usr/bin/node; systemctl --user start seerr
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    _backup_prune() { _t_record "prune"; }
+    ( _txn_commit ) > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_nofile "$HOME/seerr/config/settings.json"; t_file "$HOME/.config/seerr/db/db.sqlite3"
+    t_called '^prune'; t_eq "" "$(grep 'data waits' "$HOME/out" || true)"
+    _detect; t_eq "home" "$DET_DATA_KIND"; t_eq "process" "$DET_DATA_SOURCE"
+}
+# The settings and database checks look where the data is now, not where it was before the change
+test_commit_detects_again_before_its_checks() {
+    fx_base; fake_unit seerr.service active enabled 4242 0; fake_proc_env 4242 PORT=2725; _answering
+    t_begin update 0 full 0; t_eq "legacy" "$DET_DATA_KIND"
+    _adopt_legacy 0 /usr/bin/node; systemctl --user start seerr
+    eval "_checks_as_before() $(declare -f _run_checks | tail -n +2)"
+    # shellcheck disable=SC2329 # called by seerr.sh
+    _run_checks() { _t_record "checks with data in $DET_DATA_KIND"; _checks_as_before "$@"; }
+    ( _txn_commit ) > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_eq "checks with data in home" "$(grep -m1 '^checks with' "$HOME/.fake/calls")"
+}
+test_commit_keeps_a_previous_build_whose_data_has_no_copy() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering; t_begin update 0 full 1
+    systemctl --user start seerr
+    mkdir -p "$HOME/seerr.previous/config"; echo ONLY > "$HOME/seerr.previous/config/settings.json"
+    ( _txn_commit ) > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_file "$HOME/seerr.previous/config/settings.json"; t_contains "$(cat "$HOME/out")" "has no other copy"
+    cp "$HOME/seerr.previous/config/settings.json" "$BACKUP_DIR/config-home/x"
+    mkdir -p "$BACKUP_DIR/app-config"; cp "$HOME/seerr.previous/config/settings.json" "$BACKUP_DIR/app-config/"
+    _txn_remove_previous; t_eq 0 "$?"; t_nofile "$HOME/seerr.previous"
+}
+test_changed_names_never_print_values() {
+    fx_ours standalone; _detect; _backup_create x settings
+    local out; t_contains "$(_settings_changed_names "$BACKUP_DIR")" "settings.json was not changed"
+    jq '.network.trustProxy=true | .radarr=[{"apiKey":"SECRET"}]' "$HOME/.config/seerr/settings.json" > "$HOME/t" && mv "$HOME/t" "$HOME/.config/seerr/settings.json"
+    out="$(_settings_changed_names "$BACKUP_DIR")"
+    t_contains "$out" "Changed in settings.json: network.trustProxy, radarr[0]"
+    t_eq "" "$(grep SECRET <<< "$out" || true)"
+}
+
+# --- A run that was killed ---------------------------------------------------
+
+# The run is gone: nothing of it is left in this shell
+_killed() {
+    # shellcheck disable=SC2034 # read by seerr.sh
+    TXN_ACTIVE=0 TXN_STOPPED=0 LOCK_HELD=0 TXN_BUILD=0 BACKUP_DIR=""
+}
+# A change that reached the start of the services, and left Seerr not answering
+_killed_after_start() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; t_begin update 0 full 0
+    _marker_write started; systemctl --user start seerr; echo '{"new":true}' > "$HOME/.config/seerr/settings.json"
+    _killed
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    _wait_for_seerr() { return 1; }
+}
+
+test_recovery_restores_for_phase_changing() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering; t_begin update 0 full 0
+    echo HALF > "$HOME/.config/seerr/settings.json"; _killed
+    _recover_killed_run > "$HOME/out"
+    t_contains "$(cat "$HOME/.config/seerr/settings.json")" "SEERRKEY"; t_nofile "$MARKER_FILE"
+    t_eq "active" "$(systemctl --user is-active seerr)"
+    t_contains "$(cat "$HOME/out")" "restoring the backup from 20"
+    t_contains "$(trap -p TERM)" "exit 143"      # interrupts work again afterwards
+}
+test_recovery_puts_the_previous_build_back() {
+    fx_ours standalone; t_begin update 0 full 1
+    mv "$HOME/seerr" "$HOME/seerr.previous"; mkdir -p "$HOME/seerr"; echo NEW > "$HOME/seerr/marker"; _killed
+    _recover_killed_run > /dev/null
+    t_nofile "$HOME/seerr/marker"; t_file "$HOME/seerr/dist/index.js"; t_nofile "$HOME/seerr.previous"
+}
+test_recovery_of_a_base_install_killed_while_carrying_over() {
+    fx_base; fake_unit seerr.service active enabled 4242 0; _answering
+    local before; before="$(cd "$HOME/seerr/config" && find . -type f | sort | xargs cksum)"
+    t_begin update 0 full 0
+    cp "$HOME/seerr/config/settings.json" "$HOME/.config/seerr/settings.json"; _killed
+    _recover_killed_run > /dev/null
+    t_nofile "$HOME/.config/seerr/settings.json"; t_nofile "$HOME/.config/seerr/db/db.sqlite3"
+    t_eq "$before" "$(cd "$HOME/seerr/config" && find . -type f | sort | xargs cksum)"
+    t_eq "legacy" "$DET_DATA_KIND"; t_nofile "$MARKER_FILE"
+}
+test_recovery_that_cannot_restore_keeps_the_marker() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; t_begin update 0 full 0
+    echo BROKEN > "$HOME/.config/seerr/settings.json"; _killed; _restore_fails
+    ( _recover_killed_run ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_file "$MARKER_FILE"; t_eq "inactive" "$(systemctl --user is-active seerr)"
+    _expect_restore_failure
+}
+test_recovery_clears_a_marker_without_a_backup() {
+    fx_ours standalone; mkdir -p "$BACKUP_ROOT/no-manifest"; echo HALF > "$HOME/.config/seerr/settings.json"
+    local name
+    for name in "" gone no-manifest ..; do
+        printf 'BACKUP=%s\nPHASE=changing\nACTION=update\nBUILD=0\n' "$name" > "$MARKER_FILE"
+        _recover_killed_run > "$HOME/out"
+        t_nofile "$MARKER_FILE"; t_contains "$(cat "$HOME/out")" "nothing was restored"
+    done
+    t_eq "HALF" "$(cat "$HOME/.config/seerr/settings.json")"; t_not_called ' (stop|start)( |$)'
+}
+test_recovery_keeps_a_healthy_started_state() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering
+    fake_http /api/v1/settings/public 200 '{"initialized":true}'
+    t_begin update 0 full 0; _marker_write started; systemctl --user start seerr
+    jq '.main.applicationUrl="https://new"' "$HOME/.config/seerr/settings.json" > "$HOME/t" && mv "$HOME/t" "$HOME/.config/seerr/settings.json"
+    _killed; _recover_killed_run > /dev/null
+    t_contains "$(cat "$HOME/.config/seerr/settings.json")" "https://new"; t_nofile "$MARKER_FILE"
+}
+test_recovery_of_a_broken_started_state_asks_and_restores() {
+    _killed_after_start
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    _can_ask() { return 0; }
+    _recover_killed_run <<< "y" > "$HOME/out"
+    t_contains "$(cat "$HOME/.config/seerr/settings.json")" "SEERRKEY"; t_nofile "$MARKER_FILE"
+}
+test_recovery_of_a_broken_started_state_keeps_it_on_no() {
+    _killed_after_start
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    _can_ask() { return 0; }
+    _recover_killed_run <<< "n" > "$HOME/out"
+    t_eq '{"new":true}' "$(cat "$HOME/.config/seerr/settings.json")"; t_nofile "$MARKER_FILE"
+}
+test_recovery_does_not_decide_without_a_terminal() {
+    _killed_after_start
+    ( _recover_killed_run <<< "y" ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "Run this script in a terminal"
+    t_eq '{"new":true}' "$(cat "$HOME/.config/seerr/settings.json")"; t_file "$MARKER_FILE"
+}
+test_prepare_recovers_before_it_reads_the_install() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering; t_begin update 0 full 0
+    echo HALF > "$HOME/.config/seerr/settings.json"; _killed
+    _txn_prepare update 0 > /dev/null
+    t_contains "$TXN_BASELINE" "settings=pass"; t_eq 0 "$TXN_BUILD"; t_nofile "$MARKER_FILE"
+}
+test_interrupted_install_recovery_spares_an_app_folder_with_data() {
+    fx_base; mkdir -p "$HOME/seerr.previous"; rm "$HOME/seerr/committag.json"
+    _recover_interrupted_install > /dev/null; t_file "$HOME/seerr/config/db/db.sqlite3"
+}
+test_interrupted_install_recovery_spares_a_previous_folder_with_data() {
+    fx_ours standalone; mkdir -p "$HOME/seerr.previous/config"; echo ONLY > "$HOME/seerr.previous/config/settings.json"
+    rm "$HOME/seerr/committag.json"
+    _recover_interrupted_install > /dev/null
+    t_file "$HOME/seerr.previous/config/settings.json"; t_file "$HOME/seerr/dist/index.js"
+}
+test_without_a_marker_an_interrupted_install_is_put_back() {
+    fx_ours standalone; mv "$HOME/seerr" "$HOME/seerr.previous"; mkdir -p "$HOME/seerr"
+    _recover_killed_run > /dev/null
+    t_file "$HOME/seerr/dist/index.js"; t_nofile "$HOME/seerr.previous"
+}
+
+# --- A restore never runs over a running Seerr -------------------------------
+
+# "systemctl stop" of one unit fails and the unit keeps running  $1 = unit
+_stop_fails() {
+    T_STUCK="$1"
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    systemctl() { [[ "$*" != "--user stop $T_STUCK" ]] || return 1; t_systemctl "$@"; }
+}
+_expect_not_stopped() {
+    local out; out="$(cat "$HOME/out")"
+    t_contains "$out" "could not be stopped"; t_contains "$out" "$BACKUP_ROOT/2"; t_file "$MARKER_FILE"
+    t_eq "" "$(grep 'The change was undone' "$HOME/out" || true)"
+}
+test_rollback_does_not_restore_over_a_running_seerr() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering; t_begin auto-config 0 settings 0
+    echo BROKEN > "$HOME/.config/seerr/settings.json"; _stop_fails seerr
+    ( _rollback "test" ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_eq "BROKEN" "$(cat "$HOME/.config/seerr/settings.json")"; _expect_not_stopped
+    _drop_transaction
+}
+test_rollback_does_not_restore_while_the_proxy_runs() {
+    fx_ours proxy; fake_unit seerr.service active enabled 4242 0; fake_unit seerr-proxy.service active enabled 4300 0
+    _answering; t_begin auto-config 1 settings 0
+    echo BROKEN > "$HOME/.config/seerr/settings.json"; _stop_fails seerr-proxy
+    ( _rollback "test" ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_eq "BROKEN" "$(cat "$HOME/.config/seerr/settings.json")"; _expect_not_stopped
+    _drop_transaction
+}
+test_rollback_does_not_swap_the_app_under_a_running_seerr() {
+    fx_ours standalone; _answering; t_begin update 0 full 1
+    mv "$HOME/seerr" "$HOME/seerr.previous"; mkdir -p "$HOME/seerr"; echo NEW > "$HOME/seerr/marker"
+    fake_unit seerr.service active enabled 4242 0; _stop_fails seerr
+    ( _rollback "test" ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_file "$HOME/seerr/marker"; t_file "$HOME/seerr.previous/dist/index.js"; _expect_not_stopped
+    _drop_transaction
+}
+test_recovery_does_not_restore_over_a_running_seerr() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; t_begin update 0 full 0
+    systemctl --user start seerr; echo HALF > "$HOME/.config/seerr/settings.json"; _killed; _stop_fails seerr
+    ( _recover_killed_run ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_eq "HALF" "$(cat "$HOME/.config/seerr/settings.json")"; _expect_not_stopped
+}
+
+# --- Recovery waits for the Seerr it starts ----------------------------------
+
+# A Seerr that answers only a few seconds after its start
+_boots_slowly() {
+    T_SLEEPS=0
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    sleep() {
+        T_SLEEPS=$((T_SLEEPS + 1))
+        ((T_SLEEPS != 3)) || { _answering; fake_http /api/v1/settings/public 200 '{"initialized":true}'; }
+    }
+}
+test_a_change_after_a_recovery_that_breaks_seerr_is_rolled_back() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; t_begin update 0 full 0
+    echo HALF > "$HOME/.config/seerr/settings.json"; _killed; _boots_slowly
+    _txn_prepare update 0 > /dev/null
+    t_contains "$TXN_BASELINE" "answers=pass"
+    _txn_begin settings 0
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    curl() { _t_record "curl $*"; return 7; }
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    _wait_for_seerr() { return 1; }
+    ( _txn_commit ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "answers"; t_contains "$(cat "$HOME/out")" "The change was undone"
+}
+test_recovery_gives_a_started_seerr_time_to_answer() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; t_begin update 0 full 0
+    _marker_write started; systemctl --user start seerr
+    jq '.main.applicationUrl="https://new"' "$HOME/.config/seerr/settings.json" > "$HOME/t" && mv "$HOME/t" "$HOME/.config/seerr/settings.json"
+    _killed; _boots_slowly
+    _recover_killed_run > "$HOME/out"; t_eq 0 "$?"
+    t_contains "$(cat "$HOME/out")" "kept as it is"
+    t_contains "$(cat "$HOME/.config/seerr/settings.json")" "https://new"; t_nofile "$MARKER_FILE"
+}
+test_recovery_says_when_the_restored_seerr_does_not_answer() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; t_begin update 0 full 0; _killed
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    _wait_for_seerr() { _t_record "wait"; return 1; }
+    _recover_killed_run > "$HOME/out"
+    t_called '^wait'; t_contains "$(cat "$HOME/out")" "Seerr does not answer"
+}
+test_interrupted_install_recovery_waits_for_seerr() {
+    fx_ours standalone; fake_unit seerr.service inactive enabled
+    mv "$HOME/seerr" "$HOME/seerr.previous"; mkdir -p "$HOME/seerr"
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    _wait_for_seerr() { _t_record "wait"; }
+    _recover_interrupted_install > /dev/null
+    t_called '^wait'
+}
+
+# --- A rollback that is killed -----------------------------------------------
+
+test_a_rollback_killed_half_way_is_completed_by_recovery() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering
+    fake_http /api/v1/settings/public 200 '{"initialized":true}'
+    t_begin update 0 full 0; _marker_write started
+    jq '.main.applicationUrl="https://new"' "$HOME/.config/seerr/settings.json" > "$HOME/t" && mv "$HOME/t" "$HOME/.config/seerr/settings.json"
+    (
+        # shellcheck disable=SC2329 # a fake, called by seerr.sh
+        _backup_restore_all() { _marker_get PHASE > "$HOME/phase"; exit 137; }
+        _rollback "test"
+    ) > /dev/null 2>&1
+    t_eq "changing" "$(cat "$HOME/phase")"
+    _killed; systemctl --user start seerr        # as a reboot would
+    _recover_killed_run > /dev/null
+    t_eq "" "$(grep 'https://new' "$HOME/.config/seerr/settings.json" || true)"; t_nofile "$MARKER_FILE"
+}
+
+# --- A backup that cannot be restored ----------------------------------------
+
+_no_service_calls() {
+    t_not_called ' (stop|start|restart|enable|disable)( |$)'
+}
+# A killed change whose backup then lost a file, with Seerr running again
+_killed_with_a_damaged_backup() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; t_begin update 0 full 0
+    rm "$BACKUP_DIR/config-home/settings.json"; T_BACKUP="$BACKUP_DIR"
+    systemctl --user start seerr; echo HALF > "$HOME/.config/seerr/settings.json"; _killed
+    rm "$HOME/.fake/calls"
+}
+_expect_given_up() {
+    local out; out="$(cat "$HOME/out")"
+    t_contains "$out" "$T_BACKUP"; t_contains "$out" "$T_BACKUP/config-home/settings.json"
+    t_contains "$out" "$MARKER_FILE"; t_nofile "$MARKER_FILE"; _no_service_calls
+    t_eq "HALF" "$(cat "$HOME/.config/seerr/settings.json")"; t_eq "active" "$(systemctl --user is-active seerr)"
+}
+test_recovery_leaves_the_services_alone_when_the_backup_is_incomplete() {
+    _killed_with_a_damaged_backup
+    _recover_killed_run > "$HOME/out"; t_eq 0 "$?"
+    _expect_given_up
+}
+test_recovery_leaves_the_services_alone_when_the_manifest_names_no_parts() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; t_begin update 0 full 0
+    sed -i '/^PART=/d' "$BACKUP_DIR/manifest"; systemctl --user start seerr; _killed
+    rm "$HOME/.fake/calls"
+    _recover_killed_run > "$HOME/out"; t_eq 0 "$?"
+    t_contains "$(cat "$HOME/out")" "cannot be restored"; t_nofile "$MARKER_FILE"; _no_service_calls
+}
+test_recovery_does_not_offer_a_backup_it_cannot_restore() {
+    _killed_with_a_damaged_backup
+    printf 'BACKUP=%s\nPHASE=started\nACTION=update\nBUILD=0\n' "${T_BACKUP##*/}" > "$MARKER_FILE"
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    _can_ask() { return 0; }
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    _ask_yes() { _t_record "asked"; return 0; }
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    _wait_for_seerr() { return 1; }
+    _recover_killed_run > "$HOME/out"; t_eq 0 "$?"
+    t_not_called '^asked'; _expect_given_up
+}
+test_rollback_leaves_the_services_alone_when_the_backup_is_incomplete() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; t_begin update 0 full 0
+    rm "$BACKUP_DIR/config-home/settings.json"; T_BACKUP="$BACKUP_DIR"
+    systemctl --user start seerr; echo HALF > "$HOME/.config/seerr/settings.json"; rm "$HOME/.fake/calls"
+    ( _rollback "test" ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    _expect_given_up
+}
+
+# --- Recovery never loses a newer database -----------------------------------
+
+_kept_folders() {
+    find "$BACKUP_ROOT" -maxdepth 1 -name 'replaced-*' 2>/dev/null
+}
+# Killed in phase "changing"; then Seerr was started, as a reboot does, and changed its database
+_killed_and_used_again() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering; t_begin update 0 full 0
+    T_BACKUP="$BACKUP_DIR"
+    systemctl --user start seerr; _killed
+    printf 'NEWER\0\001db' > "$HOME/.config/seerr/db/db.sqlite3"; echo NEWWAL > "$HOME/.config/seerr/db/db.sqlite3-wal"
+    cp "$HOME/.config/seerr/db/db.sqlite3" "$HOME/newer"
+}
+test_recovery_keeps_a_database_seerr_changed_since() {
+    _killed_and_used_again
+    _recover_killed_run > "$HOME/out"
+    t_same "$T_BACKUP/config-home/db/db.sqlite3" "$HOME/.config/seerr/db/db.sqlite3"
+    local kept; kept="$(_kept_folders)"
+    t_same "$HOME/newer" "$kept/config-home/db/db.sqlite3"
+    t_eq "NEWWAL" "$(cat "$kept/config-home/db/db.sqlite3-wal")"
+    t_nofile "$kept/config-home/settings.json"                 # it did not differ
+    t_contains "$(cat "$HOME/out")" "$kept"; t_contains "$(cat "$HOME/out")" "before the restore"
+    # It is not a backup
+    _is_backup "$kept"; t_eq 1 "$?"
+    t_eq "$T_BACKUP" "$(_backup_list)"
+    BACKUP_DIR=""; _backup_prune; t_file "$kept/config-home/db/db.sqlite3"
+}
+test_recovery_copies_nothing_aside_when_nothing_differs() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering; t_begin update 0 full 0; _killed
+    _recover_killed_run > "$HOME/out"
+    t_nofile "$MARKER_FILE"; t_eq "" "$(_kept_folders)"
+}
+test_recovery_restores_nothing_when_a_newer_file_cannot_be_copied_aside() {
+    _killed_and_used_again
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    cp() { [[ "${*: -1}" != */replaced-*/config-home/db/db.sqlite3 ]] || return 1; command cp "$@"; }
+    ( _recover_killed_run ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_same "$HOME/newer" "$HOME/.config/seerr/db/db.sqlite3"; t_file "$MARKER_FILE"
+    t_eq "" "$(_kept_folders)"; t_contains "$(cat "$HOME/out")" "nothing was restored"
+}
+test_recovery_keeps_data_changed_in_the_folder_a_build_moved_aside() {
+    fx_base; t_begin update 0 full 1
+    mv "$HOME/seerr" "$HOME/seerr.previous"; mkdir -p "$HOME/seerr"
+    echo NEWER > "$HOME/seerr.previous/config/db/db.sqlite3"; _killed
+    _recover_killed_run > /dev/null
+    t_eq "fx_base" "$(cat "$HOME/seerr/config/db/db.sqlite3")"
+    t_eq "NEWER" "$(cat "$(_kept_folders)/app-config/db/db.sqlite3")"
+}
+test_recovery_keeps_a_wal_that_a_killed_restore_had_set_aside() {
+    _killed_and_used_again
+    mv "$HOME/.config/seerr/db/db.sqlite3-wal" "$HOME/.config/seerr/db/db.sqlite3-wal.restore-old"
+    _recover_killed_run > /dev/null
+    t_eq "NEWWAL" "$(cat "$(_kept_folders)/config-home/db/db.sqlite3-wal")"
+}
+
+# --- Starting what was restored ----------------------------------------------
+
+# The first call matching $1 comes before the first one matching $2
+_called_before() {
+    local first second
+    first="$(grep -nEm1 -- "$1" "$HOME/.fake/calls" | cut -d: -f1)"
+    second="$(grep -nEm1 -- "$2" "$HOME/.fake/calls" | cut -d: -f1)"
+    if [[ -z "$first" || -z "$second" ]] || ((first >= second)); then
+        _t_die "expected $1 before $2"
+    fi
+}
+test_rollback_resets_failed_units_before_it_starts_them() {
+    fx_ours proxy; fake_unit seerr.service active enabled 4242 0; fake_unit seerr-proxy.service active enabled 4300 0
+    _answering; t_begin update 1 full 1; rm "$HOME/.fake/calls"
+    ( _rollback "test" ) > /dev/null 2>&1
+    _called_before '^systemctl --user reset-failed seerr.service seerr-proxy.service' '^systemctl --user start '
+}
+test_interrupted_install_recovery_resets_failed_units_before_it_starts_them() {
+    fx_ours standalone; fake_unit seerr.service failed enabled
+    mv "$HOME/seerr" "$HOME/seerr.previous"; mkdir -p "$HOME/seerr"; _answering
+    _recover_interrupted_install > /dev/null
+    _called_before '^systemctl --user reset-failed seerr.service seerr-proxy.service' '^systemctl --user start '
+}
+test_recovery_and_rollback_remove_staged_copies() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering; t_begin update 0 full 0
+    local staged="$HOME/.config/seerr/settings.json.adopt-tmp"
+    echo KEY > "$staged"
+    ( _rollback "test" ) > /dev/null 2>&1; t_nofile "$staged"
+    echo KEY > "$staged"; _killed
+    _recover_killed_run > /dev/null; t_nofile "$staged"
+}
+
+# --- Recovery questions and rollback messages --------------------------------
+
+test_recovery_does_not_decide_at_the_end_of_input() {
+    _killed_after_start
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    _can_ask() { return 0; }
+    ( _recover_killed_run < /dev/null ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_file "$MARKER_FILE"; t_eq '{"new":true}' "$(cat "$HOME/.config/seerr/settings.json")"
+    t_contains "$(cat "$HOME/out")" "Nothing was changed"
+}
+test_rollback_clears_the_marker_before_it_asks_about_ombi() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering
+    # shellcheck disable=SC2034 # read by _backup_create
+    TXN_OMBI_WAS_ENABLED=1 TXN_OMBI_WAS_RUNNING=1
+    t_begin proxy 1 settings 0
+    # shellcheck disable=SC2034 # read by _txn_offer_ombi
+    TXN_OMBI_STOPPED=1
+    (
+        # shellcheck disable=SC2329 # a fake, called by seerr.sh
+        _can_ask() { return 0; }
+        # shellcheck disable=SC2329 # a fake, called by seerr.sh
+        _ask_yes() { [[ ! -f "$MARKER_FILE" ]] || _t_record "asked with a marker"; _t_record "asked"; return 1; }
+        _rollback "test"
+    ) > /dev/null 2>&1
+    t_called '^asked$'; t_not_called '^asked with a marker'
+}
+# A test file started with "&" has INT ignored from the start, which no trap can change. So the traps
+# during the wait are compared with those in force before the rollback.
+test_rollback_lets_an_interrupt_through_once_the_restore_is_done() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering; t_begin update 0 full 0
+    (
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        { trap -p INT; trap -p TERM; } > "$HOME/traps.before"
+        # shellcheck disable=SC2329 # a fake, called by seerr.sh
+        _wait_for_seerr() { { trap -p INT; trap -p TERM; } > "$HOME/traps"; [[ ! -e "$LOCK_FILE" ]] || _t_record "locked"; }
+        _rollback "test"
+    ) > /dev/null 2>&1
+    t_contains "$(cat "$HOME/traps")" "exit 143"; t_same "$HOME/traps.before" "$HOME/traps"
+    t_not_called '^locked'
+}
+_expect_ombi_still_off() {
+    local out; out="$(cat "$HOME/out")"
+    t_contains "$out" "turned Ombi off, and it is still off"; t_contains "$out" "Swizzin panel"
+    t_contains "$out" "sudo box enable ombi"; t_contains "$out" "sudo box start ombi"
+    t_not_called '^sudo box'
+}
+test_a_failed_rollback_says_that_ombi_is_still_off() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; t_begin proxy 1 settings 0
+    # shellcheck disable=SC2034 # read by seerr.sh
+    TXN_OMBI_STOPPED=1
+    echo BROKEN > "$HOME/.config/seerr/settings.json"; _restore_fails
+    ( _rollback "test" ) > "$HOME/out" 2>&1
+    _expect_ombi_still_off
+    _drop_transaction
+}
+test_a_rollback_without_a_usable_backup_says_that_ombi_is_still_off() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; t_begin proxy 1 settings 0
+    # shellcheck disable=SC2034 # read by seerr.sh
+    TXN_OMBI_STOPPED=1
+    rm "$BACKUP_DIR/config-home/settings.json"
+    ( _rollback "test" ) > "$HOME/out" 2>&1
+    _expect_ombi_still_off
+}
+
+# --- Killed between the stop and the marker ----------------------------------
+
+# The run is killed while it makes the backup: $1 = mode
+_killed_during_the_backup() {
+    (
+        # shellcheck disable=SC2329 # a fake, called by seerr.sh
+        _backup_create() { exit 137; }
+        t_begin update "$1" full 0
+    ) > /dev/null 2>&1
+    _killed
+    rm "$HOME/.fake/calls"
+}
+test_a_run_killed_during_the_backup_gets_its_services_started_again() {
+    fx_ours proxy; fake_unit seerr.service active enabled 4242 0; fake_unit seerr-proxy.service active enabled 4300 0
+    _answering; _killed_during_the_backup 1
+    t_eq "inactive inactive" "$(_states)"; t_file "$STOPPED_FILE"
+    _recover_killed_run > "$HOME/out"
+    t_eq "active active" "$(_states)"; t_nofile "$STOPPED_FILE"
+    t_contains "$(cat "$HOME/out")" "killed while it had seerr seerr-proxy stopped"
+    _called_before '^systemctl --user reset-failed' '^systemctl --user start '
+    t_called '^curl .*api/v1/status'
+}
+test_only_the_units_that_ran_are_started_again() {
+    fx_ours proxy; fake_unit seerr.service active enabled 4242 0; fake_unit seerr-proxy.service inactive enabled
+    _answering; _killed_during_the_backup 1
+    _recover_killed_run > /dev/null
+    t_eq "active inactive" "$(_states)"; t_not_called '^systemctl --user start seerr-proxy'
+}
+test_the_units_are_written_down_before_they_are_stopped() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    systemctl() {
+        [[ "$*" != "--user stop seerr" || -f "$STOPPED_FILE" ]] || _t_record "stopped unrecorded"
+        t_systemctl "$@"
+    }
+    t_begin update 0 full 0 > /dev/null
+    t_not_called '^stopped unrecorded'
+    t_nofile "$STOPPED_FILE"; t_file "$MARKER_FILE"              # the marker has taken over
+    _drop_transaction
+}
+test_an_interrupt_during_the_backup_leaves_no_record_of_stopped_units() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    _backup_create() { exit 130; }
+    ( trap _cleanup EXIT; t_begin update 0 full 0 ) > /dev/null 2>&1
+    t_eq "active" "$(systemctl --user is-active seerr)"; t_nofile "$STOPPED_FILE"
+}
+test_a_run_that_ends_by_itself_removes_the_record_of_stopped_units() {
+    mkdir -p "$BACKUP_ROOT"; echo seerr > "$STOPPED_FILE"
+    LOCK_HELD=0; _lock_release; t_file "$STOPPED_FILE"
+    _lock_acquire; _lock_release; t_nofile "$STOPPED_FILE"
+}
+test_a_marker_takes_over_from_the_record_of_stopped_units() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering; t_begin update 0 full 0
+    echo seerr > "$STOPPED_FILE"; _killed
+    _recover_killed_run > "$HOME/out"
+    t_nofile "$STOPPED_FILE"; t_nofile "$MARKER_FILE"
+}
+
+# --- A lock file that cannot be made -----------------------------------------
+
+_expect_no_lock_file() {
+    local out; out="$(cat "$HOME/out")"
+    t_contains "$out" "could not be created"; t_contains "$out" "$BACKUP_ROOT"
+    t_eq "" "$(grep 'Another copy' "$HOME/out" || true)"
+}
+test_prepare_names_a_lock_file_it_cannot_create() {
+    fx_ours standalone
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    ln() { return 1; }                  # a filesystem without hard links
+    ( _txn_prepare update 0 ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    _expect_no_lock_file
+}
+test_prepare_names_a_backup_folder_it_cannot_create() {
+    fx_ours standalone; echo x > "$BACKUP_ROOT"
+    ( _txn_prepare update 0 ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    _expect_no_lock_file
+}
+test_a_stale_lock_in_a_folder_that_cannot_be_written_is_no_other_copy() {
+    fx_ours standalone; _fake_process "vim notes.txt"; mkdir -p "$BACKUP_ROOT"; echo 4321 > "$LOCK_FILE"
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    ln() { return 1; }
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    mkdir() { [[ "${*: -1}" != *.takeover ]] || return 1; command mkdir "$@"; }
+    ( _txn_prepare update 0 ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    _expect_no_lock_file
+}
+
+# --- A failure inside $( ) ---------------------------------------------------
+
+_expect_not_kept() {
+    t_eq 1 "$1"; t_nofile "$MARKER_FILE"
+    t_eq "" "$(grep 'settings.json was not changed' "$HOME/out" || true)"
+}
+test_a_rollback_inside_a_substitution_is_not_followed_by_a_kept_change() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering; t_begin update 0 full 0
+    local said; said="$(_rollback "test" 2>&1)"; t_eq 1 "$?"
+    t_contains "$said" "Undoing the change"
+    # What the run goes on to change is undone too
+    echo '{"after":true}' > "$HOME/.config/seerr/settings.json"
+    systemctl --user start seerr
+    ( _txn_commit ) > "$HOME/out" 2>&1; _expect_not_kept "$?"
+    t_contains "$(cat "$HOME/.config/seerr/settings.json")" "SEERRKEY"
+}
+test_a_fail_inside_a_substitution_is_not_followed_by_a_kept_change() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering
+    _txn_prepare update 0 > /dev/null
+    local said; said="$(_fail "boom" 2>&1)"; t_eq 1 "$?"
+    t_contains "$said" "boom"
+    _txn_begin settings 0
+    ( _txn_commit ) > "$HOME/out" 2>&1; _expect_not_kept "$?"
+    # The next run starts clean
+    _txn_prepare update 0 > /dev/null; _txn_begin settings 0
+    ( _txn_commit ) > "$HOME/out" 2>&1; t_eq 0 "$?"
 }
