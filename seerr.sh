@@ -84,6 +84,7 @@ BACKUP_DIR=""
 # asking anything: the run may have been interrupted.
 # shellcheck disable=SC2329 # Invoked indirectly via trap
 _cleanup() {
+    local was_stopped running="" when="after Ombi was removed"
     tput cnorm 2>/dev/null || true
     if [[ -n "${TMP_TARBALL:-}" && -f "$TMP_TARBALL" ]]; then
         rm -f "$TMP_TARBALL"
@@ -94,7 +95,17 @@ _cleanup() {
         ROLLBACK_INTERACTIVE=0 _rollback "interrupted"
     fi
     # Stopped for a backup, and then nothing was changed
+    was_stopped="${TXN_STOPPED:-0}"
     [[ "${TXN_STOPPED:-0}" -ne 1 ]] || _txn_restart_stopped
+    # An uninstall that was interrupted after the host had removed Ombi, before anything of Seerr,
+    # or while the host was at it: the host can have finished all the same, so that Ombi is gone is
+    # not said then. Seerr is said to run again only where it was stopped and now runs.
+    if [[ "${UNINSTALL_OMBI_GONE:-0}" -eq 1 || "${UNINSTALL_OMBI_STARTED:-0}" -eq 1 ]]; then
+        [[ "${UNINSTALL_OMBI_GONE:-0}" -eq 1 ]] || when="while the host was removing Ombi, which may or may not be gone"
+        [[ "$was_stopped" -ne 1 ]] || ! systemctl --user is-active --quiet seerr 2>/dev/null ||
+            running="Seerr is running again and "
+        _warn "The uninstall was interrupted ${when}: ${running}nothing of Seerr was removed. Run Uninstall Seerr again to finish it."
+    fi
     # A working copy of settings.json that this run was interrupted over holds API keys. Only under
     # the lock, and only while the lock still names this run: otherwise one that is there can belong
     # to another copy that is still running.
@@ -5335,16 +5346,86 @@ _confirm_ombi_disable() {
     echo ""
 }
 
+# What an uninstall removes besides Seerr, each 1 once it is chosen on the screen of its options: every
+# backup, with no new one taken; what earlier runs left beside the app, with the installer's logs;
+# and Ombi
+UNINSTALL_BACKUPS=0
+UNINSTALL_LEFTOVERS=0
+UNINSTALL_OMBI=0
+# What the card of an uninstall named of the folders that earlier runs left, as nothing that it did
+# not name is removed: the folders _leftovers_find gave, and 1 when ~/seerr.previous was there
+UNINSTALL_NAMED_DIRS=()
+UNINSTALL_NAMED_PREVIOUS=0
+# 1 from when the host has removed Ombi for an uninstall until that uninstall goes on to Seerr: a run
+# that ends in between was interrupted with Ombi gone and all of Seerr in place, and says so
+UNINSTALL_OMBI_GONE=0
+# 1 while the host's removal of Ombi runs: a run that ends then cannot tell whether Ombi is gone
+UNINSTALL_OMBI_STARTED=0
+
+# Say exactly what this uninstall removes and what it keeps, as its three options have it, and ask
+# for a yes. With Leftover files every folder is named, and with Backups every backup and every
+# folder a recovery set aside. Sets UNINSTALL_NAMED_DIRS and UNINSTALL_NAMED_PREVIOUS.
 _confirm_uninstall() {
+    local dir title="${G_WARN}  UNINSTALL SEERR" question="Uninstall Seerr and delete its settings"
+    local -a lines=() found=() also=()
+    UNINSTALL_NAMED_DIRS=()
+    UNINSTALL_NAMED_PREVIOUS=0
+
+    lines+=(
+        "${C_TEXT}This removes Seerr together with its settings and database:${C_RESET}"
+        "${C_MUTED}${G_BULLET} ~/seerr + ~/.config/seerr + systemd units + lock/runtime logs${C_RESET}"
+    )
+    if [[ "$UNINSTALL_OMBI" -eq 1 ]]; then
+        title+=" AND OMBI"
+        lines+=("${C_MUTED}${G_BULLET} sudo box remove ombi + ~/Apps/Ombi + ~/.config/ombi${C_RESET}")
+    fi
+    if [[ "$UNINSTALL_LEFTOVERS" -eq 1 ]]; then
+        # Each folder can hold a database and API keys
+        if [[ -e "$SEERR_PREVIOUS_DIR" || -L "$SEERR_PREVIOUS_DIR" ]]; then
+            UNINSTALL_NAMED_PREVIOUS=1
+            lines+=("${C_MUTED}${G_BULLET} ~/seerr.previous (an older app folder)${C_RESET}")
+        fi
+        _leftovers_find
+        for dir in ${LEFTOVER_DIRS[@]+"${LEFTOVER_DIRS[@]}"}; do
+            UNINSTALL_NAMED_DIRS+=("$dir")
+            lines+=("${C_MUTED}${G_BULLET} $(_leftover_describe "$dir")${C_RESET}")
+        done
+        lines+=("${C_MUTED}${G_BULLET} ~/.logs/seerr.log + ~/.logs/seerr.log.1 (the installer's logs)${C_RESET}")
+    fi
+    if [[ "$UNINSTALL_BACKUPS" -eq 1 ]]; then
+        while IFS= read -r dir; do
+            [[ -z "$dir" ]] || found+=("${C_MUTED}${G_BULLET} $(_backup_describe "$dir")${C_RESET}")
+        done < <(_backup_list)
+        while IFS= read -r dir; do
+            [[ -z "$dir" ]] || found+=("${C_MUTED}${G_BULLET} files set aside by a recovery: ${dir##*/}${C_RESET}")
+        done < <(_replaced_dirs)
+        ((${#found[@]} == 0)) || lines+=("${C_TEXT}These backups are removed as well:${C_RESET}" "${found[@]}")
+        lines+=("${C_TEXT}No backup is taken, and ~/.config/seerr-backups is removed.${C_RESET}")
+    else
+        lines+=("${C_TEXT}A backup is kept in ~/.config/seerr-backups${C_RESET}")
+    fi
+    if [[ "$UNINSTALL_LEFTOVERS" -ne 1 ]]; then
+        lines+=(
+            "${C_TEXT}An older app folder that holds settings or a database, and the${C_RESET}"
+            "${C_TEXT}folders that earlier runs left, are kept and named afterwards.${C_RESET}"
+        )
+    fi
+
+    # The question names what goes besides Seerr
+    [[ "$UNINSTALL_BACKUPS" -ne 1 ]] || also+=("every backup")
+    [[ "$UNINSTALL_LEFTOVERS" -ne 1 ]] || also+=("the leftover files")
+    [[ "$UNINSTALL_OMBI" -ne 1 ]] || also+=("Ombi")
+    case "${#also[@]}" in
+        0) ;;
+        1) question+=", together with ${also[0]}" ;;
+        2) question+=", together with ${also[0]} and ${also[1]}" ;;
+        *) question+=", together with ${also[0]}, ${also[1]} and ${also[2]}" ;;
+    esac
+
     echo ""
-    _draw_card "$C_RED" "$C_RED" "${G_WARN}  UNINSTALL SEERR" \
-        "${C_TEXT}This removes Seerr together with its settings and database:${C_RESET}" \
-        "${C_MUTED}${G_BULLET} ~/seerr + ~/.config/seerr + systemd units + lock/runtime logs${C_RESET}" \
-        "${C_TEXT}A backup is kept in ~/.config/seerr-backups${C_RESET}" \
-        "${C_TEXT}An older app folder that holds settings or a database, and the${C_RESET}" \
-        "${C_TEXT}folders that earlier runs left, are kept and named afterwards.${C_RESET}"
+    _draw_card "$C_RED" "$C_RED" "$title" "${lines[@]}"
     echo ""
-    _confirm "Uninstall Seerr and delete its settings?"
+    _confirm "${question}?"
 }
 
 # --- Install and Reinstall / Update -----------------------------------------
@@ -6309,15 +6390,15 @@ _action_auto_config() {
     [[ "$(_chk_state service)" != "pass" ]] || _ok "Seerr is running"
 }
 
-_remove() {
-    # Every path removed here is under HOME
-    [[ -n "$HOME" && "$HOME" != "/" ]] || _fail "HOME does not name a home folder, so nothing was removed."
-    _step "Stopping and disabling Seerr services..."
-    systemctl --user disable --now seerr-proxy 2>/dev/null || true
-    systemctl --user disable --now seerr 2>/dev/null || true
-    sleep 2
+# What each step of an uninstall removes. The step takes its paths from here, and so does the check
+# that refuses an uninstall over data inside one of them, so that the two cannot differ. A path that
+# is meant to be a file counts as well: where it is a folder, all that is in it goes with it. Each
+# sets UNINSTALL_PATHS.
+UNINSTALL_PATHS=()
 
-    local seerr_paths=(
+# The paths that every uninstall removes
+_remove_paths() {
+    UNINSTALL_PATHS=(
         "$SEERR_DIR"
         "$SEERR_PREVIOUS_DIR"
         "$CONFIG_DIR"
@@ -6327,8 +6408,29 @@ _remove() {
         "$LOG_DIR/seerr-runtime.log"
         "$LOG_DIR/seerr-proxy.log"
     )
+}
+
+# The paths of Ombi, removed with Ombi
+_uninstall_ombi_paths() {
+    UNINSTALL_PATHS=("$HOME/Apps/Ombi" "$HOME/.config/ombi" "$INSTALL_DIR/.ombi.lock")
+}
+
+# The installer's logs, removed with Leftover files besides the folders the card named
+_uninstall_log_paths() {
+    UNINSTALL_PATHS=("$LOG_DIR/seerr.log" "$LOG_DIR/seerr.log.1")
+}
+
+_remove() {
+    # Every path removed here is under HOME
+    [[ -n "$HOME" && "$HOME" != "/" ]] || _fail "HOME does not name a home folder, so nothing was removed."
+    _step "Stopping and disabling Seerr services..."
+    systemctl --user disable --now seerr-proxy 2>/dev/null || true
+    systemctl --user disable --now seerr 2>/dev/null || true
+    sleep 2
+
     local p left=0
-    for p in "${seerr_paths[@]}"; do
+    _remove_paths
+    for p in "${UNINSTALL_PATHS[@]}"; do
         if [[ -e "$p" || -L "$p" ]]; then
             rm -rf "$p" 2>/dev/null || true
         fi
@@ -6347,108 +6449,89 @@ _remove() {
     _ok "Seerr uninstalled"
 }
 
-_clean_start() {
-    local purge_ombi="${1:-0}" dir question left=0
-    local -a found=() backups=() folders=() leftovers=()
-    [[ -n "$HOME" && "$HOME" != "/" ]] || _fail "HOME does not name a home folder, so nothing was removed."
-
-    # What earlier runs left beside the app goes too: each folder can hold a database and API keys.
-    # The card names every one, and only those it named are removed.
-    [[ ! -e "$SEERR_PREVIOUS_DIR" && ! -L "$SEERR_PREVIOUS_DIR" ]] ||
-        folders+=("${C_MUTED}${G_BULLET} ~/seerr.previous (an older app folder)${C_RESET}")
-    _leftovers_find
-    for dir in ${LEFTOVER_DIRS[@]+"${LEFTOVER_DIRS[@]}"}; do
-        leftovers+=("$dir")
-        folders+=("${C_MUTED}${G_BULLET} $(_leftover_describe "$dir")${C_RESET}")
-    done
-
-    # The backups go too, so the card names every one of them
-    while IFS= read -r dir; do
-        [[ -z "$dir" ]] || found+=("${C_MUTED}${G_BULLET} $(_backup_describe "$dir")${C_RESET}")
-    done < <(_backup_list)
-    while IFS= read -r dir; do
-        [[ -z "$dir" ]] || found+=("${C_MUTED}${G_BULLET} files set aside by a recovery: ${dir##*/}${C_RESET}")
-    done < <(_replaced_dirs)
-    ((${#found[@]} == 0)) || backups=("${C_TEXT}These backups are removed as well:${C_RESET}" "${found[@]}")
-
-    echo ""
-    if [[ "$purge_ombi" -eq 1 ]]; then
-        _draw_card "$C_RED" "$C_RED" "${G_WARN}  CLEAN START — PURGE OMBI & SEERR" \
-            "${C_TEXT}This will completely remove BOTH Ombi AND Seerr:${C_RESET}" \
-            "${C_MUTED}${G_BULLET} sudo box remove ombi + ~/Apps/Ombi + ~/.config/ombi${C_RESET}" \
-            "${C_MUTED}${G_BULLET} ~/seerr + ~/.config/seerr + systemd units + locks/logs${C_RESET}" \
-            ${folders[@]+"${folders[@]}"} \
-            ${backups[@]+"${backups[@]}"}
-        question="Purge both Ombi and Seerr permanently?"
+# Remove Ombi for an uninstall that was asked to: the host's own removal, the process when it still
+# runs, and the files that are left of it. What an earlier run could not say about turning Ombi off
+# no longer holds once the host has removed Ombi, so its record goes without a word. When the host's
+# removal failed, nothing is left for a next run, which may never come after an uninstall: with
+# Ombi's files gone the record goes, and the closing warning says that nothing is left to turn on
+# again; with one of them still there it is said at once, with the commands that turn Ombi on. Needs
+# the lock. Status 1 when one of the files could not be removed.
+_uninstall_ombi() {
+    local p left=0 by_host=1 earlier=""
+    _step "Running 'sudo box remove ombi'..."
+    UNINSTALL_OMBI_STARTED=1
+    if sudo box remove ombi; then
+        UNINSTALL_OMBI_GONE=1
+        UNINSTALL_OMBI_STARTED=0
+        _ombi_off_report quiet
     else
-        _draw_card "$C_RED" "$C_RED" "${G_WARN}  CLEAN START — PURGE SEERR" \
-            "${C_TEXT}This will completely purge all Seerr files & logs (Ombi untouched):${C_RESET}" \
-            "${C_MUTED}${G_BULLET} ~/seerr + ~/.config/seerr + systemd units + locks/logs${C_RESET}" \
-            ${folders[@]+"${folders[@]}"} \
-            ${backups[@]+"${backups[@]}"}
-        question="Purge all Seerr files and logs permanently?"
+        UNINSTALL_OMBI_STARTED=0
+        by_host=0
+        _info "'sudo box remove ombi' returned an error (or Ombi was not installed) — continuing cleanup"
     fi
-    echo ""
-    if ! _confirm "$question"; then
-        _info "Aborted. Nothing was removed."
-        return 0
-    fi
-    echo ""
-    # A change running in another copy depends on the backups this removes
-    _action_lock
-    # An earlier run that turned Ombi off and could tell nobody: its record goes with the backups.
-    # Not said of an Ombi that is removed here as well.
-    [[ "$purge_ombi" -eq 1 ]] || _ombi_off_report
 
-    if [[ "$purge_ombi" -eq 1 ]]; then
-        _step "Running 'sudo box remove ombi'..."
-        if ! sudo box remove ombi; then
-            _info "'sudo box remove ombi' returned an error (or Ombi was not installed) — continuing cleanup"
+    pkill -TERM -u "$(whoami)" -f 'Apps/Ombi/Ombi' 2>/dev/null || true
+    sleep 1
+
+    _uninstall_ombi_paths
+    for p in "${UNINSTALL_PATHS[@]}"; do
+        if [[ -e "$p" || -L "$p" ]]; then
+            _step "Removing leftover Ombi path: $p"
+            rm -rf "$p" 2>/dev/null || true
         fi
-
-        pkill -TERM -u "$(whoami)" -f 'Apps/Ombi/Ombi' 2>/dev/null || true
-        sleep 1
-
-        local ombi_paths=(
-            "$HOME/Apps/Ombi"
-            "$HOME/.config/ombi"
-            "$INSTALL_DIR/.ombi.lock"
-        )
-        local p
-        for p in "${ombi_paths[@]}"; do
-            if [[ -e "$p" || -L "$p" ]]; then
-                _step "Removing leftover Ombi path: $p"
-                rm -rf "$p" 2>/dev/null || true
-            fi
-            if [[ -e "$p" || -L "$p" ]]; then
-                _warn "Could not remove $p (check permissions)"
-                left=1
-            fi
-        done
-    fi
-
-    _remove || left=1
-    for dir in ${leftovers[@]+"${leftovers[@]}"}; do
-        _leftover_remove "$dir"
-        [[ ! -e "$dir" && ! -L "$dir" ]] || left=1
+        if [[ -e "$p" || -L "$p" ]]; then
+            _warn "Could not remove $p (check permissions)"
+            left=1
+        fi
     done
-    rm -f "$LOG_DIR/seerr.log" "$LOG_DIR/seerr.log.1" 2>/dev/null || true
-    # The lock goes with it
+    if [[ "$left" -ne 0 ]]; then
+        # Ombi can still be there, so what an earlier run could not say still holds. After the
+        # host's own removal its record is gone already.
+        _ombi_off_report
+        return 1
+    fi
+    if [[ "$by_host" -eq 1 ]]; then
+        _ok "Ombi removed"
+    else
+        if [[ -f "$OMBI_OFF_FILE" ]]; then
+            _ombi_off_report quiet
+            earlier=". An earlier run of this script had turned Ombi off: nothing is left of it to turn on again"
+        fi
+        _warn "'sudo box remove ombi' returned an error: Ombi's files were removed all the same${earlier}"
+    fi
+}
+
+# Remove what earlier runs left beside the app, for an uninstall that was asked to: the folders its
+# card named and no others, and the installer's two logs. Status 1 when something is still there.
+_uninstall_leftovers() {
+    local path left=0
+    for path in ${UNINSTALL_NAMED_DIRS[@]+"${UNINSTALL_NAMED_DIRS[@]}"}; do
+        _leftover_remove "$path"
+        [[ ! -e "$path" && ! -L "$path" ]] || left=1
+    done
+    _uninstall_log_paths
+    for path in "${UNINSTALL_PATHS[@]}"; do
+        rm -f "$path" 2>/dev/null || true
+        if [[ -e "$path" || -L "$path" ]]; then
+            _warn "Could not remove $path (check permissions)"
+            left=1
+        fi
+    done
+    [[ "$left" -eq 0 ]] || return 1
+    _ok "Leftover files removed"
+}
+
+# Remove the backup folder with all it holds, for an uninstall that was asked to: only ever the one
+# in the home folder. The lock goes with it. Status 1 when the folder is still there.
+_uninstall_backups() {
     if [[ "$BACKUP_ROOT" == "$HOME/.config/seerr-backups" ]]; then
         rm -rf "$BACKUP_ROOT" 2>/dev/null || true
     fi
-    if [[ -e "$BACKUP_ROOT" ]]; then
+    if [[ -e "$BACKUP_ROOT" || -L "$BACKUP_ROOT" ]]; then
         _warn "Could not remove $BACKUP_ROOT, which can hold API keys"
-        left=1
-    fi
-    if [[ "$left" -eq 1 ]]; then
-        _warn "Clean start is not complete: see above for what is left"
         return 1
-    elif [[ "$purge_ombi" -eq 1 ]]; then
-        _ok "Clean start complete: both Ombi and Seerr have been purged"
-    else
-        _ok "Clean start complete: all Seerr files and logs have been purged"
     fi
+    _ok "Backups removed: $BACKUP_ROOT"
 }
 
 _status_summary() {
@@ -6671,7 +6754,7 @@ _leftovers_find() {
     done
 }
 
-# Print what Clean Start's card says about one of those folders  $1 = folder
+# Print what the card of an uninstall says about one of those folders  $1 = folder
 _leftover_describe() {
     local name="${1##*/}" kind="an older app folder"
     [[ "$name" != "${SEERR_DIR##*/}".failed-* ]] || kind="a build that failed"
@@ -6964,15 +7047,30 @@ _action_restore() {
     _info "What was there before the restore is in $BACKUP_DIR"
 }
 
-# Print the folder an uninstall removes that a data folder is, or lies inside: by its name, or,
-# through a link, by where it really is. Status 1 when it is outside all of them.  $1 = data folder
+# Print where a path really is, with every link on the way to it followed: a folder, or else a file
+# or what a link names. Status 1 when that cannot be told.  $1 = path
+_real_path() {
+    local real
+    real="$(cd -P -- "$1" 2>/dev/null && pwd -P)" || real="$(readlink -f -- "$1" 2>/dev/null)" || return 1
+    [[ -n "$real" ]] || return 1
+    printf '%s\n' "$real"
+}
+
+# Print the first of the paths an uninstall removes that a part of the data is, or lies inside: by
+# its name, or, through a link, by where it really is. Status 1 when it is outside all of them.
+# A path that is removed and is itself a link goes as a link, and what it leads to stays: data in
+# that place is not inside it, unless LINKS_COUNT is 1, for a path that something else than this
+# script removes.
+# $1 = the data folder, or a folder or file in it  $2... = the paths that are removed
 _removed_folder_of() {
     local dir="$1" real folder folder_real
-    real="$(cd -P -- "$dir" 2>/dev/null && pwd -P)" || real=""
-    for folder in "$SEERR_DIR" "$SEERR_PREVIOUS_DIR" "$CONFIG_DIR"; do
+    shift
+    real="$(_real_path "$dir")" || real=""
+    for folder in "$@"; do
         if [[ "$dir" != "$folder" && "$dir" != "$folder"/* ]]; then
             [[ -n "$real" ]] || continue
-            folder_real="$(cd -P -- "$folder" 2>/dev/null && pwd -P)" || continue
+            [[ ! -L "$folder" || "${LINKS_COUNT:-0}" -eq 1 ]] || continue
+            folder_real="$(_real_path "$folder")" || continue
             [[ "$real" == "$folder_real" || "$real" == "$folder_real"/* ]] || continue
         fi
         printf '%s\n' "$folder"
@@ -6984,87 +7082,258 @@ _removed_folder_of() {
 # An uninstall removes whole folders, and its backup takes the files of the two data folders this
 # script manages and no others. Data that Seerr keeps in a folder of its own is not touched where
 # that folder is outside the ones that are removed. Inside one of them it would be deleted without a
-# copy anywhere, so the uninstall ends here, before anything is stopped. So it does when the unit
-# names that folder in a form that cannot be read. Needs _detect.
+# copy anywhere, so the uninstall ends here, before anything is stopped. So it does when the folder
+# is outside them and a link in it leads into one: its db folder, the database file or its
+# settings.json. And so it does when the unit names that folder in a form that cannot be read. What
+# is removed is every path of Seerr, with Leftover files the folders the card named and the
+# installer's logs, and with Ombi the paths of Ombi: each as the step that removes it has it. Needs
+# _detect.
 _uninstall_refuse_unmanaged_data() {
-    local dir="$DET_DATA_DIR" folder
+    local dir="$DET_DATA_DIR" part real folder="" by="" what_is="it is"
+    local -a seerr_paths=() left_paths=() ombi_paths=()
     [[ "$DET_DATA_KIND" == "other" ]] || return 0
     # Where the data is cannot be told, so neither can whether it is inside a folder that is removed
     [[ -n "$dir" ]] ||
-        _fail "${SYSTEMD_DIR}/seerr.service sets CONFIG_DIRECTORY in a way this script cannot read, so it cannot tell whether Seerr's data is inside a folder that an uninstall removes. That data is in no backup. Correct that line first, then run the uninstall again. Nothing was removed."
+        _fail "${SYSTEMD_DIR}/seerr.service sets CONFIG_DIRECTORY in a way this script cannot read, so it cannot tell whether Seerr's data is inside a folder that an uninstall removes. That data is in no backup. Correct that line first, then run the uninstall again, or tick Backups to remove everything with no copy kept. Nothing was removed."
     # Seerr reads a name that does not start at / from the folder it is started in, the app folder
     [[ "$dir" == /* ]] || dir="$SEERR_DIR/$dir"
     # A folder that is provably not there holds nothing
     _path_state "$dir"
     [[ $? -ne 1 ]] || return 0
-    folder="$(_removed_folder_of "$dir")" || return 0
-    _fail "Seerr keeps its data in ${dir}, which this script does not manage: it is in no backup, and it is inside ${folder}, which an uninstall removes. Move it out of there first, then run the uninstall again. Nothing was removed."
+    _remove_paths
+    seerr_paths=("${UNINSTALL_PATHS[@]}")
+    if [[ "$UNINSTALL_LEFTOVERS" -eq 1 ]]; then
+        _uninstall_log_paths
+        left_paths=(${UNINSTALL_NAMED_DIRS[@]+"${UNINSTALL_NAMED_DIRS[@]}"} "${UNINSTALL_PATHS[@]}")
+    fi
+    if [[ "$UNINSTALL_OMBI" -eq 1 ]]; then
+        _uninstall_ombi_paths
+        ombi_paths=("${UNINSTALL_PATHS[@]}")
+    fi
+    # Seerr follows a link, so its database and its settings can be somewhere else than the folder
+    for part in "$dir" "$dir/db" "$dir/db/db.sqlite3" "$dir/settings.json"; do
+        # What is provably not there holds nothing
+        _path_state "$part"
+        [[ $? -ne 1 ]] || continue
+        # Where a link leads has to be known: it can be into a folder that is removed
+        if [[ -L "$part" ]] && ! _real_path "$part" > /dev/null; then
+            _fail "Seerr keeps its data in ${dir}, which this script does not manage: it is in no backup, and ${part} is a link that this script could not follow, so it cannot tell whether what it leads to is inside a folder that an uninstall removes. Put what it leads to in its place first, then run the uninstall again, or tick Backups to remove everything with no copy kept. Nothing was removed."
+        fi
+        by="an uninstall"
+        if ! folder="$(_removed_folder_of "$part" "${seerr_paths[@]}")"; then
+            # What an option removes besides. The host removes Ombi with rights of its own, and what
+            # it does with a folder of Ombi that is a link is not known here.
+            if folder="$(_removed_folder_of "$part" ${left_paths[@]+"${left_paths[@]}"})"; then
+                by="an uninstall with Leftover files ticked"
+            elif folder="$(LINKS_COUNT=1 _removed_folder_of "$part" ${ombi_paths[@]+"${ombi_paths[@]}"})"; then
+                by="an uninstall with Ombi ticked"
+            else
+                continue
+            fi
+        fi
+        # The folder is named already. Of a part of it, also where a link leads.
+        if [[ "$part" != "$dir" ]]; then
+            what_is="$part is"
+            real="$(_real_path "$part")" || real=""
+            [[ -z "$real" || "$real" == "$part" ]] || what_is="$part (really $real) is"
+        fi
+        _fail "Seerr keeps its data in ${dir}, which this script does not manage: it is in no backup, and ${what_is} inside ${folder}, which ${by} removes. Move it out of there first, then run the uninstall again, or tick Backups to remove everything with no copy kept. Nothing was removed."
+    done
+    return 0
 }
 
-# Uninstall with a backup kept. Nothing is removed while Seerr still runs, or without a backup unless
-# the user says so. No checks and no record of a change in progress. An older app folder that holds
+# One option of an uninstall, on two rows: its box, name, badge and key, and under them what it
+# removes  $1 = 1 when it is ticked  $2 = name  $3 = key  $4 = what it removes
+_uninstall_option_row() {
+    if [[ "$1" -eq 1 ]]; then
+        _style_text "$4" "$C_CYAN" -
+        printf '    %b[x]%b %b%b%-18s%b %b ON %b  %b %s %b\033[K\n        %b(%s)%b\033[K\n' \
+            "$C_GREEN" "$C_RESET" "$C_BOLD" "$C_TEXT" "$2" "$C_RESET" \
+            "$C_BADGE_ON" "$C_RESET" "$C_KEY" "$3" "$C_RESET" "$C_CYAN" "$REPLY" "$C_RESET"
+    else
+        _style_text "$4" "$C_MUTED" -
+        printf '    %b[ ]%b %b%-18s%b %b OFF %b %b %s %b\033[K\n        %b(%s)%b\033[K\n' \
+            "$C_MUTED" "$C_RESET" "$C_TEXT" "$2" "$C_RESET" \
+            "$C_BADGE_OFF" "$C_RESET" "$C_KEY" "$3" "$C_RESET" "$C_MUTED" "$REPLY" "$C_RESET"
+    fi
+}
+
+# Ask what an uninstall removes besides Seerr, before anything else of it. Every option is off until
+# its key ticks it. Ombi is offered only where it can be there: with the menu's proxy option on, with
+# Seerr installed behind the proxy, or with Ombi's lock file. Elsewhere no key ticks it. The screen
+# only draws and reads keys: it takes no lock and changes nothing. Enter sets UNINSTALL_BACKUPS,
+# UNINSTALL_LEFTOVERS and UNINSTALL_OMBI. Status 1, with none of them set, when the user cancels or
+# the input ends (a dropped session).  $1 = 1 with the menu's proxy option on
+_uninstall_options() {
+    local backups=0 leftovers=0 ombi=0 has_ombi=0 chosen=0 count key seq more
+    # What a key of more than three bytes has sent so far, short of the byte that ends it
+    local unfinished='^\[[0-9;]*$'
+    if [[ "${1:-0}" -eq 1 || "$(_installed_proxy_mode)" == "1" || -e "$INSTALL_DIR/.ombi.lock" ]]; then
+        has_ombi=1
+    fi
+    count="$(_backup_list | grep -c '')"
+    [[ "$count" =~ ^[1-9][0-9]*$ ]] || count="none"
+
+    tput civis 2>/dev/null || true
+    printf '\033[2J\033[H'
+    while true; do
+        # Drawn over the last drawing, which had the same rows
+        printf '\033[H\033[K\n'
+        _draw_card "$C_RED" "$C_RED" "${G_WARN}  UNINSTALL SEERR" \
+            "${C_TEXT}An uninstall always removes Seerr with its settings and database:${C_RESET}" \
+            "${C_MUTED}${G_BULLET} ~/seerr + ~/.config/seerr + systemd units + lock/runtime logs${C_RESET}" \
+            "${C_TEXT}A backup of the settings and database is kept in${C_RESET}" \
+            "${C_TEXT}~/.config/seerr-backups, unless Backups is ticked below.${C_RESET}"
+        printf '\033[K\n  %bALSO REMOVE%b\033[K\n' "$C_MUTED" "$C_RESET"
+        _uninstall_option_row "$backups" "Backups" b "every backup in ~/.config/seerr-backups: $count found"
+        _uninstall_option_row "$leftovers" "Leftover files" l "older app folders, failed builds and the installer's logs"
+        [[ "$has_ombi" -eq 0 ]] ||
+            _uninstall_option_row "$ombi" "Ombi" m "sudo box remove ombi, ~/Apps/Ombi, ~/.config/ombi"
+        printf '\033[K\n'
+        _note "Nothing is removed yet: the next screen lists it all and asks first."
+
+        # The key bar: the last row, left without a newline
+        printf '  %b b %b %bBackups%b  %b l %b %bLeftovers%b  ' \
+            "$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET" "$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET"
+        [[ "$has_ombi" -eq 0 ]] || printf '%b m %b %bOmbi%b  ' "$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET"
+        printf '%b a %b %bAll%b  %b Enter %b %bContinue%b  %b q %b %bCancel%b\033[K\033[J' \
+            "$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET" "$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET" \
+            "$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET"
+
+        key=""
+        # Input closed (dropped session, no terminal): cancelled, as by q
+        IFS= read -rsn1 key || break
+        case "$key" in
+            $'\x1b')
+                # Esc alone cancels. An arrow or function key sends more bytes after Esc, up to the
+                # one that ends it: none of them is a key here, where a letter ticks an option.
+                read -rsn2 -t 0.05 seq || seq=""
+                [[ -n "$seq" ]] || break
+                while [[ "$seq" =~ $unfinished ]] && IFS= read -rsn1 -t 0.05 more && [[ -n "$more" ]]; do
+                    seq+="$more"
+                done
+                ;;
+            b | B) backups=$((1 - backups)) ;;
+            l | L) leftovers=$((1 - leftovers)) ;;
+            m | M) [[ "$has_ombi" -eq 0 ]] || ombi=$((1 - ombi)) ;;
+            a | A)
+                # All that are shown, or none when all of them were on already
+                if ((backups + leftovers + ombi == 2 + has_ombi)); then
+                    backups=0 leftovers=0 ombi=0
+                else
+                    backups=1 leftovers=1 ombi=$has_ombi
+                fi
+                ;;
+            "")
+                chosen=1
+                break
+                ;;
+            q | Q) break ;;
+        esac
+    done
+
+    tput cnorm 2>/dev/null || true
+    # End the row of the key bar, and leave a blank row below the screen
+    printf '\n\n'
+    [[ "$chosen" -eq 1 ]] || return 1
+    UNINSTALL_BACKUPS=$backups
+    UNINSTALL_LEFTOVERS=$leftovers
+    UNINSTALL_OMBI=$ombi
+}
+
+# Uninstall, as the three options have it. With none of them a backup is kept: nothing is removed
+# while Seerr still runs, or without a backup unless the user says so, an older app folder that holds
 # data is kept under another name, and so is everything else earlier runs left beside the app: each
 # is named, as it can hold API keys. Data that Seerr keeps in a folder this script does not manage is
-# in no backup: the uninstall is refused while such a folder is inside one that it removes.
+# in no backup: the uninstall is refused while such a folder is inside one that it removes, by an
+# option as well.
+# UNINSTALL_BACKUPS: no backup is taken, the backup folder goes, and nothing is refused, as nothing
+# is promised to be kept. UNINSTALL_LEFTOVERS: what earlier runs left goes too, as far as the card
+# named it. UNINSTALL_OMBI: Ombi is removed first. No checks and no record of a change in progress.
+# Status 1 when the uninstall was not carried out or something could not be removed.
 _action_uninstall() {
-    local stopped="" dir
+    local stopped="" dir named left=0
+    # Every path removed here is under HOME
+    [[ -n "$HOME" && "$HOME" != "/" ]] || _fail "HOME does not name a home folder, so nothing was removed."
     if ! _confirm_uninstall; then
         _info "Aborted. Nothing was removed."
         return 0
     fi
     echo ""
+    # A change running in another copy depends on the backups, which can be removed here
     _action_lock
     _detect
-    _uninstall_refuse_unmanaged_data
+    [[ "$UNINSTALL_BACKUPS" -eq 1 ]] || _uninstall_refuse_unmanaged_data
     # An earlier run that turned Ombi off and could tell nobody: Seerr goes, so it is said whatever
-    # the mode
-    _ombi_off_report
-    # What a killed run had stopped counts as running
-    stopped="$(cat "$STOPPED_FILE" 2>/dev/null)"
-    TXN_SEERR_WAS_ACTIVE=0 TXN_PROXY_WAS_ACTIVE=0
-    ! { _txn_unit_running seerr || _has_line "$stopped" seerr; } || TXN_SEERR_WAS_ACTIVE=1
-    ! { _txn_unit_running seerr-proxy || _has_line "$stopped" seerr-proxy; } || TXN_PROXY_WAS_ACTIVE=1
-    # Written down first, so that the run after one killed here starts them again
-    _txn_record_stop || _fail "Could not write $STOPPED_FILE. Nothing was removed."
-    TXN_STOPPED=1
-    _step "Stopping Seerr to back up its data..."
-    systemctl --user stop seerr-proxy 2>/dev/null
-    systemctl --user stop seerr 2>/dev/null
-    if ! _seerr_is_stopped; then
-        _txn_restart_stopped
-        _fail "Seerr could not be stopped. Nothing was removed."
-    fi
+    # the mode. Not of an Ombi that is removed here.
+    [[ "$UNINSTALL_OMBI" -eq 1 ]] || _ombi_off_report
     BACKUP_DIR=""
-    # Always, whatever looks installed: what is left of an install (a settings.old.json, the
-    # installer's own record) is removed below as well
-    if ! _backup_create uninstall full && ! _confirm "No backup could be made. Uninstall anyway?"; then
-        _txn_restart_stopped
-        _info "Nothing was removed."
-        _lock_release
-        return 1
+    KEPT_PREVIOUS=""
+    if [[ "$UNINSTALL_BACKUPS" -ne 1 ]]; then
+        # What a killed run had stopped counts as running
+        stopped="$(cat "$STOPPED_FILE" 2>/dev/null)"
+        TXN_SEERR_WAS_ACTIVE=0 TXN_PROXY_WAS_ACTIVE=0
+        ! { _txn_unit_running seerr || _has_line "$stopped" seerr; } || TXN_SEERR_WAS_ACTIVE=1
+        ! { _txn_unit_running seerr-proxy || _has_line "$stopped" seerr-proxy; } || TXN_PROXY_WAS_ACTIVE=1
+        # Written down first, so that the run after one killed here starts them again
+        _txn_record_stop || _fail "Could not write $STOPPED_FILE. Nothing was removed."
+        TXN_STOPPED=1
+        _step "Stopping Seerr to back up its data..."
+        systemctl --user stop seerr-proxy 2>/dev/null
+        systemctl --user stop seerr 2>/dev/null
+        if ! _seerr_is_stopped; then
+            _txn_restart_stopped
+            _fail "Seerr could not be stopped. Nothing was removed."
+        fi
+        # Always, whatever looks installed: what is left of an install (a settings.old.json, the
+        # installer's own record) is removed below as well
+        if ! _backup_create uninstall full && ! _confirm "No backup could be made. Uninstall anyway?"; then
+            _txn_restart_stopped
+            _info "Nothing was removed."
+            _lock_release
+            return 1
+        fi
+        # A backup that holds no file would only be offered for a restore later
+        if [[ -n "$BACKUP_DIR" ]] && ! _backup_holds_a_file "$BACKUP_DIR"; then
+            _backup_remove "$BACKUP_DIR"
+            BACKUP_DIR=""
+        fi
     fi
-    # A backup that holds no file would only be offered for a restore later
-    if [[ -n "$BACKUP_DIR" ]] && ! _backup_holds_a_file "$BACKUP_DIR"; then
-        _backup_remove "$BACKUP_DIR"
-        BACKUP_DIR=""
-    fi
-    if ! _keep_previous_data; then
+    # With Leftover files the card named ~/seerr.previous and the user chose to remove it. One that
+    # the card did not name is kept when it holds data, as it is without the option.
+    if [[ "$UNINSTALL_LEFTOVERS" -ne 1 || "$UNINSTALL_NAMED_PREVIOUS" -ne 1 ]] && ! _keep_previous_data; then
         _txn_restart_stopped
         _fail "Could not move $SEERR_PREVIOUS_DIR, which holds settings or a database that are in no backup, to $KEPT_PREVIOUS. Nothing was removed."
     fi
+    # Ombi first, while nothing of Seerr is removed and what was stopped still counts as stopped:
+    # after an interrupt in the host's own removal, Seerr is started again. After one that comes
+    # once the host has removed Ombi, the run also says where that leaves the uninstall.
+    [[ "$UNINSTALL_OMBI" -ne 1 ]] || _uninstall_ombi || left=1
     TXN_STOPPED=0
-    # Before anything is removed: after an interrupt in the middle of it, either record would have
-    # the next run start Seerr, or put an earlier backup back, on an install that is half removed
+    UNINSTALL_OMBI_GONE=0
+    # Before anything of Seerr is removed: after an interrupt in the middle of it, either record
+    # would have the next run start Seerr, or put an earlier backup back, on an install that is half
+    # removed
     _marker_clear || _warn "Could not remove $MARKER_FILE"
     rm -f "$STOPPED_FILE"
-    _remove
+    _remove || left=1
+    [[ "$UNINSTALL_LEFTOVERS" -ne 1 ]] || _uninstall_leftovers || left=1
+    [[ "$UNINSTALL_BACKUPS" -ne 1 ]] || _uninstall_backups || left=1
     [[ -z "$BACKUP_DIR" ]] || _ok "Backup kept at: $BACKUP_DIR"
     [[ -z "$KEPT_PREVIOUS" ]] || _ok "An older app folder with data in it was kept at: $KEPT_PREVIOUS"
+    # Not of a folder the card named for removal: what is left of one was said as it was removed
+    named="$(printf '%s\n' ${UNINSTALL_NAMED_DIRS[@]+"${UNINSTALL_NAMED_DIRS[@]}"})"
     _leftovers_find
     for dir in ${LEFTOVER_DIRS[@]+"${LEFTOVER_DIRS[@]}"}; do
-        [[ "$dir" == "$KEPT_PREVIOUS" ]] || _info "Kept, remove by hand if you no longer need it: $dir"
+        [[ "$dir" == "$KEPT_PREVIOUS" ]] || _has_line "$named" "$dir" ||
+            _info "Kept, remove by hand if you no longer need it: $dir"
     done
-    _lock_release
+    # A lock that went with the backup folder is released without a word
+    _lock_release || left=1
+    if [[ "$left" -eq 1 ]]; then
+        _warn "The uninstall is not complete: see above for what is left"
+        return 1
+    fi
 }
 
 # Print whether the option "Auto-Configure Apps" is on when the menu opens (1) or off (0): as it was
@@ -7222,23 +7491,9 @@ _menu() {
             actions+=("restore")
         fi
 
-        if [[ $checked -eq 1 ]]; then
-            titles+=("Uninstall Seerr" "Clean Start" "Exit")
-            descs+=(
-                "Remove Seerr services, app files & config"
-                "Purge both Ombi and Seerr completely"
-                "Quit installer"
-            )
-            actions+=("uninstall" "clean_start" "exit")
-        else
-            titles+=("Uninstall Seerr" "Clean Start" "Exit")
-            descs+=(
-                "Remove Seerr services, app files & config"
-                "Purge all Seerr services, configs, locks & logs"
-                "Quit installer"
-            )
-            actions+=("uninstall" "clean_start" "exit")
-        fi
+        titles+=("Uninstall Seerr" "Exit")
+        descs+=("Remove Seerr; choose what else goes" "Quit installer")
+        actions+=("uninstall" "exit")
 
         local count=${#titles[@]}
         # An option that was switched changed the list: the highlight stays on the action it was
@@ -7255,7 +7510,7 @@ _menu() {
         fi
 
         # A terminal too short for the drawing gets a compact one, so that the header card, which
-        # holds the line "Problems found", does not scroll off: the largest menu then takes 22 rows
+        # holds the line "Problems found", does not scroll off: the largest menu then takes 21 rows
         local cols layout
         cols="$(_term_size cols)"
         layout="$(_menu_layout "$(_term_size lines)" "$count" "$checked" "$has_detected_apps" "$problems" \
@@ -7453,12 +7708,12 @@ _main() {
             _action_restore
             ;;
         "uninstall")
+            if ! _uninstall_options "$USE_OMBI_PROXY"; then
+                _info "Aborted. Nothing was removed."
+                exit 0
+            fi
             printf '\033[2J\033[H'
-            _action_uninstall
-            ;;
-        "clean_start")
-            printf '\033[2J\033[H'
-            _clean_start "$USE_OMBI_PROXY"
+            _action_uninstall || exit 1
             ;;
         "exit")
             _info "Bye!"

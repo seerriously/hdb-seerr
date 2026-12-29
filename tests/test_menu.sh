@@ -1,5 +1,5 @@
 #!/bin/bash
-# The interactive menu: the two checkboxes and the keys that toggle them.
+# The interactive menu: the two checkboxes and the keys that toggle them. The options of an uninstall.
 # shellcheck source=tests/lib.sh
 # shellcheck disable=SC2317,SC2329 # tests and their stubs are called by tests/run.sh, not from here
 
@@ -125,7 +125,7 @@ test_menu_lists_auto_configure_when_the_one_rule_for_it_says_so() {
 
 # --- The size of the drawing -------------------------------------------------
 
-# The largest menu there is: the proxy, three apps to link, a backup and a problem. It lists 9 actions.
+# The largest menu there is: the proxy, three apps to link, a backup and a problem. It lists 8 actions.
 s_largest_menu() {
     fx_ours proxy
     fake_unit seerr.service inactive enabled
@@ -150,33 +150,41 @@ s_drawn_rows() {
     printf '%s\n' "$(($(s_drawing | wc -l) + 1))"
 }
 
-# Print the columns of the widest line of the drawing the menu made last: without its colours, and
-# with each glyph counted as the one column it takes
-s_widest_row() {
-    s_drawing | LC_ALL=C sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g' -e 's/[\xc0-\xff][\x80-\xbf]*/?/g' |
+# Print the columns of the widest line of a drawing on stdin: without its colours, and with each
+# glyph counted as the one column it takes
+s_widest() {
+    LC_ALL=C sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g' -e 's/[\xc0-\xff][\x80-\xbf]*/?/g' |
         LC_ALL=C awk '{ if (length($0) > widest) widest = length($0) } END { print widest + 0 }'
 }
 
+# Print the columns of the widest line of the drawing the menu made last
+s_widest_row() {
+    s_drawing | s_widest
+}
+
 test_menu_rows_are_counted_for_both_drawings() {
-    # The smallest menu lists 6 actions; the largest 9, with the proxy, an app to link and a problem
-    t_eq 24 "$(_menu_rows full 6 0 0 0 0)"
-    t_eq 29 "$(_menu_rows full 9 1 1 1 0)"
-    t_eq 31 "$(_menu_rows full 9 1 1 1 2)" "two actions that run on into a second row"
-    t_eq 16 "$(_menu_rows compact 6 0 0 0 0)"
-    t_eq 22 "$(_menu_rows compact 9 1 1 1 0)"
-    t_eq 22 "$(_menu_rows compact 9 1 1 1 2)" "the compact drawing lets no action run on"
-    t_eq full "$(_menu_layout 24 6 0 0 0 0)" "the smallest fits 24 rows as it is"
-    t_eq compact "$(_menu_layout 24 6 0 0 0 1)" "but not with an action that runs on"
-    t_eq compact "$(_menu_layout 24 7 0 0 0 0)" "nor with one action more"
-    t_eq compact "$(_menu_layout 24 9 1 1 1 0)"
-    t_eq full "$(_menu_layout 50 6 0 0 0 2)"
-    t_eq full "$(_menu_layout 50 9 1 1 1 3)"
-    t_eq full "$(_menu_layout 29 9 1 1 1 0)" "the largest fits 29 rows as it is"
-    t_eq compact "$(_menu_layout 28 9 1 1 1 0)"
+    # The smallest menu lists 5 actions; the largest 8, with the proxy, an app to link and a problem
+    t_eq 23 "$(_menu_rows full 5 0 0 0 0)"
+    t_eq 28 "$(_menu_rows full 8 1 1 1 0)"
+    t_eq 30 "$(_menu_rows full 8 1 1 1 2)" "two actions that run on into a second row"
+    t_eq 15 "$(_menu_rows compact 5 0 0 0 0)"
+    t_eq 21 "$(_menu_rows compact 8 1 1 1 0)"
+    t_eq 21 "$(_menu_rows compact 8 1 1 1 2)" "the compact drawing lets no action run on"
+    t_eq full "$(_menu_layout 24 5 0 0 0 0)" "the smallest fits 24 rows as it is"
+    t_eq full "$(_menu_layout 24 5 0 0 0 1)" "and with one action that runs on"
+    t_eq compact "$(_menu_layout 24 5 0 0 0 2)" "but not with two"
+    t_eq full "$(_menu_layout 24 6 0 0 0 0)" "one action more still fits"
+    t_eq compact "$(_menu_layout 24 6 0 0 0 1)" "but not when an action runs on as well"
+    t_eq compact "$(_menu_layout 24 7 0 0 0 0)" "nor do two actions more"
+    t_eq compact "$(_menu_layout 24 8 1 1 1 0)"
+    t_eq full "$(_menu_layout 50 5 0 0 0 2)"
+    t_eq full "$(_menu_layout 50 8 1 1 1 3)"
+    t_eq full "$(_menu_layout 28 8 1 1 1 0)" "the largest fits 28 rows as it is"
+    t_eq compact "$(_menu_layout 27 8 1 1 1 0)"
 }
 
 test_actions_too_wide_for_the_terminal_are_counted_as_two_rows() {
-    local fits="Remove Seerr services, app files & config" wide="Update to latest release, keep settings & repair units"
+    local fits="Remove Seerr; choose what else goes" wide="Update to latest release, keep settings & repair units"
     t_eq 0 "$(_menu_wrapped_rows 80)" "no action"
     t_eq 0 "$(_menu_wrapped_rows 80 "$fits" "Quit installer")"
     t_eq 2 "$(_menu_wrapped_rows 80 "$fits" "$wide" "$wide")"
@@ -200,11 +208,26 @@ test_terminal_size_is_what_tput_says_then_what_bash_keeps_then_24_by_80() {
     t_eq "24 80" "$(_term_size lines) $(_term_size cols)" "no size that can be used"
 }
 
+# The smallest menu fits 24 rows of 80 columns as it is: 23 rows, and one more for the one action
+# that is too wide for 80 columns
 test_smallest_menu_fits_24_rows_of_80_columns() {
     fx_none
     s_term 24 80
-    t_eq 16 "$(s_drawn_rows)"
-    t_eq "$(_menu_rows compact 6 0 0 0 0)" "$(s_drawn_rows)" "the rows counted are the rows drawn"
+    t_eq 23 "$(s_drawn_rows)"
+    t_eq "$(_menu_rows full 5 0 0 0 0)" "$(s_drawn_rows)" "the rows counted are the rows drawn"
+    t_contains "$(cat "$HOME/out")" "DISCLAIMER"
+    # Every line but that one action fits the 80 columns
+    t_eq 1 "$(s_drawing | LC_ALL=C sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g' -e 's/[\xc0-\xff][\x80-\xbf]*/?/g' |
+        LC_ALL=C awk 'length($0) >= 80 { wide++; if (length($0) > 160) wide++ } END { print wide + 0 }')"
+    t_contains "$(s_drawing | grep -a 'Reinstall / Update')" "Update to latest release, keep settings & repair units"
+}
+
+# A terminal a row too short for that gets the compact drawing
+test_smallest_menu_is_drawn_compact_on_a_terminal_that_is_too_short() {
+    fx_none
+    s_term 23 80
+    t_eq 15 "$(s_drawn_rows)"
+    t_eq "$(_menu_rows compact 5 0 0 0 0)" "$(s_drawn_rows)" "the rows counted are the rows drawn"
     (($(s_widest_row) < 80)) || _t_die "a line is $(s_widest_row) columns wide and runs on"
     local out
     out="$(cat "$HOME/out")"
@@ -218,8 +241,8 @@ test_smallest_menu_fits_24_rows_of_80_columns() {
 test_largest_menu_fits_24_rows_of_80_columns_with_its_notice() {
     s_largest_menu
     s_term 24 80
-    t_eq 22 "$(s_drawn_rows)"
-    t_eq "$(_menu_rows compact 9 1 1 1 0)" "$(s_drawn_rows)" "the rows counted are the rows drawn"
+    t_eq 21 "$(s_drawn_rows)"
+    t_eq "$(_menu_rows compact 8 1 1 1 0)" "$(s_drawn_rows)" "the rows counted are the rows drawn"
     (($(s_widest_row) < 80)) || _t_die "a line is $(s_widest_row) columns wide and runs on"
     (($(wc -l < "$HOME/out") <= 24)) || _t_die "more than 24 lines were printed: $(wc -l < "$HOME/out")"
     local out title
@@ -227,10 +250,11 @@ test_largest_menu_fits_24_rows_of_80_columns_with_its_notice() {
     t_contains "$out" "SEERR INSTALLER"
     t_contains "$out" "Problems found: open Status / Help"
     for title in "Install Seerr" "Reinstall / Update" "Configure Subpath Proxy" "Auto-Configure Apps Now" \
-        "Status / Help" "Restore Backup" "Uninstall Seerr" "Clean Start" "Exit" "Use Ombi Subpath Proxy" \
-        "Auto-Configure Apps " "1-9"; do
+        "Status / Help" "Restore Backup" "Uninstall Seerr" "Exit" "Use Ombi Subpath Proxy" \
+        "Auto-Configure Apps " "1-8" "Remove Seerr; choose what else goes"; do
         t_contains "$out" "$title"
     done
+    [[ "$out" != *"Clean Start"* ]] || _t_die "the menu still lists Clean Start"
     # The disclaimer and the Ombi notice are still there, without their frame
     [[ "$out" != *DISCLAIMER* ]] || _t_die "the disclaimer still has its frame"
     t_eq 1 "$(grep -c 'unsupported by official Seerr / Swizzin teams' "$HOME/out")"
@@ -242,30 +266,31 @@ test_largest_menu_fits_24_rows_of_80_columns_with_its_notice() {
 
 test_menu_is_drawn_as_it_is_where_it_fits() {
     fx_none
-    # Two actions of the smallest menu are too wide for 80 columns: 24 rows and 2 more
-    s_term 25 80
-    t_eq 16 "$(s_drawn_rows)" "a row short"
-    s_term 26 80
-    t_eq 24 "$(s_drawn_rows)"
-    (($(s_drawing | wc -l) + 1 + $(_menu_wrapped_rows 80 "Update to latest release, keep settings & repair units" \
-        "Purge all Seerr services, configs, locks & logs") == 26)) || _t_die "the full drawing is not 26 rows"
-    s_term 24 100
-    t_eq 24 "$(s_drawn_rows)" "wide enough for every action"
-    t_eq "$(_menu_rows full 6 0 0 0 0)" "$(s_drawn_rows)" "the rows counted are the rows drawn"
+    # One action of the smallest menu is too wide for 80 columns: 23 rows and 1 more
+    s_term 23 80
+    t_eq 15 "$(s_drawn_rows)" "a row short"
+    s_term 24 80
+    t_eq 23 "$(s_drawn_rows)"
+    (($(s_drawing | wc -l) + 1 + $(_menu_wrapped_rows 80 "Build latest release on standalone URL:port" \
+        "Update to latest release, keep settings & repair units" "Check every part and explain any problem" \
+        "Remove Seerr; choose what else goes" "Quit installer") == 24)) || _t_die "the full drawing is not 24 rows"
+    s_term 23 100
+    t_eq 23 "$(s_drawn_rows)" "wide enough for every action"
+    t_eq "$(_menu_rows full 5 0 0 0 0)" "$(s_drawn_rows)" "the rows counted are the rows drawn"
     local out
     out="$(cat "$HOME/out")"
     t_contains "$out" "DISCLAIMER"
     t_contains "$out" "Press [o] below"
     t_contains "$out" "Update to latest release, keep settings & repair units"
     s_term 50 80
-    t_eq 24 "$(s_drawn_rows)" "and no taller on a tall terminal"
+    t_eq 23 "$(s_drawn_rows)" "and no taller on a tall terminal"
 }
 
 test_largest_menu_is_drawn_as_it_is_on_a_tall_terminal() {
     s_largest_menu
     s_term 50 80
-    t_eq 29 "$(s_drawn_rows)"
-    t_eq "$(_menu_rows full 9 1 1 1 0)" "$(s_drawn_rows)" "the rows counted are the rows drawn"
+    t_eq 28 "$(s_drawn_rows)"
+    t_eq "$(_menu_rows full 8 1 1 1 0)" "$(s_drawn_rows)" "the rows counted are the rows drawn"
     local out
     out="$(cat "$HOME/out")"
     t_contains "$out" "DISCLAIMER & OMBI NOTICE"
@@ -325,4 +350,177 @@ test_another_action_does_not_show_the_status_page() {
     _action_status() { _t_die "Status / Help ran"; }
     _menu_until_action < <(printf '\n') > "$HOME/out"
     t_eq "install" "$MENU_ACTION"
+}
+
+# --- The options of an uninstall ---------------------------------------------
+
+# Show the options of an uninstall, all of them off, and press these keys. What was printed is left
+# in $HOME/out.  $1 = the keys, as printf %b takes them  $2 = 1 with the menu's proxy option on
+s_options() {
+    # shellcheck disable=SC2034 # read by seerr.sh
+    UNINSTALL_BACKUPS=0 UNINSTALL_LEFTOVERS=0 UNINSTALL_OMBI=0
+    _uninstall_options "${2:-0}" < <(printf '%b' "$1") > "$HOME/out"
+}
+
+# Print the options as they are: Backups, Leftover files, Ombi
+s_ticked() {
+    printf '%s %s %s\n' "$UNINSTALL_BACKUPS" "$UNINSTALL_LEFTOVERS" "$UNINSTALL_OMBI"
+}
+
+# Print the drawing the options made last: what was printed between the key before it and the next
+s_last_drawing() {
+    local drawing
+    drawing="$(< "$HOME/out")"
+    [[ "$drawing" == *$'\033[J'* ]] || _t_die "the options did not end their drawing"
+    drawing="${drawing%$'\033[J'*}"
+    printf '%s' "${drawing##*$'\033[J'}"
+}
+
+test_each_key_ticks_its_option_of_the_uninstall() {
+    fx_ours proxy
+    s_options '\n'; t_eq 0 "$?"; t_eq "0 0 0" "$(s_ticked)" "every option is off until its key is pressed"
+    s_options 'b\n'; t_eq 0 "$?"; t_eq "1 0 0" "$(s_ticked)"
+    s_options 'l\n'; t_eq 0 "$?"; t_eq "0 1 0" "$(s_ticked)"
+    s_options 'm\n'; t_eq 0 "$?"; t_eq "0 0 1" "$(s_ticked)"
+    s_options 'BLM\n'; t_eq "1 1 1" "$(s_ticked)" "capitals"
+    s_options 'blb\n'; t_eq "0 1 0" "$(s_ticked)" "the same key again takes the tick away"
+    # Any other key does nothing, a number and a space among them
+    s_options 'x1 jko\n'; t_eq 0 "$?"; t_eq "0 0 0" "$(s_ticked)"
+    # The drawing shows what is ticked
+    s_options 'l\n'
+    t_contains "$(s_last_drawing | grep -a 'Leftover files')" "[x]"
+    t_contains "$(s_last_drawing | grep -a 'Backups')" "[ ]"
+    t_contains "$(s_last_drawing | grep -a 'Ombi  ')" "[ ]"
+}
+
+test_a_ticks_every_option_of_the_uninstall_that_is_shown_or_none() {
+    fx_ours proxy
+    s_options 'a\n'; t_eq 0 "$?"; t_eq "1 1 1" "$(s_ticked)"
+    s_options 'aa\n'; t_eq "0 0 0" "$(s_ticked)"
+    s_options 'A\n'; t_eq "1 1 1" "$(s_ticked)"
+    s_options 'bla\n'; t_eq "1 1 1" "$(s_ticked)" "one was still off"
+    s_options 'blma\n'; t_eq "0 0 0" "$(s_ticked)" "all were on"
+}
+
+# Ombi is offered with the menu's proxy option on, with Seerr installed behind the proxy, or with
+# Ombi's lock file. Where it is not offered no key turns it on.
+test_ombi_is_an_option_of_the_uninstall_only_where_it_can_be_there() {
+    fx_none
+    s_options 'ma\n'; t_eq 0 "$?"; t_eq "1 1 0" "$(s_ticked)"
+    [[ "$(cat "$HOME/out")" != *"Ombi"* && "$(cat "$HOME/out")" != *"ombi"* ]] || _t_die "Ombi was offered"
+    s_options 'aa\n'; t_eq "0 0 0" "$(s_ticked)" "all that are shown were on"
+    s_options 'm\n' 1; t_eq "0 0 1" "$(s_ticked)" "the menu's proxy option"
+    t_contains "$(cat "$HOME/out")" "(sudo box remove ombi, ~/Apps/Ombi, ~/.config/ombi)"
+    mkdir -p "$HOME/.install"; : > "$HOME/.install/.ombi.lock"
+    s_options 'm\n'; t_eq "0 0 1" "$(s_ticked)" "Ombi's lock file"
+    rm -f "$HOME/.install/.ombi.lock"
+    s_options 'm\n'; t_eq "0 0 0" "$(s_ticked)"
+    fx_ours proxy; rm -f "$HOME/.install/.ombi.lock"
+    s_options 'm\n'; t_eq "0 0 1" "$(s_ticked)" "installed behind the proxy"
+    fx_ours standalone
+    s_options 'm\n'; t_eq "0 0 0" "$(s_ticked)" "installed without the proxy"
+}
+
+# q, Esc and input that ends (a dropped session) cancel: nothing is ticked
+test_options_of_the_uninstall_are_cancelled_by_q_esc_and_closed_input() {
+    fx_ours proxy
+    local keys
+    for keys in 'q' 'blmq' 'blmQ' 'blm\033' 'blm' ''; do
+        s_options "$keys"; t_eq 1 "$?" "[$keys]"; t_eq "0 0 0" "$(s_ticked)" "[$keys]"
+    done
+    # Nor is what was ticked before the screen was shown changed
+    UNINSTALL_BACKUPS=0 UNINSTALL_LEFTOVERS=1 UNINSTALL_OMBI=0
+    _uninstall_options 0 < <(printf 'bq') > "$HOME/out"; t_eq 1 "$?"
+    t_eq "0 1 0" "$(s_ticked)"
+}
+
+# An arrow key is three bytes, and with Ctrl or Shift six, the last of them a letter: none of the
+# bytes after Esc is a key here, where Esc alone cancels and b, l, m and a tick
+test_an_arrow_key_does_nothing_on_the_options_of_the_uninstall() {
+    fx_ours proxy
+    s_options '\033[A\033[B\033[C\033[D\n'; t_eq 0 "$?"; t_eq "0 0 0" "$(s_ticked)"
+    s_options 'b\033[A\n'; t_eq 0 "$?"; t_eq "1 0 0" "$(s_ticked)"
+    s_options '\033[1;5A\033[1;5B\033[1;2B\n'; t_eq 0 "$?"; t_eq "0 0 0" "$(s_ticked)" "Ctrl and Shift with an arrow"
+    s_options '\033[3~\033[15~\033OP\n'; t_eq 0 "$?"; t_eq "0 0 0" "$(s_ticked)" "Delete, F5 and F1"
+    s_options '\033[1;5Bl\n'; t_eq 0 "$?"; t_eq "0 1 0" "$(s_ticked)" "the key after it counts"
+}
+
+# The screen only draws and reads keys
+test_options_of_the_uninstall_change_nothing() {
+    fx_ours proxy; fake_unit seerr.service active enabled 4242 0
+    s_options 'blma\n'
+    s_options 'blm\n'; t_eq "1 1 1" "$(s_ticked)"
+    t_nofile "$BACKUP_ROOT"; t_file "$HOME/seerr/env.conf"; t_file "$HOME/.install/.ombi.lock"
+    t_eq active "$(systemctl --user is-active seerr)"
+    t_not_called '^(sudo|pkill|systemctl --user (stop|start|disable|restart)) '
+}
+
+test_options_of_the_uninstall_fit_24_rows_of_80_columns() {
+    fx_ours proxy
+    local n
+    for n in 01 02 03 04 05 06 07 08 09 10 11 12; do
+        mkdir -p "$BACKUP_ROOT/202601$n-000000-update"; printf 'KIND=full\n' > "$BACKUP_ROOT/202601$n-000000-update/manifest"
+    done
+    s_term 24 80
+    s_options 'q'
+    t_eq 18 "$(($(s_drawing | wc -l) + 1))" "with Ombi"
+    (($(s_widest_row) < 80)) || _t_die "a line is $(s_widest_row) columns wide and runs on"
+    local out
+    out="$(s_drawing)"
+    t_contains "$out" "UNINSTALL SEERR"; t_contains "$out" "$G_BULLET ~/seerr + ~/.config/seerr + systemd units + lock/runtime logs"
+    t_contains "$out" "A backup of the settings and database is kept in"
+    t_contains "$out" "unless Backups is ticked below."
+    t_contains "$out" "(every backup in ~/.config/seerr-backups: 12 found)"
+    t_contains "$out" "(older app folders, failed builds and the installer's logs)"
+    t_contains "$out" "(sudo box remove ombi, ~/Apps/Ombi, ~/.config/ombi)"
+    t_contains "$out" " OFF "; t_contains "$out" " b "; t_contains "$out" " l "; t_contains "$out" " m "
+    t_contains "$out" " a "; t_contains "$out" " Enter "; t_contains "$out" " q "
+    [[ "$out" != *"[x]"* && "$out" != *" ON "* ]] || _t_die "an option was on as the screen opened"
+    # With everything ticked it is no larger
+    s_options 'a\n'
+    t_eq 18 "$(($(s_last_drawing | wc -l) + 1))" "with everything ticked"
+    (($(s_last_drawing | s_widest) < 80)) || _t_die "a line is $(s_last_drawing | s_widest) columns wide and runs on"
+    t_eq 3 "$(s_last_drawing | grep -ac '\[x\]')"; t_eq 3 "$(s_last_drawing | grep -ac ' ON ')"
+    # Without Ombi it is two rows less
+    rm -rf "$BACKUP_ROOT" "$HOME/.install/.ombi.lock"; fx_ours standalone
+    s_options 'q'
+    t_eq 16 "$(($(s_drawing | wc -l) + 1))" "without Ombi"
+    (($(s_widest_row) < 80)) || _t_die "a line is $(s_widest_row) columns wide and runs on"
+    t_contains "$(s_drawing)" "(every backup in ~/.config/seerr-backups: none found)"
+}
+
+# Run a whole run in which the menu gave Uninstall Seerr with its proxy option on, as at a terminal:
+# only the test for one is replaced in _main, the rest of it runs as it is. The options and the
+# uninstall are stand-ins that write down in $HOME/ran that they ran. What was printed is left in
+# $HOME/out.  $1 = the status of the options  $2 = the status of the uninstall
+s_run_uninstall() {
+    eval "$(declare -f _main | sed 's/\[\[ ! -t 0 \]\]/! s_terminal/')"
+    [[ "$(declare -f _main)" == *"! s_terminal"* ]] || _t_die "the run no longer asks for a terminal as it did"
+    s_terminal() { return 0; }
+    _preflight() { :; }
+    # shellcheck disable=SC2034 # read by seerr.sh
+    _menu_until_action() { USE_OMBI_PROXY=1 AUTO_CONFIG_APPS=0 MENU_ACTION=uninstall; }
+    S_OPTIONS="$1" S_UNINSTALL="${2:-0}"
+    _uninstall_options() { echo "options $*" >> "$HOME/ran"; return "$S_OPTIONS"; }
+    _action_uninstall() { echo "uninstall" >> "$HOME/ran"; return "$S_UNINSTALL"; }
+    : > "$HOME/ran"
+    ( _main ) > "$HOME/out" 2>&1
+}
+
+# The run shows the options before the uninstall, and ends badly when the uninstall did
+test_main_shows_the_options_before_it_uninstalls() {
+    s_run_uninstall 0 0; t_eq 0 "$?"
+    t_eq "options 1,uninstall" "$(paste -sd, "$HOME/ran")" "the options, with the menu's proxy option, then the uninstall"
+    s_run_uninstall 0 1; t_eq 1 "$?" "the uninstall ended badly"
+    t_eq "options 1,uninstall" "$(paste -sd, "$HOME/ran")"
+    [[ "$(declare -f _main)" != *clean_start* ]] || _t_die "the run still names an action that is gone"
+    [[ "$(declare -F _clean_start)" == "" ]] || _t_die "the function of that action is still there"
+}
+
+# A cancel at the options ends the run there: it says that nothing was removed, does not reach the
+# uninstall, and has not failed
+test_main_ends_at_cancelled_options_without_uninstalling() {
+    s_run_uninstall 1; t_eq 0 "$?"
+    t_eq "options 1" "$(paste -sd, "$HOME/ran")" "the uninstall ran after its options were cancelled"
+    t_contains "$(cat "$HOME/out")" "Aborted. Nothing was removed."
 }

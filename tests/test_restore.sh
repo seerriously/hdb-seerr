@@ -1,6 +1,7 @@
 #!/bin/bash
-# Restore Backup puts data back as a change that can be undone, Uninstall keeps a backup and Clean
-# Start lists what it removes. Nothing is restored or removed without a yes.
+# Restore Backup puts data back as a change that can be undone. Uninstall keeps a backup, and what
+# earlier runs left, unless its options say otherwise, and lists what it removes. Nothing is restored
+# or removed without a yes.
 # shellcheck source=tests/lib.sh
 # shellcheck disable=SC2317,SC2329 # tests and their stubs are called by tests/run.sh and seerr.sh
 
@@ -739,7 +740,7 @@ _t_unmanaged_data() {
 # Nothing was stopped, backed up or removed  $1 = the output  $2 = the folder named  $3 = the data
 _t_uninstall_was_refused() {
     t_contains "$1" "Seerr keeps its data in $2"; t_contains "$1" "Move it out of there first"
-    t_contains "$1" "Nothing was removed."
+    t_contains "$1" "or tick Backups to remove everything with no copy kept. Nothing was removed."
     [[ "$1" != *"Seerr uninstalled"* && "$1" != *"Backup kept at"* ]] || _t_die "the uninstall went on"
     t_eq unmanaged "$(cat "$3/db/db.sqlite3")"; t_file "$3/settings.json"
     t_file "$HOME/seerr/env.conf"; t_file "$HOME/seerr/dist/index.js"; t_file "$HOME/.config/seerr/install.conf"
@@ -813,7 +814,7 @@ test_uninstall_refuses_when_the_unit_names_a_data_folder_that_cannot_be_read() {
     _detect; t_eq "other:" "$DET_DATA_KIND:$DET_DATA_DIR"
     local out; out="$(_action_uninstall 2>&1)"; t_eq 1 "$?"
     t_contains "$out" "sets CONFIG_DIRECTORY in a way this script cannot read"
-    t_contains "$out" "Nothing was removed."
+    t_contains "$out" "or tick Backups to remove everything with no copy kept. Nothing was removed."
     [[ "$out" != *"Seerr uninstalled"* && "$out" != *"Backup kept at"* ]] || _t_die "the uninstall went on"
     t_eq unmanaged "$(cat "$HOME/seerr/data/db/db.sqlite3")"; t_file "$HOME/seerr/data/settings.json"
     t_file "$HOME/seerr/env.conf"; t_file "$HOME/.config/systemd/user/seerr.service"
@@ -865,10 +866,23 @@ test_uninstall_names_the_leftover_folders_it_keeps() {
     t_nofile "$HOME/seerr"
 }
 
-# --- Clean Start -------------------------------------------------------------
+# --- The options of an uninstall ---------------------------------------------
+# Each option adds to what an uninstall removes. With Backups and Leftover files nothing of Seerr is
+# left, and with Ombi nothing of Ombi either.
 
-# What could not be removed is not followed by a line that says all went well
-test_remove_and_clean_start_do_not_end_well_when_something_is_left() {
+# Tick the options of an uninstall  $1 = Backups  $2 = Leftover files  $3 = Ombi (0 when left out)
+_t_tick() {
+    # shellcheck disable=SC2034 # read by seerr.sh
+    UNINSTALL_BACKUPS="$1" UNINSTALL_LEFTOVERS="$2" UNINSTALL_OMBI="${3:-0}"
+}
+
+# The last line of what was printed, without colours and the mark it begins with
+_t_last_line() {
+    tail -n 1 <<< "$1" | sed -e 's/\x1b\[[0-9;]*m//g' -e 's/^[^A-Za-z]*//'
+}
+
+# What could not be removed is not followed by a line that says all went well, and the status says so
+test_remove_and_uninstall_do_not_end_well_when_something_is_left() {
     _t_terminal
     fx_ours standalone
     # shellcheck disable=SC2329 # called by seerr.sh
@@ -877,72 +891,113 @@ test_remove_and_clean_start_do_not_end_well_when_something_is_left() {
     t_contains "$out" "Could not remove $HOME/seerr (check permissions)"
     t_eq "Seerr was not removed completely: see above for what is left" "$(_t_last_line "$out")"
     [[ "$out" != *"Seerr uninstalled"* ]] || _t_die "the uninstall was called done"
-    out="$(_clean_start 0 < <(printf 'y\n') 2>&1)"; t_eq 1 "$?"
-    t_eq "Clean start is not complete: see above for what is left" "$(_t_last_line "$out")"
-    [[ "$out" != *"Clean start complete"* ]] || _t_die "the clean start was called complete"
+    # With no option ticked
+    out="$(_action_uninstall < <(printf 'y\n') 2>&1)"; t_eq 1 "$?"
+    t_contains "$out" "Could not remove $HOME/seerr (check permissions)"
+    t_eq "The uninstall is not complete: see above for what is left" "$(_t_last_line "$out")"
+    [[ "$out" != *"Seerr uninstalled"* ]] || _t_die "the uninstall was called done"
+    t_nofile "$LOCK_FILE"
+    _t_tick 1 1
+    out="$(_action_uninstall < <(printf 'y\n') 2>&1)"; t_eq 1 "$?"
+    t_eq "The uninstall is not complete: see above for what is left" "$(_t_last_line "$out")"
+    [[ "$out" != *"Seerr uninstalled"* ]] || _t_die "the uninstall was called done"
     unset -f rm
-    out="$(_clean_start 0 < <(printf 'y\n') 2>&1)"; t_eq 0 "$?"
-    t_contains "$out" "Seerr uninstalled"; t_contains "$out" "Clean start complete"; t_nofile "$HOME/seerr"
-}
-# The last line of what was printed, without colours and the mark it begins with
-_t_last_line() {
-    tail -n 1 <<< "$1" | sed -e 's/\x1b\[[0-9;]*m//g' -e 's/^[^A-Za-z]*//'
+    out="$(_action_uninstall < <(printf 'y\n') 2>&1)"; t_eq 0 "$?"
+    t_contains "$out" "Seerr uninstalled"; t_nofile "$HOME/seerr"; t_nofile "$BACKUP_ROOT"
+    [[ "$out" != *"is not complete"* ]] || _t_die "an uninstall that left nothing was called incomplete"
 }
 
-test_clean_start_removes_the_backups() {
+# So it is for what each option removes  $1 = the path that cannot be removed  $2... = the options
+_t_uninstall_leaves() {
+    local keep="$1" out
+    shift
+    fx_ours proxy; _detect; _backup_create x settings
+    mkdir -p "$HOME/Apps/Ombi" "$HOME/.config/ombi"; _t_old_app "$HOME/seerr.failed-20260102-000000"
+    echo line > "$HOME/.logs/seerr.log"
+    _t_tick "$@"
+    # shellcheck disable=SC2329 # called by seerr.sh
+    rm() { [[ "${!#}" == "$keep" ]] || command rm "$@"; }
+    out="$(_action_uninstall < <(printf 'y\n') 2>&1)"; t_eq 1 "$?" "$keep"
+    unset -f rm
+    t_contains "$out" "Could not remove $keep"
+    t_eq "The uninstall is not complete: see above for what is left" "$(_t_last_line "$out")"
+    [[ -e "$keep" ]] || _t_die "the fixture did not keep $keep"
+    t_nofile "$HOME/seerr"; t_nofile "$LOCK_FILE"
+    command rm -rf "$keep"
+}
+
+test_uninstall_does_not_end_well_when_an_option_leaves_something() {
+    _t_terminal
+    _t_uninstall_leaves "$HOME/Apps/Ombi" 0 0 1
+    _t_uninstall_leaves "$HOME/seerr.failed-20260102-000000" 0 1
+    _t_uninstall_leaves "$HOME/.logs/seerr.log" 0 1
+    _t_uninstall_leaves "$BACKUP_ROOT" 1 0
+}
+
+test_uninstall_with_backups_removes_the_backups() {
     _t_terminal
     fx_ours standalone; _detect; _backup_create x settings
-    local out; out="$(_clean_start 0 < <(printf 'y\n'))"; t_contains "$out" "These backups are removed as well"; t_nofile "$BACKUP_ROOT"
+    _t_tick 1 1
+    local out; out="$(_action_uninstall < <(printf 'y\n'))"; t_eq 0 "$?"
+    t_contains "$out" "These backups are removed as well"; t_nofile "$BACKUP_ROOT"
+    [[ "$out" != *"Backup kept at"* ]] || _t_die "a backup was announced"
 }
 
 # What an earlier run could not say about Ombi is said before its record goes with the backups. Not
 # when Ombi itself is removed.
-test_clean_start_says_that_an_earlier_run_left_ombi_off() {
+test_uninstall_with_backups_says_that_an_earlier_run_left_ombi_off() {
     _t_terminal
     fx_ours standalone; mkdir -p "$BACKUP_ROOT"; echo 'enable start' > "$OMBI_OFF_FILE"
-    local out; out="$(_clean_start 0 < <(printf 'y\n'))"
+    _t_tick 1 1
+    local out; out="$(_action_uninstall < <(printf 'y\n'))"
     t_contains "$out" "An earlier run turned Ombi off and ended before it could say so, and it is still off"
     t_contains "$out" "sudo box enable ombi"; t_contains "$out" "sudo box start ombi"
     t_not_called '^sudo box'; t_nofile "$BACKUP_ROOT"
     fx_ours standalone; mkdir -p "$BACKUP_ROOT"; echo 'enable start' > "$OMBI_OFF_FILE"
-    out="$(_clean_start 1 < <(printf 'y\n'))"
+    _t_tick 1 1 1
+    out="$(_action_uninstall < <(printf 'y\n'))"
     t_eq "" "$(grep 'turned Ombi off' <<< "$out" || true)"; t_called '^sudo box remove ombi'; t_nofile "$BACKUP_ROOT"
 }
 
-test_clean_start_lists_every_backup_and_set_aside_folder() {
+test_uninstall_with_backups_lists_every_backup_and_set_aside_folder() {
     _t_running
     _t_backup_of ONE; _t_backup_of TWO settings
     mkdir -p "$BACKUP_ROOT/replaced-20260101-000000/config-home"
     local lines; lines="$(while IFS= read -r d; do _backup_describe "$d"; done < <(_backup_list))"
-    local out; out="$(_clean_start 0 < <(printf 'y\n'))"       # no terminal
+    _t_tick 1 1
+    local out; out="$(_action_uninstall < <(printf 'y\n'))"    # no terminal
     t_eq 2 "$(_t_count)"; t_file "$HOME/seerr/env.conf"
     _t_terminal
-    out="$(_clean_start 0 < <(printf 'n\n'))"
+    out="$(_action_uninstall < <(printf 'n\n'))"
     t_contains "$out" "These backups are removed as well:"
     local line
     while IFS= read -r line; do t_contains "$out" "$line"; done <<< "$lines"
     t_contains "$out" "replaced-20260101-000000"
+    t_contains "$out" "No backup is taken, and ~/.config/seerr-backups is removed."
+    [[ "$out" != *"A backup is kept"* ]] || _t_die "a backup was promised"
     t_eq 2 "$(_t_count)"; t_file "$HOME/seerr/env.conf"
-    out="$(_clean_start 0 < <(printf 'y'))"                    # not ended with Enter
+    out="$(_action_uninstall < <(printf 'y'))"                 # not ended with Enter
     t_eq 2 "$(_t_count)"; t_file "$HOME/seerr/env.conf"
 }
 
-test_clean_start_without_backups_lists_none() {
+test_uninstall_with_backups_lists_none_where_there_are_none() {
     _t_terminal
     fx_ours standalone
-    local out; out="$(_clean_start 0 < <(printf 'n\n'))"
+    _t_tick 1 1
+    local out; out="$(_action_uninstall < <(printf 'n\n'))"
     [[ "$out" != *"These backups"* ]] || _t_die "backups were announced"
     [[ "$out" != *"seerr.previous"* && "$out" != *"seerr.failed"* ]] || _t_die "a folder that is not there was listed"
     t_nofile "$BACKUP_ROOT"
 }
 
-test_clean_start_keeps_the_backups_while_another_copy_runs() {
+test_uninstall_keeps_the_backups_while_another_copy_runs() {
     _t_terminal
     _t_running; _t_backup_of ONE
     _t_old_app "$HOME/seerr.failed-20260102-000000"
     _lock_holder_runs() { [[ "$1" == 4321 ]]; }
     echo 4321 > "$LOCK_FILE"
-    local out; out="$(_clean_start 1 < <(printf 'y\n') 2>&1)"; t_eq 1 "$?"
+    _t_tick 1 1 1
+    local out; out="$(_action_uninstall < <(printf 'y\n') 2>&1)"; t_eq 1 "$?"
     t_eq 1 "$(_t_count)"; t_file "$HOME/seerr/env.conf"
     t_file "$HOME/seerr.failed-20260102-000000/config/db/db.sqlite3"
     t_not_called '^(sudo|pkill) '
@@ -950,7 +1005,7 @@ test_clean_start_keeps_the_backups_while_another_copy_runs() {
 
 # What earlier runs left beside the app can hold a database and API keys: the card names each folder
 # and a yes removes exactly those
-test_clean_start_lists_and_removes_the_leftover_folders() {
+test_uninstall_with_leftover_files_lists_and_removes_the_leftover_folders() {
     _t_terminal
     fx_ours standalone
     local previous="$HOME/seerr.previous" kept="$HOME/seerr.previous.kept-20260101-000000"
@@ -961,7 +1016,8 @@ test_clean_start_lists_and_removes_the_leftover_folders() {
     echo MINE > "$HOME/elsewhere/file"; echo MINE > "$HOME/seerr.failed-notes.txt"
     ln -s "$HOME/elsewhere" "$HOME/seerr.failed-link"
 
-    local out; out="$(_clean_start 0 < <(printf 'n\n'))"
+    _t_tick 1 1
+    local out; out="$(_action_uninstall < <(printf 'n\n'))"
     t_contains "$out" "$G_BULLET ~/seerr.previous (an older app folder)"
     t_contains "$out" "$G_BULLET ~/seerr.previous.kept-20260101-000000 (an older app folder)"
     t_contains "$out" "$G_BULLET ~/seerr.failed-20260102-000000 (a build that failed)"
@@ -969,22 +1025,655 @@ test_clean_start_lists_and_removes_the_leftover_folders() {
     t_contains "$out" "Aborted. Nothing was removed."
     for other in "$previous" "$kept" "$failed"; do t_file "$other/config/db/db.sqlite3"; done
 
-    out="$(_clean_start 0 < <(printf 'y\n'))"; t_eq 0 "$?"
+    out="$(_action_uninstall < <(printf 'y\n'))"; t_eq 0 "$?"
     t_nofile "$previous"; t_nofile "$kept"; t_nofile "$failed"; t_nofile "$HOME/seerr"
     [[ -d "$HOME/seerr.failed" && -d "$HOME/seerr.previous-notes" && -d "$HOME/seerrx.failed-1" ]] || _t_die "a folder that is not this script's was removed"
     t_eq MINE "$(cat "$HOME/seerr.failed-notes.txt")"; t_eq MINE "$(cat "$HOME/elsewhere/file")"
     [[ -L "$HOME/seerr.failed-link" ]] || _t_die "a link was removed"
+    [[ "$out" != *"was kept at"* && "$out" != *"remove by hand"* ]] || _t_die "a folder that was removed was said to be kept"
 }
 
 # Only what the card named is removed: a folder that appears after the yes was not agreed to
-test_clean_start_removes_only_the_folders_its_card_named() {
+test_uninstall_removes_only_the_folders_its_card_named() {
     _t_terminal
     fx_ours standalone
     _t_old_app "$HOME/seerr.failed-20260102-000000"
     _action_lock() { _t_old_app "$HOME/seerr.failed-20260103-000000"; }
-    _clean_start 0 < <(printf 'y\n') > "$HOME/out"; t_eq 0 "$?"
+    _t_tick 1 1
+    _action_uninstall < <(printf 'y\n') > "$HOME/out"; t_eq 0 "$?"
     t_nofile "$HOME/seerr.failed-20260102-000000"
     t_file "$HOME/seerr.failed-20260103-000000/config/db/db.sqlite3"
+    t_contains "$(cat "$HOME/out")" "Kept, remove by hand if you no longer need it: $HOME/seerr.failed-20260103-000000"
+}
+
+# So it is for the older app folder: one that was not there for the card to name is kept when it
+# holds data, as it is without the option
+test_uninstall_keeps_an_older_app_folder_its_card_did_not_name() {
+    _t_terminal
+    fx_ours standalone
+    _action_lock() { _lock_acquire; _t_old_app "$HOME/seerr.previous"; }
+    _t_tick 0 1
+    local out; out="$(_action_uninstall < <(printf 'y\n'))"; t_eq 0 "$?"
+    local -a moved=("$HOME"/seerr.previous.kept-*)
+    t_eq ONLYCOPY "$(cat "${moved[0]}/config/db/db.sqlite3")"
+    t_contains "$out" "An older app folder with data in it was kept at: ${moved[0]}"
+    t_nofile "$HOME/seerr.previous"; t_nofile "$HOME/seerr"
+}
+
+# Backups alone: no backup is taken and every backup goes. What earlier runs left is kept as it is
+# without the option, the older app folder that holds data under a new name.
+test_uninstall_with_backups_alone_keeps_what_earlier_runs_left() {
+    _t_terminal
+    _t_running; _t_backup_of ONE
+    local failed="$HOME/seerr.failed-20260102-000000"
+    _t_old_app "$HOME/seerr.previous"; _t_old_app "$failed"
+    echo line > "$HOME/.logs/seerr.log"
+    : > "$HOME/.fake/calls"
+    _backup_create() { echo "a backup was taken"; return 1; }
+    _t_tick 1 0
+    local out; out="$(_action_uninstall < <(printf 'y\n') 2>&1)"; t_eq 0 "$?"
+    [[ "$out" != *"a backup was taken"* && "$out" != *"Backup kept at"* ]] || _t_die "a backup was taken"
+    t_nofile "$BACKUP_ROOT"; t_nofile "$HOME/seerr"; t_nofile "$HOME/.config/seerr"; t_nofile "$HOME/seerr.previous"
+    t_not_called '^systemctl --user stop'; t_not_called '^sudo box'
+    local -a moved=("$HOME"/seerr.previous.kept-*)
+    t_eq 1 "${#moved[@]}"; t_eq ONLYCOPY "$(cat "${moved[0]}/config/db/db.sqlite3")"
+    t_contains "$out" "An older app folder with data in it was kept at: ${moved[0]}"
+    t_eq ONLYCOPY "$(cat "$failed/config/db/db.sqlite3")"
+    t_contains "$out" "Kept, remove by hand if you no longer need it: $failed"
+    t_file "$HOME/.logs/seerr.log"
+}
+
+# Leftover files alone: a backup is taken and kept. The older app folder goes even though it holds
+# data, with the other folders and the installer's logs: the card named each of them.
+test_uninstall_with_leftover_files_alone_keeps_a_backup() {
+    _t_terminal
+    _t_running
+    local kept="$HOME/seerr.previous.kept-20260101-000000" failed="$HOME/seerr.failed-20260102-000000"
+    _t_old_app "$HOME/seerr.previous"; _t_old_app "$kept"; _t_old_app "$failed"
+    echo line > "$HOME/.logs/seerr.log"; echo line > "$HOME/.logs/seerr.log.1"
+    mkdir -p "$HOME/Apps/Ombi"
+    local db; db="$(cksum < "$(_t_db)")"
+    _t_tick 0 1
+    local out; out="$(_action_uninstall < <(printf 'y\n') 2>&1)"; t_eq 0 "$?"
+    t_eq 1 "$(_t_count)"
+    local b; b="$(_backup_list | head -n1)"; t_eq "$db" "$(cksum < "$b/config-home/db/db.sqlite3")"
+    t_contains "$out" "Backup kept at: $b"
+    t_nofile "$HOME/seerr.previous"; t_nofile "$kept"; t_nofile "$failed"
+    local -a moved=("$HOME"/seerr.previous.kept-*)
+    [[ ! -e "${moved[0]}" ]] || _t_die "the older app folder was kept: ${moved[0]}"
+    t_nofile "$HOME/.logs/seerr.log"; t_nofile "$HOME/.logs/seerr.log.1"
+    [[ "$out" != *"was kept at"* && "$out" != *"remove by hand"* ]] || _t_die "a folder that was removed was said to be kept"
+    t_nofile "$HOME/seerr"; t_nofile "$LOCK_FILE"; t_not_called '^(sudo|pkill) '
+    [[ -d "$HOME/Apps/Ombi" ]] || _t_die "Ombi was removed"
+}
+
+# Ombi alone: the host removes Ombi and its files go. A backup of Seerr is kept, and so is what
+# earlier runs left. The record that an earlier run turned Ombi off goes without a word.
+test_uninstall_with_ombi_alone_removes_ombi_and_keeps_a_backup() {
+    _t_terminal
+    fx_ours proxy
+    local failed="$HOME/seerr.failed-20260102-000000"
+    _t_old_app "$failed"
+    mkdir -p "$HOME/Apps/Ombi" "$HOME/.config/ombi" "$BACKUP_ROOT"; echo x > "$HOME/Apps/Ombi/Ombi"
+    echo 'enable start' > "$OMBI_OFF_FILE"; echo line > "$HOME/.logs/seerr.log"
+    _t_tick 0 0 1
+    local out; out="$(_action_uninstall < <(printf 'y\n') 2>&1)"; t_eq 0 "$?"
+    t_called '^sudo box remove ombi'; t_called '^pkill '; t_contains "$out" "Ombi removed"
+    t_nofile "$HOME/Apps/Ombi"; t_nofile "$HOME/.config/ombi"; t_nofile "$HOME/.install/.ombi.lock"
+    t_eq 1 "$(_t_count)"; t_contains "$out" "Backup kept at: $(_backup_list | head -n1)"
+    t_eq "" "$(grep 'turned Ombi off' <<< "$out" || true)"; t_nofile "$OMBI_OFF_FILE"
+    t_eq ONLYCOPY "$(cat "$failed/config/db/db.sqlite3")"
+    t_contains "$out" "Kept, remove by hand if you no longer need it: $failed"
+    t_file "$HOME/.logs/seerr.log"; t_nofile "$HOME/seerr"; t_nofile "$LOCK_FILE"
+}
+
+# Without the option Ombi is never touched, whatever the mode
+test_uninstall_leaves_ombi_alone_without_its_option() {
+    _t_terminal
+    fx_ours proxy
+    mkdir -p "$HOME/Apps/Ombi" "$HOME/.config/ombi"
+    _t_tick 1 1
+    local out; out="$(_action_uninstall < <(printf 'y\n') 2>&1)"; t_eq 0 "$?"
+    t_not_called '^(sudo|pkill) '
+    [[ -d "$HOME/Apps/Ombi" && -d "$HOME/.config/ombi" ]] || _t_die "Ombi's files were removed"
+    t_file "$HOME/.install/.ombi.lock"; t_nofile "$HOME/seerr"; t_nofile "$BACKUP_ROOT"
+}
+
+# The host's own removal of Ombi can take long. An interrupt there finds nothing of Seerr removed:
+# what was stopped for the backup is started again, and the record that has the next run start it
+# after a kill is still there while the host works
+test_uninstall_interrupted_while_it_removes_ombi_starts_seerr_again() {
+    fx_ours proxy; fake_unit seerr.service active enabled 4242 0; fake_unit seerr-proxy.service active enabled 4300 0
+    _confirm_uninstall() { return 0; }
+    mkdir -p "$HOME/Apps/Ombi"; echo x > "$HOME/Apps/Ombi/Ombi"
+    echo no > "$HOME/stop-record"
+    sudo() { _t_record "sudo $*"; [[ ! -e "$STOPPED_FILE" ]] || echo yes > "$HOME/stop-record"; exit 130; }
+    _t_tick 0 0 1
+    ( trap _cleanup EXIT; _action_uninstall ) > "$HOME/out" 2>&1; t_eq 130 "$?"
+    t_called '^sudo box remove ombi'
+    t_eq yes "$(cat "$HOME/stop-record")" "the stop record was gone when the removal of Ombi began"
+    t_eq "active active" "$(systemctl --user is-active seerr) $(systemctl --user is-active seerr-proxy)"
+    t_file "$HOME/seerr/env.conf"; t_file "$HOME/seerr/dist/index.js"; t_file "$HOME/.config/seerr/settings.json"
+    t_file "$HOME/.config/systemd/user/seerr.service"; t_file "$HOME/.config/systemd/user/seerr-proxy.service"
+    t_file "$HOME/Apps/Ombi/Ombi"; t_not_called '^systemctl --user disable'
+    t_eq 1 "$(_t_count)"; t_eq fx_ours "$(cat "$(_backup_list | head -n1)/config-home/db/db.sqlite3")"
+    t_nofile "$STOPPED_FILE"; t_nofile "$LOCK_FILE"
+    [[ "$(cat "$HOME/out")" != *"Seerr uninstalled"* ]] || _t_die "the uninstall went on"
+}
+
+# An interrupt after the host has removed Ombi leaves Ombi gone and all of Seerr in place, running
+# again. That much is said as the run ends, with what finishes the uninstall. It is said on that
+# path only: not when the host had not removed Ombi, and not after an uninstall that finished.
+test_uninstall_interrupted_after_the_host_removed_ombi_says_how_to_finish() {
+    local said="The uninstall was interrupted after Ombi was removed" finish="Run Uninstall Seerr again to finish it."
+    fx_ours proxy; fake_unit seerr.service active enabled 4242 0; fake_unit seerr-proxy.service active enabled 4300 0
+    _confirm_uninstall() { return 0; }
+    mkdir -p "$HOME/Apps/Ombi"
+    pkill() { _t_record "pkill $*"; exit 130; }
+    _t_tick 0 0 1
+    ( trap _cleanup EXIT; _action_uninstall ) > "$HOME/out" 2>&1; t_eq 130 "$?"
+    t_called '^sudo box remove ombi'; t_called '^pkill '
+    t_contains "$(cat "$HOME/out")" "$said: Seerr is running again and nothing of Seerr was removed. $finish"
+    t_eq "active active" "$(systemctl --user is-active seerr) $(systemctl --user is-active seerr-proxy)"
+    t_file "$HOME/seerr/env.conf"; t_file "$HOME/.config/seerr/settings.json"; t_file "$HOME/.config/systemd/user/seerr.service"
+    t_nofile "$STOPPED_FILE"; t_nofile "$LOCK_FILE"
+
+    # With Backups Seerr was not stopped, so it is not said to run again
+    : > "$HOME/.fake/calls"
+    _t_tick 1 0 1
+    ( trap _cleanup EXIT; _action_uninstall ) > "$HOME/out" 2>&1; t_eq 130 "$?"
+    t_contains "$(cat "$HOME/out")" "$said: nothing of Seerr was removed. $finish"
+    t_eq "active active" "$(systemctl --user is-active seerr) $(systemctl --user is-active seerr-proxy)"
+    t_file "$HOME/seerr/env.conf"; t_not_called '^systemctl --user (stop|disable)'
+
+    # Nor is a Seerr that was not running before
+    systemctl --user stop seerr-proxy; systemctl --user stop seerr
+    _t_tick 0 0 1
+    ( trap _cleanup EXIT; _action_uninstall ) > "$HOME/out" 2>&1; t_eq 130 "$?"
+    t_contains "$(cat "$HOME/out")" "$said: nothing of Seerr was removed. $finish"
+    t_eq "inactive inactive" "$(systemctl --user is-active seerr) $(systemctl --user is-active seerr-proxy)"
+    systemctl --user start seerr; systemctl --user start seerr-proxy
+
+    # The host's removal failed, and then came the interrupt: Ombi was not removed
+    _t_tick 0 0 1
+    sudo() { _t_record "sudo $*"; return 1; }
+    ( trap _cleanup EXIT; _action_uninstall ) > "$HOME/out" 2>&1; t_eq 130 "$?"
+    [[ "$(cat "$HOME/out")" != *"was interrupted"* ]] || _t_die "said after a removal by the host that failed"
+    t_eq "active active" "$(systemctl --user is-active seerr) $(systemctl --user is-active seerr-proxy)"
+    # The interrupt came while the host was at it. The host can have finished all the same, so
+    # whether Ombi is gone cannot be told, and that is what is said.
+    sudo() { _t_record "sudo $*"; exit 130; }
+    ( trap _cleanup EXIT; _action_uninstall ) > "$HOME/out" 2>&1; t_eq 130 "$?"
+    t_contains "$(cat "$HOME/out")" "The uninstall was interrupted while the host was removing Ombi, which may or may not be gone: Seerr is running again and nothing of Seerr was removed. $finish"
+    [[ "$(cat "$HOME/out")" != *"after Ombi was removed"* ]] || _t_die "Ombi was said to be removed after an interrupt during the removal by the host"
+    t_eq "active active" "$(systemctl --user is-active seerr) $(systemctl --user is-active seerr-proxy)"
+
+    # An uninstall that finished
+    sudo() { _t_sudo "$@"; }; pkill() { _t_pkill "$@"; }
+    ( trap _cleanup EXIT; _action_uninstall ) > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_contains "$(cat "$HOME/out")" "Ombi removed"; t_contains "$(cat "$HOME/out")" "Seerr uninstalled"
+    [[ "$(cat "$HOME/out")" != *"was interrupted"* ]] || _t_die "said after an uninstall that finished"
+    t_nofile "$HOME/seerr"; t_nofile "$HOME/Apps/Ombi"
+}
+
+# The host's removal of Ombi failed, and Ombi's files went all the same: that is what is said, not
+# that Ombi was removed. Nothing waits for a next run, which may never come: the record that an
+# earlier run turned Ombi off goes, with or without the backups. What is said of it is that nothing
+# is left to turn on again, not the commands that turn on an Ombi whose files are gone.
+test_uninstall_says_so_when_the_host_could_not_remove_ombi() {
+    _t_terminal
+    local backups out gone="'sudo box remove ombi' returned an error: Ombi's files were removed all the same"
+    sudo() { [[ "$*" != "box remove ombi" ]] || { _t_record "sudo $*"; return 1; }; _t_sudo "$@"; }
+    for backups in 0 1; do
+        fx_ours proxy
+        mkdir -p "$HOME/Apps/Ombi" "$HOME/.config/ombi" "$BACKUP_ROOT"; echo 'enable start' > "$OMBI_OFF_FILE"
+        _t_tick "$backups" 0 1
+        out="$(_action_uninstall < <(printf 'y\n') 2>&1)"; t_eq 0 "$?" "Backups $backups"
+        t_called '^sudo box remove ombi'
+        t_nofile "$HOME/Apps/Ombi"; t_nofile "$HOME/.config/ombi"; t_nofile "$HOME/.install/.ombi.lock"; t_nofile "$HOME/seerr"
+        [[ "$out" != *"Ombi removed"* ]] || _t_die "Ombi was said to be removed"
+        t_contains "$out" "$gone. An earlier run of this script had turned Ombi off: nothing is left of it to turn on again"
+        # The record is in the folder of the backups, so with Backups it is that folder that tells
+        if [[ "$backups" -eq 1 ]]; then t_nofile "$BACKUP_ROOT"; else t_nofile "$OMBI_OFF_FILE"; t_eq 1 "$(_t_count)"; fi
+        t_eq "" "$(grep -E 'still off|sudo box (enable|start) ombi' <<< "$out" || true)" "Backups $backups: what is said of turning Ombi on"
+    done
+
+    # Without such a record nothing is said of an earlier run
+    fx_ours proxy; mkdir -p "$HOME/Apps/Ombi"
+    _t_tick 0 0 1
+    out="$(_action_uninstall < <(printf 'y\n') 2>&1)"; t_eq 0 "$?"
+    t_contains "$out" "$gone"; t_nofile "$HOME/Apps/Ombi"
+    t_eq "" "$(grep 'turned Ombi off' <<< "$out" || true)"
+}
+
+# The host's removal failed and one of Ombi's files could not be removed either: Ombi can still be
+# there, so what an earlier run could not say is said at once, with the commands that turn Ombi on,
+# whether or not the record would go with the backups
+test_uninstall_says_that_an_earlier_run_left_ombi_off_when_ombi_could_not_be_removed() {
+    _t_terminal
+    local backups out keep="$HOME/Apps/Ombi"
+    sudo() { [[ "$*" != "box remove ombi" ]] || { _t_record "sudo $*"; return 1; }; _t_sudo "$@"; }
+    for backups in 0 1; do
+        fx_ours proxy
+        mkdir -p "$keep" "$HOME/.config/ombi" "$BACKUP_ROOT"; echo 'enable start' > "$OMBI_OFF_FILE"
+        _t_tick "$backups" 0 1
+        # shellcheck disable=SC2329 # called by seerr.sh
+        rm() { [[ "${!#}" == "$keep" ]] || command rm "$@"; }
+        out="$(_action_uninstall < <(printf 'y\n') 2>&1)"; t_eq 1 "$?" "Backups $backups"
+        unset -f rm
+        t_contains "$out" "Could not remove $keep"; [[ -d "$keep" ]] || _t_die "the fixture did not keep $keep"
+        t_contains "$out" "An earlier run turned Ombi off and ended before it could say so, and it is still off"
+        t_contains "$out" "sudo box enable ombi"; t_contains "$out" "sudo box start ombi"
+        [[ "$out" == *"it is still off"*"Seerr uninstalled"* ]] || _t_die "Backups $backups: not said before Seerr was removed"
+        # The record is in the folder of the backups, so with Backups it is that folder that tells
+        if [[ "$backups" -eq 1 ]]; then t_nofile "$BACKUP_ROOT"; else t_nofile "$OMBI_OFF_FILE"; fi
+        t_nofile "$HOME/seerr"
+        [[ "$out" != *"Ombi removed"* && "$out" != *"removed all the same"* && "$out" != *"nothing is left of it"* ]] ||
+            _t_die "Backups $backups: Ombi was said to be gone"
+        command rm -rf "$keep"
+    done
+
+    # Without such a record nothing is said of an earlier run
+    fx_ours proxy; mkdir -p "$keep"
+    _t_tick 0 0 1
+    # shellcheck disable=SC2329 # called by seerr.sh
+    rm() { [[ "${!#}" == "$keep" ]] || command rm "$@"; }
+    out="$(_action_uninstall < <(printf 'y\n') 2>&1)"; t_eq 1 "$?"
+    unset -f rm
+    t_contains "$out" "Could not remove $keep"
+    t_eq "" "$(grep 'turned Ombi off' <<< "$out" || true)"
+}
+
+# The card says exactly what this run removes and what it keeps, and the question names the choice
+test_uninstall_card_says_what_each_option_removes_and_what_is_kept() {
+    _t_terminal
+    _t_running; _t_backup_of ONE
+    mkdir -p "$BACKUP_ROOT/replaced-20260101-000000/config-home"
+    _t_old_app "$HOME/seerr.previous"; _t_old_app "$HOME/seerr.failed-20260102-000000"
+    local backup out; backup="$(_backup_describe "$BACKUP_DIR")"
+
+    _t_tick 0 1
+    out="$(_confirm_uninstall < <(printf 'n\n'))"
+    t_contains "$out" "$G_BULLET ~/seerr + ~/.config/seerr + systemd units + lock/runtime logs"
+    t_contains "$out" "$G_BULLET ~/seerr.previous (an older app folder)"
+    t_contains "$out" "$G_BULLET ~/seerr.failed-20260102-000000 (a build that failed)"
+    t_contains "$out" "$G_BULLET ~/.logs/seerr.log + ~/.logs/seerr.log.1 (the installer's logs)"
+    t_contains "$out" "A backup is kept in ~/.config/seerr-backups"
+    [[ "$out" != *"are kept and named afterwards"* ]] || _t_die "folders that are removed were said to be kept"
+    [[ "$out" != *"$backup"* && "$out" != *"replaced-"* && "$out" != *"box remove ombi"* ]] || _t_die "more was listed than is removed"
+    t_contains "$out" "Uninstall Seerr and delete its settings, together with the leftover files? [y/N]"
+
+    _t_tick 1 0
+    out="$(_confirm_uninstall < <(printf 'n\n'))"
+    t_contains "$out" "These backups are removed as well:"; t_contains "$out" "$G_BULLET $backup"
+    t_contains "$out" "$G_BULLET files set aside by a recovery: replaced-20260101-000000"
+    t_contains "$out" "No backup is taken, and ~/.config/seerr-backups is removed."
+    t_contains "$out" "An older app folder that holds settings or a database, and the"
+    t_contains "$out" "folders that earlier runs left, are kept and named afterwards."
+    [[ "$out" != *"A backup is kept"* ]] || _t_die "a backup was promised"
+    [[ "$out" != *"seerr.failed-"* && "$out" != *"seerr.log"* && "$out" != *"box remove ombi"* ]] || _t_die "more was listed than is removed"
+    t_contains "$out" "Uninstall Seerr and delete its settings, together with every backup? [y/N]"
+
+    _t_tick 0 0 1
+    out="$(_confirm_uninstall < <(printf 'n\n'))"
+    t_contains "$out" "$G_BULLET sudo box remove ombi + ~/Apps/Ombi + ~/.config/ombi"
+    t_contains "$out" "A backup is kept in ~/.config/seerr-backups"
+    t_contains "$out" "folders that earlier runs left, are kept and named afterwards."
+    [[ "$out" != *"$backup"* && "$out" != *"seerr.failed-"* && "$out" != *"seerr.log"* ]] || _t_die "more was listed than is removed"
+    t_contains "$out" "Uninstall Seerr and delete its settings, together with Ombi? [y/N]"
+
+    _t_tick 1 1 1
+    out="$(_confirm_uninstall < <(printf 'n\n'))"
+    t_contains "$out" "$G_BULLET $backup"; t_contains "$out" "$G_BULLET ~/seerr.failed-20260102-000000 (a build that failed)"
+    t_contains "$out" "$G_BULLET sudo box remove ombi + ~/Apps/Ombi + ~/.config/ombi"
+    t_contains "$out" "Uninstall Seerr and delete its settings, together with every backup, the leftover files and Ombi? [y/N]"
+
+    _t_tick 0 0
+    out="$(_confirm_uninstall < <(printf 'n\n'))"
+    t_contains "$out" "Uninstall Seerr and delete its settings? [y/N]"
+    [[ "$out" != *"$backup"* && "$out" != *"seerr.failed-"* && "$out" != *"seerr.log"* && "$out" != *"box remove ombi"* ]] || _t_die "more was listed than is removed"
+}
+
+# With Backups nothing is promised to be kept, so the uninstall that is refused without it is
+# carried out
+test_uninstall_with_backups_removes_unmanaged_data_inside_the_app_folder() {
+    _t_unmanaged_data "$HOME/seerr/data"
+    _t_tick 1 0
+    local out; out="$(_action_uninstall 2>&1)"; t_eq 0 "$?"
+    [[ "$out" != *"Seerr keeps its data in"* ]] || _t_die "the uninstall was refused"
+    t_contains "$out" "Seerr uninstalled"; t_nofile "$HOME/seerr"; t_nofile "$HOME/.config/seerr"
+    t_nofile "$BACKUP_ROOT"; t_eq "inactive" "$(systemctl --user is-active seerr)"
+}
+
+test_uninstall_with_backups_goes_on_when_the_unit_names_a_data_folder_that_cannot_be_read() {
+    fx_ours standalone; _confirm_uninstall() { return 0; }
+    sed -i '/^CONFIG_DIRECTORY=/d' "$HOME/seerr/env.conf"
+    printf 'Environment="CONFIG_DIRECTORY=%s\n' "$HOME/seerr/data" >> "$HOME/.config/systemd/user/seerr.service"
+    _t_fx_data "$HOME/seerr/data" unmanaged
+    _t_tick 1 0
+    local out; out="$(_action_uninstall 2>&1)"; t_eq 0 "$?"
+    t_contains "$out" "Seerr uninstalled"; t_nofile "$HOME/seerr"; t_nofile "$BACKUP_ROOT"
+}
+
+# The install of _t_unmanaged_data, with the card left to ask at a terminal: Leftover files removes
+# the folders that the card named  $1, $2 = as for _t_unmanaged_data
+_t_unmanaged_data_at_the_card() {
+    local card; card="$(declare -f _confirm_uninstall)"
+    _t_unmanaged_data "$@"
+    eval "$card"; _t_terminal
+}
+
+# Refused, with the option named that would remove the folder  $1 = the output  $2 = that folder
+# $3 = the option
+_t_refused_for_the_option() {
+    t_contains "$1" "inside $2, which an uninstall with $3 ticked removes. Move it out of there first"
+}
+
+# An option removes more folders. While a backup is promised, data that is in no backup is not
+# removed with one of them either: an older app folder that was kept
+test_uninstall_refuses_unmanaged_data_inside_a_kept_folder_that_leftover_files_removes() {
+    local folder="$HOME/seerr.previous.kept-20260101-000000"
+    _t_unmanaged_data_at_the_card "$folder/config"
+    _t_tick 0 1
+    local out; out="$(_action_uninstall < <(printf 'y\n') 2>&1)"; t_eq 1 "$?"
+    t_contains "$out" "$G_BULLET ~/seerr.previous.kept-20260101-000000 (an older app folder)"
+    _t_uninstall_was_refused "$out" "$folder/config" "$folder/config"
+    _t_refused_for_the_option "$out" "$folder" "Leftover files"
+}
+
+# A build that failed
+test_uninstall_refuses_unmanaged_data_inside_a_failed_build_that_leftover_files_removes() {
+    local folder="$HOME/seerr.failed-20260102-000000"
+    _t_unmanaged_data_at_the_card "$folder/config"
+    _t_tick 0 1 1
+    local out; out="$(_action_uninstall < <(printf 'y\n') 2>&1)"; t_eq 1 "$?"
+    _t_uninstall_was_refused "$out" "$folder/config" "$folder/config"
+    _t_refused_for_the_option "$out" "$folder" "Leftover files"
+    t_not_called '^(sudo|pkill) '; t_file "$HOME/.install/.ombi.lock"
+}
+
+# By its name the folder is elsewhere, but the name is a link into one of those folders
+test_uninstall_refuses_unmanaged_data_that_is_in_a_leftover_folder_through_a_link() {
+    local folder="$HOME/seerr.failed-20260102-000000"
+    _t_unmanaged_data_at_the_card "$HOME/elsewhere" "$folder/config"
+    ln -s "$folder/config" "$HOME/elsewhere"
+    _t_tick 0 1
+    local out; out="$(_action_uninstall < <(printf 'y\n') 2>&1)"; t_eq 1 "$?"
+    _t_uninstall_was_refused "$out" "$HOME/elsewhere" "$folder/config"
+    _t_refused_for_the_option "$out" "$folder" "Leftover files"
+}
+
+# One of Ombi's two folders, with Ombi ticked
+test_uninstall_refuses_unmanaged_data_inside_a_folder_of_ombi_that_it_removes() {
+    local folder out
+    for folder in "$HOME/Apps/Ombi" "$HOME/.config/ombi"; do
+        _t_unmanaged_data "$folder/data"
+        _t_tick 0 0 1
+        out="$(_action_uninstall 2>&1)"; t_eq 1 "$?" "$folder"
+        _t_uninstall_was_refused "$out" "$folder/data" "$folder/data"
+        _t_refused_for_the_option "$out" "$folder" "Ombi"
+        t_not_called '^(sudo|pkill) '; t_file "$HOME/.install/.ombi.lock"
+    done
+}
+
+# With Backups nothing is promised to be kept: the same uninstall is carried out
+test_uninstall_with_backups_removes_unmanaged_data_inside_the_folders_its_options_remove() {
+    local folder="$HOME/seerr.failed-20260102-000000"
+    _t_unmanaged_data_at_the_card "$folder/config"
+    _t_tick 1 1
+    local out; out="$(_action_uninstall < <(printf 'y\n') 2>&1)"; t_eq 0 "$?"
+    [[ "$out" != *"Seerr keeps its data in"* ]] || _t_die "the uninstall was refused"
+    t_contains "$out" "$G_BULLET ~/seerr.failed-20260102-000000 (a build that failed)"
+    t_contains "$out" "No backup is taken, and ~/.config/seerr-backups is removed."
+    t_contains "$out" "Seerr uninstalled"; t_nofile "$folder"; t_nofile "$HOME/seerr"; t_nofile "$BACKUP_ROOT"
+
+    _t_unmanaged_data "$HOME/Apps/Ombi/data"
+    _t_tick 1 0 1
+    out="$(_action_uninstall 2>&1)"; t_eq 0 "$?"
+    [[ "$out" != *"Seerr keeps its data in"* ]] || _t_die "the uninstall was refused"
+    t_called '^sudo box remove ombi'; t_nofile "$HOME/Apps/Ombi"; t_nofile "$HOME/seerr"; t_nofile "$BACKUP_ROOT"
+}
+
+# A folder that this run does not remove keeps the data that is in it, so nothing is refused: what
+# earlier runs left without Leftover files, and Ombi's folders without Ombi
+test_uninstall_leaves_unmanaged_data_inside_a_folder_that_its_options_keep() {
+    local folder="$HOME/seerr.previous.kept-20260101-000000"
+    _t_unmanaged_data_at_the_card "$folder/config"
+    mkdir -p "$HOME/Apps/Ombi"
+    _t_tick 0 0 1
+    local out; out="$(_action_uninstall < <(printf 'y\n') 2>&1)"; t_eq 0 "$?"
+    t_contains "$out" "Seerr uninstalled"; t_nofile "$HOME/seerr"; t_nofile "$HOME/Apps/Ombi"
+    t_eq unmanaged "$(cat "$folder/config/db/db.sqlite3")"; t_file "$folder/config/settings.json"
+    t_contains "$out" "Kept, remove by hand if you no longer need it: $folder"
+
+    command rm -rf "$folder"; : > "$HOME/.fake/calls"
+    _t_unmanaged_data_at_the_card "$HOME/Apps/Ombi/data"
+    _t_old_app "$HOME/seerr.failed-20260102-000000"
+    _t_tick 0 1
+    out="$(_action_uninstall < <(printf 'y\n') 2>&1)"; t_eq 0 "$?"
+    t_contains "$out" "Seerr uninstalled"; t_nofile "$HOME/seerr"; t_nofile "$HOME/seerr.failed-20260102-000000"
+    t_eq unmanaged "$(cat "$HOME/Apps/Ombi/data/db/db.sqlite3")"; t_file "$HOME/Apps/Ombi/data/settings.json"
+    t_not_called '^(sudo|pkill) '
+}
+
+# What is removed as a file goes with all that is in it where it is a folder. So data inside a folder
+# with the name of Ombi's lock file is refused as well, with Ombi ticked
+test_uninstall_refuses_unmanaged_data_inside_a_folder_named_as_the_lock_file_of_ombi() {
+    local folder="$HOME/.install/.ombi.lock"
+    mkdir -p "$folder"
+    _t_unmanaged_data "$folder/data" 2> /dev/null    # the install cannot write its lock file there
+    _t_tick 0 0 1
+    local out; out="$(_action_uninstall 2>&1)"; t_eq 1 "$?"
+    _t_uninstall_was_refused "$out" "$folder/data" "$folder/data"
+    _t_refused_for_the_option "$out" "$folder" "Ombi"
+    t_not_called '^(sudo|pkill) '
+}
+
+# Without Ombi nothing with that name is removed, so the data stays and nothing is refused
+test_uninstall_leaves_unmanaged_data_inside_a_folder_named_as_the_lock_file_of_ombi_without_ombi() {
+    local folder="$HOME/.install/.ombi.lock"
+    mkdir -p "$folder"
+    _t_unmanaged_data "$folder/data" 2> /dev/null
+    local out; out="$(_action_uninstall 2>&1)"; t_eq 0 "$?"
+    t_contains "$out" "Seerr uninstalled"; t_nofile "$HOME/seerr"; t_not_called '^(sudo|pkill) '
+    t_eq unmanaged "$(cat "$folder/data/db/db.sqlite3")"; t_file "$folder/data/settings.json"
+}
+
+# So it is for the files that every uninstall removes: the lock file of Seerr and the logs of its
+# two services
+test_uninstall_refuses_unmanaged_data_inside_a_folder_named_as_a_file_it_removes() {
+    local folder out
+    for folder in "$HOME/.install/.seerr.lock" "$HOME/.logs/seerr-runtime.log" "$HOME/.logs/seerr-proxy.log"; do
+        _t_unmanaged_data "$folder/data"
+        out="$(_action_uninstall 2>&1)"; t_eq 1 "$?" "$folder"
+        _t_uninstall_was_refused "$out" "$folder/data" "$folder/data"
+        t_contains "$out" "inside $folder, which an uninstall removes. Move it out of there first"
+        command rm -rf "$folder"
+    done
+}
+
+# And, with Leftover files, for the installer's two logs
+test_uninstall_refuses_unmanaged_data_inside_a_folder_named_as_a_log_that_leftover_files_removes() {
+    local folder out
+    for folder in "$HOME/.logs/seerr.log" "$HOME/.logs/seerr.log.1"; do
+        _t_unmanaged_data_at_the_card "$folder/data"
+        _t_tick 0 1
+        out="$(_action_uninstall < <(printf 'y\n') 2>&1)"; t_eq 1 "$?" "$folder"
+        _t_uninstall_was_refused "$out" "$folder/data" "$folder/data"
+        _t_refused_for_the_option "$out" "$folder" "Leftover files"
+        command rm -rf "$folder"
+    done
+}
+
+# Seerr follows a link, so its data can be somewhere else than in its folder: what a link in that
+# folder leads to goes with the folder it is really in. Move one part of the data in ~/elsewhere to
+# another place and leave a link to it  $1 = the part: db, db/db.sqlite3 or settings.json
+# $2 = where it really is
+_t_data_through_a_link() {
+    mkdir -p "${2%/*}"
+    mv "$HOME/elsewhere/$1" "$2"; ln -s "$2" "$HOME/elsewhere/$1"
+}
+
+# Refused, with the link named and where it leads  $1 = the output  $2 = the part  $3 = where it
+# really is  $4 = the path that is removed  $5 = what removes it
+_t_refused_for_the_link() {
+    t_contains "$1" "and $HOME/elsewhere/$2 (really $3) is inside $4, which $5 removes. Move it out of there first"
+}
+
+# The data folder is outside every folder that is removed, but its database is in the app folder
+test_uninstall_refuses_unmanaged_data_whose_database_folder_is_a_link_into_the_app_folder() {
+    _t_unmanaged_data "$HOME/elsewhere"; _t_data_through_a_link db "$HOME/seerr/data-db"
+    local out; out="$(_action_uninstall 2>&1)"; t_eq 1 "$?"
+    _t_uninstall_was_refused "$out" "$HOME/elsewhere" "$HOME/elsewhere"
+    _t_refused_for_the_link "$out" db "$HOME/seerr/data-db" "$HOME/seerr" "an uninstall"
+}
+
+# In a folder that Leftover files removes. Without that option the folder is kept, and so is the
+# database in it: nothing is refused.
+test_uninstall_refuses_unmanaged_data_whose_database_folder_is_a_link_into_a_kept_folder_that_leftover_files_removes() {
+    local folder="$HOME/seerr.previous.kept-20260101-000000"
+    _t_unmanaged_data_at_the_card "$HOME/elsewhere"; _t_data_through_a_link db "$folder/db"
+    _t_tick 0 1
+    local out; out="$(_action_uninstall < <(printf 'y\n') 2>&1)"; t_eq 1 "$?"
+    _t_uninstall_was_refused "$out" "$HOME/elsewhere" "$HOME/elsewhere"
+    _t_refused_for_the_link "$out" db "$folder/db" "$folder" "an uninstall with Leftover files ticked"
+
+    _t_tick 0 0
+    out="$(_action_uninstall < <(printf 'y\n') 2>&1)"; t_eq 0 "$?"
+    t_contains "$out" "Seerr uninstalled"; t_nofile "$HOME/seerr"
+    t_eq unmanaged "$(cat "$HOME/elsewhere/db/db.sqlite3")"; t_file "$HOME/elsewhere/settings.json"
+    t_contains "$out" "Kept, remove by hand if you no longer need it: $folder"
+}
+
+# The settings are a link to a file in the settings folder of this script
+test_uninstall_refuses_unmanaged_data_whose_settings_are_a_link_into_the_settings_folder() {
+    _t_unmanaged_data "$HOME/elsewhere"; _t_data_through_a_link settings.json "$HOME/.config/seerr/other.json"
+    local out; out="$(_action_uninstall 2>&1)"; t_eq 1 "$?"
+    _t_uninstall_was_refused "$out" "$HOME/elsewhere" "$HOME/elsewhere"
+    _t_refused_for_the_link "$out" settings.json "$HOME/.config/seerr/other.json" "$HOME/.config/seerr" "an uninstall"
+}
+
+# The database file alone is a link, into a folder of Ombi with Ombi ticked
+test_uninstall_refuses_unmanaged_data_whose_database_is_a_link_into_a_folder_of_ombi_that_it_removes() {
+    _t_unmanaged_data "$HOME/elsewhere"; _t_data_through_a_link db/db.sqlite3 "$HOME/Apps/Ombi/seerr.sqlite3"
+    _t_tick 0 0 1
+    local out; out="$(_action_uninstall 2>&1)"; t_eq 1 "$?"
+    _t_uninstall_was_refused "$out" "$HOME/elsewhere" "$HOME/elsewhere"
+    _t_refused_for_the_link "$out" db/db.sqlite3 "$HOME/Apps/Ombi/seerr.sqlite3" "$HOME/Apps/Ombi" "an uninstall with Ombi ticked"
+    t_not_called '^(sudo|pkill) '; t_file "$HOME/.install/.ombi.lock"
+}
+
+# With Backups nothing is promised to be kept: the same uninstall is carried out
+test_uninstall_with_backups_removes_unmanaged_data_that_a_link_leads_to() {
+    _t_unmanaged_data "$HOME/elsewhere"; _t_data_through_a_link db "$HOME/seerr/data-db"
+    _t_tick 1 0
+    local out; out="$(_action_uninstall 2>&1)"; t_eq 0 "$?"
+    [[ "$out" != *"Seerr keeps its data in"* ]] || _t_die "the uninstall was refused"
+    t_contains "$out" "Seerr uninstalled"; t_nofile "$HOME/seerr"; t_nofile "$BACKUP_ROOT"
+}
+
+# Where a link to a file leads is read with readlink. When that fails, whether the file is inside a
+# folder that is removed cannot be told, so the uninstall is refused, as it is for a folder that
+# cannot be read.
+test_uninstall_refuses_unmanaged_data_behind_a_link_that_cannot_be_followed() {
+    _t_unmanaged_data "$HOME/elsewhere"; _t_data_through_a_link settings.json "$HOME/.config/seerr/other.json"
+    # shellcheck disable=SC2329 # called by seerr.sh
+    readlink() { return 1; }
+    local out; out="$(_action_uninstall 2>&1)"; t_eq 1 "$?"
+    t_contains "$out" "Seerr keeps its data in $HOME/elsewhere, which this script does not manage: it is in no backup, and $HOME/elsewhere/settings.json is a link that this script could not follow"
+    t_contains "$out" "or tick Backups to remove everything with no copy kept. Nothing was removed."
+    [[ "$out" != *"Seerr uninstalled"* && "$out" != *"Backup kept at"* ]] || _t_die "the uninstall went on"
+    t_file "$HOME/.config/seerr/other.json"; t_eq unmanaged "$(cat "$HOME/elsewhere/db/db.sqlite3")"
+    t_file "$HOME/seerr/env.conf"; t_file "$HOME/.config/systemd/user/seerr.service"
+    t_eq "active active" "$(systemctl --user is-active seerr) $(systemctl --user is-active seerr-proxy)"
+    t_not_called '^systemctl --user (stop|disable)'; t_eq 0 "$(_t_count)"; t_nofile "$STOPPED_FILE"; t_nofile "$LOCK_FILE"
+}
+
+# Without a link nothing has to be followed: the same failure is no reason to refuse
+test_uninstall_leaves_unmanaged_data_without_a_link_when_links_cannot_be_followed() {
+    _t_unmanaged_data "$HOME/elsewhere"
+    # shellcheck disable=SC2329 # called by seerr.sh
+    readlink() { return 1; }
+    local out; out="$(_action_uninstall 2>&1)"; t_eq 0 "$?"
+    [[ "$out" != *"Seerr keeps its data in"* ]] || _t_die "the uninstall was refused"
+    t_contains "$out" "Seerr uninstalled"; t_nofile "$HOME/seerr"
+    t_eq unmanaged "$(cat "$HOME/elsewhere/db/db.sqlite3")"; t_file "$HOME/elsewhere/settings.json"
+}
+
+# A path of Seerr that is itself a link is removed as a link: what it leads to stays. Data in that
+# place is not inside anything that is removed, so nothing is refused.
+test_uninstall_leaves_unmanaged_data_in_the_place_a_link_that_it_removes_leads_to() {
+    _t_unmanaged_data "$HOME/old-place/data"
+    ln -s "$HOME/old-place" "$HOME/seerr.previous"
+    local out; out="$(_action_uninstall 2>&1)"; t_eq 0 "$?"
+    [[ "$out" != *"Seerr keeps its data in"* ]] || _t_die "the uninstall was refused"
+    t_contains "$out" "Seerr uninstalled"; t_nofile "$HOME/seerr"
+    [[ ! -L "$HOME/seerr.previous" && ! -e "$HOME/seerr.previous" ]] || _t_die "the link was left"
+    t_eq unmanaged "$(cat "$HOME/old-place/data/db/db.sqlite3")"; t_file "$HOME/old-place/data/settings.json"
+}
+
+# Not so for a folder of Ombi: the host removes Ombi with rights of its own, and what it does with
+# a link is not this script's to know. The data counts as inside it.
+test_uninstall_refuses_unmanaged_data_in_the_place_a_linked_folder_of_ombi_leads_to() {
+    _t_unmanaged_data "$HOME/ombi-place/data"
+    mkdir -p "$HOME/Apps"; ln -s "$HOME/ombi-place" "$HOME/Apps/Ombi"
+    _t_tick 0 0 1
+    local out; out="$(_action_uninstall 2>&1)"; t_eq 1 "$?"
+    _t_uninstall_was_refused "$out" "$HOME/ombi-place/data" "$HOME/ombi-place/data"
+    _t_refused_for_the_option "$out" "$HOME/Apps/Ombi" "Ombi"
+    t_not_called '^(sudo|pkill) '
+}
+
+# Data that is outside every path this run removes stays, whatever is ticked: nothing is refused,
+# and a link that leads to a place that is kept is no reason either
+test_uninstall_leaves_unmanaged_data_that_is_outside_every_path_its_options_remove() {
+    _t_unmanaged_data_at_the_card "$HOME/elsewhere"; _t_data_through_a_link db "$HOME/elsewhere-db/db"
+    _t_old_app "$HOME/seerr.failed-20260102-000000"; mkdir -p "$HOME/Apps/Ombi"
+    _t_tick 0 1 1
+    local out; out="$(_action_uninstall < <(printf 'y\n') 2>&1)"; t_eq 0 "$?"
+    [[ "$out" != *"Seerr keeps its data in"* ]] || _t_die "the uninstall was refused"
+    t_contains "$out" "Seerr uninstalled"; t_contains "$out" "Ombi removed"; t_contains "$out" "Leftover files removed"
+    t_nofile "$HOME/seerr"; t_nofile "$HOME/seerr.failed-20260102-000000"; t_nofile "$HOME/Apps/Ombi"
+    t_eq unmanaged "$(cat "$HOME/elsewhere/db/db.sqlite3")"; t_file "$HOME/elsewhere/settings.json"
+}
+
+# Every path an uninstall removes is under HOME. Without a home folder it ends before its card is
+# shown, and nothing is stopped, backed up or removed.
+test_uninstall_is_refused_without_a_home_folder() {
+    fx_ours proxy; fake_unit seerr.service active enabled 4242 0
+    mkdir -p "$HOME/Apps/Ombi"
+    _confirm_uninstall() { echo "the card was shown"; return 0; }
+    # Whatever the uninstall goes on to do, nothing is removed here: it is written down
+    # shellcheck disable=SC2329 # called by seerr.sh
+    rm() { echo "rm $*" >> "$T_TMP/removals"; }
+    _t_tick 0 0 1
+    local empty slash rc_empty rc_slash
+    empty="$(HOME="" _action_uninstall 2>&1)"; rc_empty=$?
+    slash="$(HOME="/" _action_uninstall 2>&1)"; rc_slash=$?
+    unset -f rm
+    t_eq "1 1" "$rc_empty $rc_slash"
+    t_contains "$empty" "HOME does not name a home folder, so nothing was removed."
+    t_contains "$slash" "HOME does not name a home folder, so nothing was removed."
+    [[ "$empty$slash" != *"the card was shown"* ]] || _t_die "the uninstall went on to its card"
+    t_nofile "$T_TMP/removals"
+    t_file "$HOME/seerr/env.conf"; t_file "$HOME/.config/seerr/settings.json"; [[ -d "$HOME/Apps/Ombi" ]] || _t_die "Ombi was removed"
+    t_eq active "$(systemctl --user is-active seerr)"; t_not_called '^(sudo|pkill|systemctl --user (stop|disable)) '
+    t_eq 0 "$(_t_count)"; t_nofile "$LOCK_FILE"
+}
+
+# The backup folder is removed only where it is the one in the home folder
+test_uninstall_removes_no_backup_folder_but_the_one_in_the_home_folder() {
+    _t_terminal
+    fx_ours standalone; _detect; _backup_create x settings
+    local b="$BACKUP_DIR"
+    mkdir -p "$HOME/elsewhere/.fake/units"
+    _t_tick 1 0
+    local elsewhere="$HOME/elsewhere"
+    local out; out="$(HOME="$elsewhere" _action_uninstall < <(printf 'y\n') 2>&1)"; t_eq 1 "$?"
+    t_file "$b/manifest"; t_file "$b/config-home/settings.json"
+    t_contains "$out" "Could not remove $BACKUP_ROOT, which can hold API keys"
+    t_eq "The uninstall is not complete: see above for what is left" "$(_t_last_line "$out")"
+    t_nofile "$LOCK_FILE"
 }
 
 test_leftover_remove_refuses_any_other_path() {

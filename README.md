@@ -27,7 +27,12 @@ wget -qO seerr.sh https://gist.githubusercontent.com/seerriously/b41630b5df5bac6
 - **Auto-Configure Apps Now** — Shown only while the `[a]` toggle is **ON** and Seerr is installed. Links the detected apps without rebuilding Seerr.
 - **Status / Help** — Checks the services, settings and proxy, says what is wrong and names the fix. It only looks: nothing is stopped, started or changed. Any key then brings the menu back.
 - **Restore Backup** — Puts back the settings and database from an earlier backup. Shown once there is a backup. Your current data is backed up first. It is refused while Seerr still keeps its data in `~/seerr/config`: run Reinstall / Update first, which carries the data over, and then restore.
-- **Uninstall / Clean Start** — **Uninstall** removes Seerr and keeps a backup of its settings and database. Only if no backup can be made does it ask whether to uninstall anyway, and a yes then removes Seerr without one. An older app folder that still holds data is kept too, and its new name is shown. **Clean Start** removes everything, the backups included, after listing them (and purges Ombi too when run with the Ombi toggle **ON**).
+- **Uninstall Seerr** — Removes Seerr and keeps a backup of its settings and database. Only if no backup can be made does it ask whether to uninstall anyway, and a yes then removes Seerr without one. An older app folder that still holds data is kept too, and its new name is shown. It opens with three options for what else goes, all **OFF** until you press their key:
+  - **`[b]` Backups** — takes no backup and removes every backup in `~/.config/seerr-backups/`. An uninstall that is refused because Seerr keeps its data in a folder of its own inside one that is removed goes ahead with this option, with no copy kept.
+  - **`[l]` Leftover files** — removes what earlier runs left beside the app: older app folders (`~/seerr.previous`, also when it still holds data, and `~/seerr.previous.kept-<time>`), failed builds (`~/seerr.failed-<time>`) and the installer's logs (`~/.logs/seerr.log`, `~/.logs/seerr.log.1`).
+  - **`[m]` Ombi** — also removes Ombi (`sudo box remove ombi`, `~/Apps/Ombi`, `~/.config/ombi`). Offered while the `[o]` toggle is **ON**, when Seerr is installed behind the subpath proxy, or when `~/.install/.ombi.lock` is there.
+
+  `[a]` turns all of them on or off, Enter goes on and `q` cancels. A card then lists exactly what this uninstall removes, every backup and folder by name, and what it keeps. Nothing is removed before you answer it with `y`. With **Backups** and **Leftover files** on, nothing of Seerr's settings, database or app folders is kept.
 
 ## Existing Installs & Backups
 
@@ -36,7 +41,7 @@ wget -qO seerr.sh https://gist.githubusercontent.com/seerriously/b41630b5df5bac6
 - **Installs made by the original script.** [`seerr.sh`](https://github.com/brettpetch/hosted-scripts/blob/master/seerr.sh) from brettpetch/hosted-scripts keeps the settings and database in `~/seerr/config`. The first Install, Reinstall / Update, subpath proxy setup or app auto-configuration carries them over to `~/.config/seerr`. The old folder is renamed to `~/seerr/config.adopted-<time>` and stays until the next Reinstall / Update replaces the app folder; a copy is in the backup. Data found there that Seerr was not using is not carried over: it is renamed to `~/seerr/config.unused-<time>`, and is in the backup too. Without the subpath proxy, an install carried over keeps listening on every interface, as it did before. Auto-Configure Apps does not choose how Seerr is reached: when such an install is recorded as behind the subpath proxy, it changes nothing and names the two actions that carry the data over your way, Configure Subpath Proxy and Reinstall / Update.
 - **Questions.** Every question waits for Enter. Type `y` and press Enter to say yes; anything else means no. A question marked `[Y/n]` takes Enter alone as yes.
 - **Known limit: sign-in over plain HTTP.** After you have used Seerr over HTTPS behind the subpath proxy, opening it at `http://<hostname>:<port>` fails to sign in. Clear the cookies for that site, or open Seerr by its IP address.
-- **Known limit: a full disk quota.** Uninstall and Clean Start write a small lock file before they do anything, so they are refused while your account's disk quota is full.
+- **Known limit: a full disk quota.** Uninstall writes a small lock file before it removes anything, so it is refused while your account's disk quota is full.
 
 ## Paths & Commands
 
