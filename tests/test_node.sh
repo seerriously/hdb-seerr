@@ -46,6 +46,7 @@ s_release() {
     # shellcheck disable=SC2329 # called by seerr.sh
     curl() {
         local a o="" p=""
+        _t_record "curl $*"
         for a in "$@"; do
             [[ "$p" == "-o" ]] && o="$a"
             p="$a"
@@ -258,6 +259,16 @@ test_deps_installs_the_node_and_pnpm_the_release_names() {
     t_not_called '^nvm (alias|uninstall)'
 }
 
+test_deps_stops_when_pnpm_does_not_run_after_its_install() {
+    fx_ours standalone; s_nvm; REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
+    # shellcheck disable=SC2329 # called by seerr.sh
+    pnpm() { _t_record "pnpm $*"; return 127; }
+    local out; out="$( (_deps) 2>&1 )"; t_eq 1 "$?"
+    t_called '^npm install -g --force pnpm@10\.24\.0$'
+    t_contains "$out" "the pnpm command does not run"
+    [[ "$out" != *"pnpm  active"* ]] || _t_die "pnpm was called active"
+}
+
 test_deps_keeps_a_pnpm_that_already_matches() {
     fx_ours standalone; s_nvm; REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
     # shellcheck disable=SC2329 # called by seerr.sh
@@ -374,6 +385,8 @@ test_release_fetch_reads_engines_and_pnpm() {
     t_nofile "$HOME/seerr/new-release"
     t_nofile "$HOME/seerr.previous"
     t_not_called '^systemctl'
+    # Neither the download nor a redirect of it may leave HTTPS
+    t_called "^curl .*--proto =https --proto-redir =https .*\.tar\.gz"
 }
 
 test_release_fetch_refuses_a_release_that_does_not_say_what_it_needs() {

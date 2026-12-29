@@ -106,7 +106,7 @@ test_chk_data_home_linked() {
     # shellcheck disable=SC2034 # read by the checks
     DET_DATA_KIND=linked DET_LEGACY_HAS_DATA=1
     _t_check data_home problem
-    t_eq "remove the link, move the real folder to ~/.config/seerr, then run this script again" "${CHK_FIX[0]}"
+    t_eq "stop Seerr, remove the link and move the real folder to ~/.config/seerr, then run this script again before starting Seerr" "${CHK_FIX[0]}"
 }
 
 test_chk_data_home_other() {
@@ -135,8 +135,17 @@ test_chk_settings_fix_without_a_backup() {
     local file="$HOME/.config/seerr/settings.json"
     echo '{broken' > "$file"
     _t_check settings problem
-    t_eq 'there is no backup to restore: run "Reinstall / Update", which names the error and offers settings.old.json when that file is valid' "${CHK_FIX[0]}"
-    rm "$file"
+    # The cheapest thing that works: the file to repair, with its full path
+    t_eq "there is no backup to restore: repair $file by hand" "${CHK_FIX[0]}"
+    # A valid settings.old.json can take its place. No app to link was found, so the menu has no
+    # "Auto-Configure Apps Now": the update offers the file too, and is always there.
+    echo '{"main":{}}' > "$HOME/.config/seerr/settings.old.json"
+    _t_check settings problem
+    t_eq 'there is no backup to restore: run "Reinstall / Update", which offers to use settings.old.json in place of settings.json' "${CHK_FIX[0]}"
+    echo '{broken' > "$HOME/.config/seerr/settings.old.json"
+    _t_check settings problem
+    t_eq "there is no backup to restore: repair $file by hand" "${CHK_FIX[0]}"
+    rm "$file" "$HOME/.config/seerr/settings.old.json"
     _t_check settings problem
     t_eq 'there is no backup to restore: restart Seerr (systemctl --user restart seerr), which writes a new settings.json, then set Seerr up again in the browser' "${CHK_FIX[0]}"
     (
@@ -145,10 +154,137 @@ test_chk_settings_fix_without_a_backup() {
         _t_check settings problem
         t_eq "there is no backup to restore: make $file readable, then open Status / Help again" "${CHK_FIX[0]}"
     ) || exit 1
-    # With a backup, the fix is to restore it
+    # A backup that holds the broken file is none to restore for it
     echo '{broken' > "$file"; _detect; _backup_create update settings > /dev/null || _t_die "no backup"
     _t_check settings problem
+    t_eq "no backup that can be restored holds valid settings: repair $file by hand" "${CHK_FIX[0]}"
+    # With a backup of settings that are valid, the fix is to restore it
+    echo '{"main":{}}' > "$file"; _backup_create update settings > /dev/null || _t_die "no backup"; echo '{broken' > "$file"
+    _t_check settings problem
     t_eq 'run "Restore Backup"' "${CHK_FIX[0]}"
+}
+
+# The fix names "Auto-Configure Apps Now", which needs no build, only while the menu lists it and the
+# action takes this install. Otherwise it names the update, which the menu always lists.
+test_chk_settings_fix_names_auto_configure_only_when_the_menu_lists_it() {
+    _t_start
+    local file="$HOME/.config/seerr/settings.json" ledger="$HOME/.config/seerr/install.conf"
+    local auto='there is no backup to restore: run "Auto-Configure Apps Now", which needs no build and offers to use settings.old.json in place of settings.json'
+    local update='there is no backup to restore: run "Reinstall / Update", which offers to use settings.old.json in place of settings.json'
+    cp "$file" "$HOME/.config/seerr/settings.old.json"; echo '{broken' > "$file"
+    # shellcheck disable=SC2329 # called by seerr.sh
+    _detect_installed_apps_label() { echo "Radarr"; }
+    # An app was found, but the option to link the apps is recorded as off
+    t_eq 1 "$(grep -c '^AUTO_CONFIG_APPS=0$' "$ledger")"
+    _t_check settings problem; t_eq "$update" "${CHK_FIX[0]}"
+    sed -i 's/^AUTO_CONFIG_APPS=0$/AUTO_CONFIG_APPS=1/' "$ledger"
+    _t_check settings problem; t_eq "$auto" "${CHK_FIX[0]}"
+    # Nothing recorded: the option starts as on
+    sed -i '/^AUTO_CONFIG_APPS=/d' "$ledger"
+    _t_check settings problem; t_eq "$auto" "${CHK_FIX[0]}"
+    # Not built
+    mv "$HOME/seerr/dist" "$HOME/seerr/dist.away"
+    _t_check settings problem; t_eq "$update" "${CHK_FIX[0]}"
+    mv "$HOME/seerr/dist.away" "$HOME/seerr/dist"
+    # No app found
+    # shellcheck disable=SC2329 # called by seerr.sh
+    _detect_installed_apps_label() { :; }
+    _t_check settings problem; t_eq "$update" "${CHK_FIX[0]}"
+}
+
+# Linking the apps refuses data in the app folder under a record that says "behind the proxy"
+test_chk_settings_fix_does_not_name_auto_configure_where_it_refuses() {
+    fx_base; fake_unit seerr.service inactive enabled
+    printf 'USE_OMBI_PROXY=1\nPROXY_PORT=5054\n' > "$HOME/.config/seerr/install.conf"
+    # shellcheck disable=SC2329 # called by seerr.sh
+    _detect_installed_apps_label() { echo "Radarr"; }
+    _detect; t_eq "legacy 1" "$DET_DATA_KIND $DET_MODE"
+    local file="$HOME/seerr/config/settings.json"
+    cp "$file" "$HOME/seerr/config/settings.old.json"; echo '{broken' > "$file"
+    _t_check settings problem
+    t_eq "a backup cannot be restored while Seerr keeps its data in $HOME/seerr/config: run \"Reinstall / Update\", which offers to use settings.old.json in place of settings.json" "${CHK_FIX[0]}"
+    # Recorded as standalone, the action takes it
+    printf 'USE_OMBI_PROXY=0\n' > "$HOME/.config/seerr/install.conf"; _detect
+    _t_check settings problem
+    t_contains "${CHK_FIX[0]}" 'run "Auto-Configure Apps Now", which needs no build'
+}
+
+# Every action refuses a data folder that is linked, kept elsewhere or cannot be read. So the fix for
+# its settings and its database names no action: it points to the fix of the data folder first, and
+# to what can be done by hand.
+test_chk_fix_names_no_action_for_a_data_folder_this_script_does_not_manage() {
+    _t_start; fake_unit seerr.service inactive enabled
+    local dir="$HOME/.config/seerr" kind
+    local first='see the fix for "Data folder" first, as no action of this script changes this data folder the way it is; otherwise '
+    # A backup that would be the fix anywhere else, and an app to link
+    _backup_create update full > /dev/null || _t_die "no full backup"
+    # shellcheck disable=SC2329 # called by seerr.sh
+    _detect_installed_apps_label() { echo "Radarr"; }
+    sed -i '/^AUTO_CONFIG_APPS=/d' "$dir/install.conf"
+    cp "$dir/settings.json" "$dir/settings.old.json"; echo '{broken' > "$dir/settings.json"; rm "$dir/db/db.sqlite3"
+    _t_check settings problem; t_eq 'run "Restore Backup"' "${CHK_FIX[0]}"
+    for kind in linked other unreadable; do
+        _detect
+        # shellcheck disable=SC2034 # read by the checks
+        [[ "$kind" == "unreadable" ]] || DET_DATA_KIND="$kind"
+        # shellcheck disable=SC2034 # read by the checks
+        [[ "$kind" != "unreadable" ]] || DET_UNREADABLE="$dir"
+        _t_check settings problem
+        t_eq "${first}repair $dir/settings.json by hand" "${CHK_FIX[0]}" "settings, $kind"
+        _t_check database problem
+        t_eq "${first}restart Seerr (systemctl --user restart seerr), which makes a new, empty database" "${CHK_FIX[0]}" "database, $kind"
+    done
+}
+
+# Data that Seerr was not using is offered by Restore Backup only when the backup says it holds some
+test_chk_fix_counts_unused_data_only_when_the_backup_says_it_holds_some() {
+    _t_start; fake_unit seerr.service inactive enabled
+    rm "$HOME/.config/seerr/db/db.sqlite3"; _t_fx_data "$HOME/seerr/config" unused; _detect
+    t_eq "home 1" "$DET_DATA_KIND $DET_LEGACY_HAS_DATA"
+    _backup_create update full > /dev/null || _t_die "no full backup"
+    t_eq "config-home 1" "$(_manifest_get "$BACKUP_DIR" DATA_IN_USE) $(_manifest_get "$BACKUP_DIR" HAS_UNUSED_DATA)"
+    t_file "$BACKUP_DIR/app-config/db/db.sqlite3"; t_nofile "$BACKUP_DIR/config-home/db/db.sqlite3"
+    _t_check database problem
+    t_eq 'run "Restore Backup"' "${CHK_FIX[0]}"
+    sed -i 's/^HAS_UNUSED_DATA=1$/HAS_UNUSED_DATA=0/' "$BACKUP_DIR/manifest"
+    _t_check database problem
+    t_eq "no backup that can be restored holds a database: restart Seerr (systemctl --user restart seerr), which makes a new, empty database" "${CHK_FIX[0]}"
+}
+
+# "Restore Backup" is named only where it would help: it has to accept this install, and a backup that
+# is complete has to hold what is missing
+test_chk_fix_names_restore_backup_only_where_it_helps() {
+    _t_start
+    local db="$HOME/.config/seerr/db/db.sqlite3" fresh="restart Seerr (systemctl --user restart seerr), which makes a new, empty database"
+    # A lost database, and the only backup holds settings alone
+    _backup_create update settings > /dev/null || _t_die "no backup"
+    rm "$db"
+    _t_check database problem
+    t_eq "no backup that can be restored holds a database: $fresh" "${CHK_FIX[0]}"
+    # A backup that has one
+    echo data > "$db"; fake_unit seerr.service inactive enabled
+    _backup_create update full > /dev/null || _t_die "no full backup"
+    local full="$BACKUP_DIR"
+    rm "$db"
+    _t_check database problem; t_eq 'run "Restore Backup"' "${CHK_FIX[0]}"
+    # A backup that lost a file cannot be restored, so it does not count
+    rm "$full/config-home/settings.json"
+    _t_check database problem
+    t_eq "no backup that can be restored holds a database: $fresh" "${CHK_FIX[0]}"
+}
+
+# Restore Backup refuses an install that keeps its data in the app folder, so it is not the fix there
+test_chk_fix_does_not_name_restore_backup_for_data_in_the_app_folder() {
+    fx_base; fake_unit seerr.service inactive enabled; _detect; CHK_MODE=0
+    t_eq "legacy" "$DET_DATA_KIND"
+    _backup_create update full > /dev/null || _t_die "no full backup"
+    local file="$HOME/seerr/config/settings.json" db="$HOME/seerr/config/db/db.sqlite3"
+    echo '{broken' > "$file"
+    _t_check settings problem
+    t_eq "a backup cannot be restored while Seerr keeps its data in $HOME/seerr/config: repair $file by hand" "${CHK_FIX[0]}"
+    rm "$db"
+    _t_check database problem
+    t_eq "a backup cannot be restored while Seerr keeps its data in $HOME/seerr/config: restart Seerr (systemctl --user restart seerr), which makes a new, empty database" "${CHK_FIX[0]}"
 }
 
 test_chk_database_fix_without_a_backup() {
@@ -194,7 +330,9 @@ test_chk_database() {
     _t_start
     _t_check database pass
     t_eq 1 "${CHK_CRITICAL[0]}"
-    _backup_create update settings > /dev/null || _t_die "no backup"
+    # A backup with the database in it, for which Seerr is stopped
+    fake_unit seerr.service inactive enabled; _detect
+    _backup_create update full > /dev/null || _t_die "no backup"
     : > "$HOME/.config/seerr/db/db.sqlite3"
     _t_check database problem
     t_eq 'run "Restore Backup"' "${CHK_FIX[0]}"
@@ -326,8 +464,64 @@ test_chk_service() {
 }
 
 test_chk_service_detects_restart_loop() {
-    fx_ours standalone; fake_unit seerr.service active enabled 4242 5; _detect; CHK_MODE=0; _chk_reset; _chk_service
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 5; fake_unit_active_for seerr 60
+    _detect; CHK_MODE=0; _chk_reset; _chk_service
     t_eq "problem" "$(_chk_state service)"; t_contains "${CHK_FIX[0]}" "seerr-runtime.log"
+}
+
+# systemd counts restarts for as long as the unit stays loaded, so the count alone says nothing about
+# now: three crashes spread over weeks are no restart loop
+test_chk_service_passes_once_seerr_has_stayed_up() {
+    _t_start; fake_unit seerr.service active enabled 4242 3
+    fake_clock                                             # the limit of 300 seconds is tested to the second
+    fake_unit_active_for seerr 600
+    _t_check service pass
+    t_eq "enabled and running, restarted 3 times since it was started" "${CHK_DETAIL[0]}"
+    fake_unit_active_for seerr 300
+    _t_check service pass
+    fake_unit_active_for seerr 299
+    _t_check service problem
+    fake_unit_active_for seerr 60
+    _t_check service problem
+    t_eq "seerr.service keeps restarting (3 restarts)" "${CHK_DETAIL[0]}"
+    t_eq 1 "${CHK_CRITICAL[0]}"
+    # Fewer than three restarts are not looked at
+    fake_unit seerr.service active enabled 4242 2
+    _t_check service pass
+    t_eq "enabled and running" "${CHK_DETAIL[0]}"
+}
+
+# A time that cannot be read is never a critical problem
+test_chk_service_passes_when_the_running_time_cannot_be_read() {
+    _t_start; fake_unit seerr.service active enabled 4242 7
+    local stamp detail="enabled and running, restarted 7 times since it was started (how long it has been running could not be read)"
+    for stamp in "" "n/a" "Tue 2026-13-45 99:99:99 UTC"; do
+        fake_unit_since seerr "$stamp"
+        _t_check service pass
+        t_eq "$detail" "${CHK_DETAIL[0]}" "for [$stamp]"
+    done
+    # A time that is still to come: the clock was set back
+    fake_unit_active_for seerr -3600
+    _t_check service pass
+    t_eq "$detail" "${CHK_DETAIL[0]}"
+    fake_unit_active_for seerr 60
+    # shellcheck disable=SC2329 # called by seerr.sh
+    systemctl() { [[ "$*" != *ActiveEnterTimestamp* ]] || return 1; t_systemctl "$@"; }
+    _t_check service pass
+    t_eq "$detail" "${CHK_DETAIL[0]}"
+}
+
+# systemd prints the time in the time zone of whoever asks
+test_chk_service_reads_the_running_time_in_any_time_zone() {
+    local zone
+    for zone in Asia/Tokyo America/Los_Angeles; do
+        export TZ="$zone"
+        fx_ours standalone; fake_unit seerr.service active enabled 4242 3; _detect; CHK_MODE=0
+        fake_unit_active_for seerr 60
+        _t_check service problem
+        fake_unit_active_for seerr 600
+        _t_check service pass
+    done
 }
 
 test_chk_answers() {
@@ -399,9 +593,13 @@ test_chk_initialized_asks_once_more() {
 
 test_chk_linger() {
     _t_start
-    _t_check linger problem                                # the fake loginctl says nothing
+    _t_check linger unknown                                # the fake loginctl says nothing: that is not "off"
+    t_eq "loginctl gave no answer" "${CHK_DETAIL[0]}"
     t_eq "loginctl enable-linger $(id -un)" "${CHK_FIX[0]}"
     t_eq 0 "${CHK_CRITICAL[0]}"
+    # shellcheck disable=SC2329 # called by seerr.sh
+    loginctl() { return 1; }
+    _t_check linger unknown
     # shellcheck disable=SC2329 # called by seerr.sh
     loginctl() { printf 'Linger=yes\n'; }
     _t_check linger pass
@@ -606,6 +804,46 @@ test_chk_ombi_route() {
     t_eq 'run "Configure Subpath Proxy"' "${CHK_FIX[0]}"
     rm "$HOME/.install/.ombi.lock"
     _t_check ombi_route problem
+    t_eq 'run "Configure Subpath Proxy"' "${CHK_FIX[0]}"
+}
+
+# A route to a port that no ordinary user can listen on: "Configure Subpath Proxy" refuses it, and
+# only the host can make the route anew
+test_chk_ombi_route_with_a_port_that_cannot_be_used() {
+    _t_proxy
+    local port
+    for port in 80 1023 65536 100000; do
+        echo "OMBIPORT=$port" > "$HOME/.install/.ombi.lock"
+        _t_check ombi_route problem
+        t_eq "$HOME/.install/.ombi.lock names port $port, which an ordinary user cannot listen on" "${CHK_DETAIL[0]}"
+        t_eq "have the host's route for Ombi made again: remove Ombi and install it again in your host's panel, or ask your host's support" "${CHK_FIX[0]}"
+        t_eq 0 "${CHK_CRITICAL[0]}"
+    done
+    for port in 1024 65535; do
+        echo "OMBIPORT=$port" > "$HOME/.install/.ombi.lock"
+        _t_check ombi_route pass
+        t_eq "port $port" "${CHK_DETAIL[0]}"
+    done
+}
+
+# The port of the route is read by one rule wherever it is needed: the first OMBIPORT line that names
+# a number, which is what the proxy is written from
+test_the_port_of_the_ombi_route_is_read_one_way() {
+    _t_proxy
+    printf 'OMBIPORT=5054\nOMBIPORT=6000\n' > "$HOME/.install/.ombi.lock"
+    t_eq 5054 "$(_ombi_route_port)"; t_eq 5054 "$(_detect_ombi_port)"
+    _t_check ombi_route pass
+    t_eq "port 5054" "${CHK_DETAIL[0]}"
+    _action_ask_proxy_port > /dev/null; t_eq 5054 "$ACTION_PROXY_PORT"
+    printf 'OMBIPORT=6000 \nOMBIPORT=5054\n' > "$HOME/.install/.ombi.lock"
+    t_eq 6000 "$(_ombi_route_port)"; t_eq 6000 "$(_detect_ombi_port)"
+    _t_check ombi_route pass
+    t_eq "port 6000" "${CHK_DETAIL[0]}"
+    # A route that names none, and no route: only _detect_ombi_port goes on to what was recorded
+    echo 'OMBI=installed' > "$HOME/.install/.ombi.lock"
+    t_eq "" "$(_ombi_route_port)"; t_eq 5054 "$(_detect_ombi_port)"
+    rm "$HOME/.install/.ombi.lock"
+    t_eq "" "$(_ombi_route_port)"; t_eq 5054 "$(_detect_ombi_port)"
 }
 
 test_ombi_running_again_is_explained() {
@@ -921,4 +1159,12 @@ test_failed_since_notices_lost_setup() {
     CHK_ID=(answers initialized); CHK_STATE=(pass na); CHK_CRITICAL=(1 1)
     t_eq "initialized" "$(_checks_failed_since $'answers=pass\ninitialized=pass')"
     t_eq ""            "$(_checks_failed_since $'answers=pass\ninitialized=na')"
+}
+
+# No usable answer about the setup proves nothing: only Seerr's own "not set up" is a lost setup
+# shellcheck disable=SC2034 # read by the checks
+test_failed_since_does_not_take_an_unread_setup_for_a_lost_one() {
+    CHK_ID=(answers initialized); CHK_STATE=(pass unknown); CHK_CRITICAL=(1 1)
+    t_eq "" "$(_checks_failed_since $'answers=pass\ninitialized=pass')"
+    _checks_failed_since $'answers=pass\ninitialized=pass' > /dev/null; t_eq 0 "$?"
 }

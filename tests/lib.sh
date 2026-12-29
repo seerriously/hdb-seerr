@@ -16,6 +16,9 @@ command_not_found_handle() {
 
 t_sandbox() {
     T_TMP="$(mktemp -d)" || exit 1
+    # The home folder the tests were started from, where a real Node may be installed (t_real_node)
+    T_REAL_HOME="${T_REAL_HOME:-$HOME}"
+    T_STARTED=()
     local home="$T_TMP"
     # jq.exe on Git Bash cannot open /tmp/... paths, so use the C:/... form there
     if command -v cygpath >/dev/null 2>&1; then
@@ -30,7 +33,13 @@ t_sandbox() {
     # shellcheck disable=SC2034 # read by seerr.sh in place of /proc
     SEERR_PROC_ROOT="$HOME/.fake/proc"
     mkdir -p "$HOME/.fake/units" "$HOME/.fake/http" "$SEERR_PROC_ROOT"
+    # The run lock holds the pid of the run and when that process started
+    fake_proc_stat "$$" 1000
     trap 'rm -rf "$T_TMP"' EXIT
+    # The clock seerr.sh reads stands still: once unset, SECONDS is a variable like any other, and
+    # only a fake that takes time moves it (_t_pass)
+    unset SECONDS
+    SECONDS=0
 
     # Defined before sourcing too, so that a command run while sourcing is recorded, not run
     _t_fakes
@@ -38,11 +47,82 @@ t_sandbox() {
     source "$T_ROOT/seerr.sh" || { printf 'cannot source %s\n' "$T_ROOT/seerr.sh"; exit 1; }
     _t_fakes
     # seerr.sh set its own EXIT trap: run that first, then remove the sandbox
-    trap '_cleanup; rm -rf "$T_TMP"' EXIT
+    trap '_t_stop_started; _cleanup; rm -rf "$T_TMP"' EXIT
+}
+
+# --- Real programs -----------------------------------------------------------
+
+# Print the path of a real Node, for the tests that run what the script writes: the one on PATH, else
+# the newest that nvm installed in the home folder the tests were started from. Status 1 without one.
+t_real_node() {
+    local real_node="" dir
+    if real_node="$(type -P node)" && [[ -x "$real_node" ]]; then
+        printf '%s\n' "$real_node"
+        return 0
+    fi
+    real_node=""
+    while IFS= read -r dir; do
+        [[ ! -x "$dir/node" ]] || real_node="$dir/node"
+    done < <(printf '%s\n' "$T_REAL_HOME"/.nvm/versions/node/*/bin | sort -V)
+    [[ -n "$real_node" ]] || return 1
+    printf '%s\n' "$real_node"
+}
+
+# Run a real command in the background until the test ends, however it ends, and for a minute at the
+# most. Not for a subshell: the test itself has to own the process.
+# $1 = the file its output goes to  $2... = the command
+t_background() {
+    local log="$1"
+    shift
+    command timeout -k 2 60 "$@" > "$log" 2>&1 &
+    T_STARTED+=("$!")
+}
+
+# Stop what t_background started: asked first, killed when that does not end it
+_t_stop_started() {
+    local pid i
+    for pid in ${T_STARTED[@]+"${T_STARTED[@]}"}; do
+        kill "$pid" 2>/dev/null || continue
+        for ((i = 0; i < 60; i++)); do
+            kill -0 "$pid" 2>/dev/null || break
+            command sleep 0.05
+        done
+        kill -KILL "$pid" 2>/dev/null
+        wait "$pid" 2>/dev/null
+    done
+    T_STARTED=()
 }
 
 _t_record() {
     printf '%s\n' "$*" >> "$HOME/.fake/calls"
+}
+
+# Move the clock on, as a command that takes time does  $1 = seconds, of which a fraction is dropped
+_t_pass() {
+    [[ ! "$1" =~ ^[0-9]+ ]] || SECONDS=$((SECONDS + 10#${BASH_REMATCH[0]}))
+}
+
+# The time that `date` gives stands still at $1, in seconds since 1970 (noon UTC on 2026-01-01 when
+# not given), until the test moves it. Without this a test reads the real clock, which can also step
+# back. A call that names a time itself (-d) does not read the clock and is answered as it is.
+# shellcheck disable=SC2329 # date is called by seerr.sh and by the tests
+fake_clock() {
+    T_NOW="${1:-1767268800}"
+    date() {
+        local arg
+        for arg in "$@"; do
+            case "$arg" in
+                -d | -d?* | --date | --date=*) command date "$@"; return ;;
+            esac
+        done
+        command date -d "@$T_NOW" "$@"
+    }
+}
+
+# Move that clock on, or back with a negative number. Not in a subshell: the time would not last.
+# $1 = seconds
+fake_clock_step() {
+    T_NOW=$((T_NOW + $1))
 }
 
 # --- Fakes -------------------------------------------------------------------
@@ -57,7 +137,7 @@ _t_fakes() {
     curl() { _t_curl "$@"; }
     hostname() { _t_record "hostname $*"; printf 'host.test\n'; }
     loginctl() { _t_record "loginctl $*"; }
-    sleep() { _t_record "sleep $*"; }
+    sleep() { _t_record "sleep $*"; _t_pass "${1:-0}"; }
     tput() { _t_record "tput $*"; }
     node() {
         _t_record "node $*"
@@ -82,6 +162,33 @@ fake_unit() {
         fi
     fi
     printf '%s %s %s %s\n' "$active" "$enabled" "$pid" "$restarts" > "$HOME/.fake/units/$unit"
+}
+
+# How long a unit has been running since it last became active  $1 = unit  $2 = seconds
+fake_unit_active_for() {
+    fake_unit_since "$1" "$(($(date +%s) - $2))"
+}
+
+# What systemd says about when a unit last became active: seconds since 1970, which are printed the
+# way systemd prints a time, or any other text, which is printed as it is  $1 = unit  $2 = the answer
+fake_unit_since() {
+    mkdir -p "$HOME/.fake/since"
+    printf '%s\n' "$2" > "$HOME/.fake/since/${1%.service}"
+}
+
+# A unit that was not given a time has been running since 2020. The time is printed in the time zone
+# of the caller, as systemd prints it.
+_t_unit_since() {
+    local since=""
+    if [[ -f "$HOME/.fake/since/$1" ]]; then
+        since="$(< "$HOME/.fake/since/$1")"
+    elif [[ "$U_ACTIVE" == "active" ]]; then
+        since=1577934245
+    fi
+    if [[ "$since" =~ ^[0-9]+$ ]]; then
+        since="$(date -d "@$since" '+%a %Y-%m-%d %H:%M:%S %Z')"
+    fi
+    printf '%s\n' "$since"
 }
 
 _t_new_pid() {
@@ -230,6 +337,7 @@ t_systemctl() {
                 case "$property" in
                     MainPID) out="$U_PID" ;;
                     NRestarts) out="$U_RESTARTS" ;;
+                    ActiveEnterTimestamp) out="$(_t_unit_since "$unit")" ;;
                 esac
                 if [[ "$value" -eq 1 ]]; then
                     printf '%s\n' "$out"
@@ -321,9 +429,15 @@ _t_ombi_running() {
     [[ -f "$HOME/.fake/ombi" && "$(< "$HOME/.fake/ombi")" == "1" ]]
 }
 
+# The port the Ombi process shows on its command line, which is 5000 unless set here. It shows one
+# only while it runs: once Ombi is stopped there is no process, and no port to be seen.
+fake_ombi_port() {
+    printf '%s\n' "$1" > "$HOME/.fake/ombi_port"
+}
+
 _t_pgrep() {
     _t_record "pgrep $*"
-    local arg full=0
+    local arg full=0 port=5000
     for arg in "$@"; do
         [[ "$arg" != -*a* ]] || full=1
     done
@@ -331,7 +445,8 @@ _t_pgrep() {
         return 1
     fi
     if [[ "$full" -eq 1 ]]; then
-        printf '4242 %s/Apps/Ombi/Ombi --host http://0.0.0.0:5000\n' "$HOME"
+        [[ ! -f "$HOME/.fake/ombi_port" ]] || port="$(< "$HOME/.fake/ombi_port")"
+        printf '4242 %s/Apps/Ombi/Ombi --host http://0.0.0.0:%s\n' "$HOME" "$port"
     else
         printf '4242\n'
     fi
@@ -373,6 +488,14 @@ fake_proc_env() {
     fi
 }
 
+# What /proc/<pid>/stat says of a process: field 22 is when it started, in clock ticks since boot
+# $1 = pid  $2 = start time  $3 = the name of its program (default bash)
+fake_proc_stat() {
+    mkdir -p "$SEERR_PROC_ROOT/$1"
+    printf '%s (%s) S 1 %s %s 0 -1 4194560 100 0 0 0 1 1 0 0 20 0 1 0 %s 1000000 100\n' \
+        "$1" "${3:-bash}" "$1" "$1" "$2" > "$SEERR_PROC_ROOT/$1/stat"
+}
+
 # --- curl --------------------------------------------------------------------
 
 fake_http() {
@@ -396,7 +519,7 @@ _t_curl() {
         opt="" val=""
         case "$arg" in
             --fail) fail=1 ;;
-            --output | --write-out | --header | --max-time | --connect-timeout | --noproxy | --proto | \
+            --output | --write-out | --header | --max-time | --connect-timeout | --noproxy | --proto | --proto-redir | \
             --data | --data-raw | --data-binary | --request | --retry | --retry-delay | --user-agent)
                 opt="$arg" val="${1:-}"
                 shift

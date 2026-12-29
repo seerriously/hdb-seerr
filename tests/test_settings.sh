@@ -435,6 +435,20 @@ test_proxy_mode_only_sets_trust_proxy_and_url() {
     t_contains "$(cat "$HOME/out")" "network.trustProxy: false → true"; t_eq "2" "$(grep -c ' → ' "$HOME/out")"
 }
 
+# Without the host's name the address would be written as https:///<user>/ombi
+test_proxy_mode_writes_nothing_without_the_name_of_the_host() {
+    fx_ours proxy; _t_no_apps
+    local before answer; before="$(_t_sum)"
+    for answer in "return 1" ":"; do
+        eval "hostname() { $answer; }"
+        _settings_apply 1 0 > "$HOME/out" 2>&1; t_eq 1 "$?" "hostname: $answer"
+        t_eq "$before" "$(_t_sum)"; t_contains "$(cat "$HOME/out")" "Could not read this host's name"
+    done
+    _t_no_leftovers
+    # Standalone writes no address, so it does not need the name
+    _settings_apply 0 0 > /dev/null 2>&1; t_eq 0 "$?"; t_eq "$before" "$(_t_sum)"
+}
+
 test_standalone_mode_changes_nothing() {
     fx_ours standalone; _t_no_apps
     _t_edit '.main.applicationUrl="https://my.domain" | .network.trustProxy=true'
@@ -566,6 +580,17 @@ test_api_keys_are_not_printed_or_put_on_a_command_line() {
     t_eq "$key" "$(jq -r '.radarr[0].apiKey' "$(_t_settings)")"
     t_contains "$(cat "$HOME/out")" "radarr[0].apiKey: (not set) → ****cdef"
     t_eq "" "$(grep -h "$key" "$HOME/out" "$HOME/.fake/calls" || true)"
+}
+
+# A proxy named in the environment would be sent the API key
+test_app_probes_never_go_through_a_proxy() {
+    s_radarr; _settings_apply 0 1 > /dev/null 2>&1
+    t_called '^curl .*/api/v3/'
+    t_eq "" "$(grep '^curl ' "$HOME/.fake/calls" | grep -v -- '--noproxy \* ' || true)"
+    rm "$HOME/.fake/calls"
+    s_tautulli; fake_http "$LOCAL_TAUTULLI" 200 "$OK_REPLY"; _settings_apply 0 1 > /dev/null 2>&1
+    t_called '^curl .*/api/v2'
+    t_eq "" "$(grep '^curl ' "$HOME/.fake/calls" | grep -v -- '--noproxy \* ' || true)"
 }
 
 # --- Tautulli ---------------------------------------------------------------

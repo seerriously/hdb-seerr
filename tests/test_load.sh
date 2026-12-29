@@ -21,6 +21,17 @@ test_running_without_a_terminal_is_refused() {
     t_eq 1 "$rc"
     t_contains "$out" "needs a terminal"
 }
+test_preflight_names_a_command_that_is_missing() {
+    ( _preflight ) > /dev/null 2>&1; t_eq 0 "$?"
+    local missing out
+    for missing in curl jq cmp find ln mktemp; do
+        T_MISSING="$missing"
+        # shellcheck disable=SC2329 # called by seerr.sh
+        command() { [[ "${1:-}" != "-v" || "${2:-}" != "$T_MISSING" ]] || return 1; builtin command "$@"; }
+        out="$( (_preflight) 2>&1 )"; t_eq 1 "$?" "$missing"
+        t_contains "$out" "Missing required system commands: $missing"
+    done
+}
 test_fixture_ours_proxy_layout() {
     fx_ours proxy
     t_file "$HOME/.config/seerr/settings.json"

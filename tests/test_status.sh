@@ -49,6 +49,7 @@ _t_leftovers_of_a_killed_run() {
     mkdir -p "$BACKUP_ROOT/20260101-000000-update.partial" "$BACKUP_ROOT/replaced-20260101-000000/config-home"
     echo 'PHASE=changing' > "$MARKER_FILE"
     echo 'seerr' > "$STOPPED_FILE"
+    echo 'enable start' > "$OMBI_OFF_FILE"
     echo 1 > "$LOCK_FILE"
     echo KEPT > "$BACKUP_ROOT/replaced-20260101-000000/config-home/settings.json"
 }
@@ -75,6 +76,24 @@ test_status_blames_the_route_when_only_the_public_address_fails() {
     t_contains "$out" "1 problem(s) found. Start with: contact your host's support"
     t_contains "$out" "Seerr and its proxy work on this machine, but the public address does not reach them. That route belongs to the host's web server, and this script cannot repair it. Contact your host's support and give them: https://host.test$OMBI_BASE_PATH should lead to port 5054."
     [[ "$out" != *"clear its cache"* ]] || _t_die "the cache advice was given with a problem open"
+}
+
+# Looking says what an earlier run could not say about Ombi, and leaves the record for the next action
+test_status_says_that_an_earlier_run_left_ombi_off() {
+    s_healthy_standalone; mkdir -p "$BACKUP_ROOT"; echo 'enable start' > "$OMBI_OFF_FILE"
+    local out; out="$(_action_status)"
+    t_contains "$out" "An earlier run turned Ombi off and ended before it could say so, and it is still off"
+    t_contains "$out" "sudo box enable ombi"; t_contains "$out" "sudo box start ombi"
+    t_eq 'enable start' "$(cat "$OMBI_OFF_FILE")"; t_not_called '^sudo box'
+    # Nothing is said of an Ombi that is on again
+    fake_ombi_unit active enabled; fake_ombi 1
+    out="$(_action_status)"; t_eq "" "$(grep -E 'turned Ombi off|sudo box' <<< "$out" || true)"
+}
+# Behind a proxy that works Ombi is meant to be off
+test_status_says_nothing_of_ombi_behind_a_proxy_that_works() {
+    s_healthy_proxy; mkdir -p "$BACKUP_ROOT"; echo 'enable start' > "$OMBI_OFF_FILE"
+    local out; out="$(_action_status)"
+    t_eq "" "$(grep 'problem' <<< "$out" || true)"; t_eq "" "$(grep -E 'turned Ombi off|sudo box' <<< "$out" || true)"
 }
 
 test_status_changes_nothing() {
@@ -132,8 +151,8 @@ test_status_lists_every_fix_once_and_starts_with_a_critical_one() {
     loginctl() { echo "Linger=no"; }
     fake_unit seerr.service inactive enabled
     sed -i '/^HOST=/d' "$HOME/seerr/env.conf"; echo 'PORT=nothing' >> "$HOME/seerr/env.conf"
-    # With a backup to restore: without one the fix for a lost database is another
-    _detect; _backup_create update settings > /dev/null || _t_die "no backup"
+    # With a backup to restore that holds a database: without one the fix for a lost database is another
+    _detect; _backup_create update full > /dev/null || _t_die "no backup"
     rm "$HOME/.config/seerr/db/db.sqlite3"
     local out; out="$(_action_status)"
     # database (critical) comes before env_conf, service and linger in check order
@@ -233,6 +252,21 @@ test_quick_problem_does_not_count_unknown() {
     _status_quick_problem; t_eq 1 "$?"
     _run_checks() { _chk_reset; _chk_add one seerr unknown 1 "cannot tell"; _chk_add two proxy problem 0 "broken"; }
     _status_quick_problem; t_eq 0 "$?"
+}
+
+# A Seerr that crashed three times and has run since is healthy. One that is still crashing is not.
+test_restarts_long_ago_are_no_problem() {
+    s_healthy_standalone; fake_unit seerr.service active enabled 4242 3
+    fake_unit_active_for seerr 600
+    _status_quick_problem; t_eq 1 "$?"
+    local out; out="$(_action_status)"
+    t_contains "$out" "enabled and running, restarted 3 times since it was started"
+    [[ "$out" != *"problem(s)"* && "$out" != *"keeps restarting"* ]] || _t_die "a Seerr that recovered was called a problem"
+    fake_unit_active_for seerr 60
+    _status_quick_problem; t_eq 0 "$?"
+    out="$(_action_status)"
+    t_contains "$out" "seerr.service keeps restarting (3 restarts)"
+    t_contains "$out" '1 problem(s) found. Start with: run "Reinstall / Update", then read ~/.logs/seerr-runtime.log'
 }
 
 test_quick_problem_for_a_marker() {

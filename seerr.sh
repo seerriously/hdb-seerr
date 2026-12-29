@@ -92,6 +92,10 @@ _cleanup() {
     fi
     # Stopped for a backup, and then nothing was changed
     [[ "${TXN_STOPPED:-0}" -ne 1 ]] || _txn_restart_stopped
+    # A working copy of settings.json that this run was interrupted over holds API keys. Only under
+    # the lock, and only while the lock still names this run: otherwise one that is there can belong
+    # to another copy that is still running.
+    [[ "${LOCK_HELD:-0}" -ne 1 ]] || ! _lock_names_this_run || _txn_drop_work_files
     _lock_release
 }
 trap _cleanup EXIT
@@ -118,7 +122,12 @@ _ok()   { printf '  %b%s%b  %b%s%b\n' "$C_GREEN" "$G_CHECK" "$C_RESET" "$C_TEXT"
 _warn() { printf '  %b%s%b  %b%s%b\n' "$C_AMBER" "$G_WARN" "$C_RESET" "$C_AMBER" "$1" "$C_RESET"; }
 _info() { printf '     %b%s%b\n' "$C_MUTED" "$1" "$C_RESET"; }
 
+# 1 once _fail has said why the run ends. What is printed as the run ends was then printed at a
+# terminal that had just been written to, not after an interrupt, whose terminal can be gone.
+FAIL_SAID=0
+
 _fail() {
+    FAIL_SAID=1
     printf '\n  %b%s  ERROR:%b %b%s%b\n' "$C_RED" "$G_CROSS" "$C_RESET" "$C_TEXT" "$1" "$C_RESET" >&2
     if [[ "$LOG_STARTED" -eq 1 && -s "$log" ]]; then
         _log_tail
@@ -148,7 +157,7 @@ _repeat_char() {
 _preflight() {
     local missing=()
     local cmd
-    for cmd in curl jq tar ss systemctl awk sed grep comm seq shuf; do
+    for cmd in curl jq tar ss systemctl awk sed grep comm seq shuf cmp find ln mktemp; do
         if ! command -v "$cmd" >/dev/null 2>&1; then
             missing+=("$cmd")
         fi
@@ -182,10 +191,13 @@ _save_ledger() {
         listen_all=0
     fi
 
-    # Status 1 when the file could not be written: what it held before is then still there
+    # Status 1 when the file could not be written: what it held before is then still there, because
+    # the new content is written beside it and moved into place whole. mktemp makes it with mode 600.
+    local tmp
     mkdir -p "$CONFIG_DIR" || return 1
     chmod 700 "$CONFIG_DIR" 2>/dev/null || true
-    cat > "$LEDGER_FILE" << EOF || return 1
+    tmp="$(mktemp "$CONFIG_DIR/${WORK_PREFIX}ledger.XXXXXX")" || return 1
+    cat > "$tmp" << EOF || { rm -f "$tmp"; return 1; }
 # Seerr installer choices ledger (used by update/reinstall)
 USE_OMBI_PROXY=${use_proxy}
 AUTO_CONFIG_APPS=${auto_apps}
@@ -196,7 +208,8 @@ BASE_PATH=${base_path}
 SUBNET_IP=${subnet_ip}
 LISTEN_ALL=${listen_all}
 EOF
-    chmod 600 "$LEDGER_FILE" 2>/dev/null || true
+    # -T: a folder of that name is not a place to move the file into
+    mv -fT "$tmp" "$LEDGER_FILE" 2>/dev/null || { rm -f "$tmp"; return 1; }
 }
 
 _load_ledger() {
@@ -1268,7 +1281,7 @@ _release_fetch() {
     TMP_TARBALL="$(mktemp "${TMPDIR:-/tmp}/seerr.XXXXXX.tar.gz")" || \
         _fail "Could not create a temporary file in ${TMPDIR:-/tmp}. Nothing was changed."
     _step "Downloading Seerr ${tag}..."
-    curl -fsSL --proto '=https' --tlsv1.2 "$dlurl" -o "$TMP_TARBALL" >> "$log" 2>&1 || \
+    curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 "$dlurl" -o "$TMP_TARBALL" >> "$log" 2>&1 || \
         _release_refuse "Download failed"
 
     # head closes the pipe early, so the result is judged by what was read, not by the status
@@ -1312,7 +1325,7 @@ _deps() {
         _step "Installing nvm (${SEERR_NVM_TAG})..."
         local nvm_script
         nvm_script="$(mktemp)"
-        curl -fsSL --proto '=https' --tlsv1.2 \
+        curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
             "https://raw.githubusercontent.com/nvm-sh/nvm/${SEERR_NVM_TAG}/install.sh" \
             -o "$nvm_script" >> "$log" 2>&1 || {
             rm -f "$nvm_script"
@@ -1383,6 +1396,9 @@ _deps() {
         (corepack enable && corepack prepare "pnpm@${REL_PNPM_VERSION}" --activate) >> "$log" 2>&1 || \
         _fail "pnpm failed to install"
     fi
+    # An install that reports success can still leave no pnpm on the PATH
+    pnpm -v > /dev/null 2>&1 || \
+        _fail "pnpm ${REL_PNPM_VERSION} was set up, but the pnpm command does not run; see ${log}."
     _ok "pnpm $(pnpm -v) active"
 }
 
@@ -1393,36 +1409,70 @@ _deps() {
 LOCK_HELD=0
 # Names the units stopped for a backup until the marker is written: a run killed there leaves no
 # other trace. Only the code that has started them again, or that has a marker instead, removes it,
-# so an interrupted run leaves it whatever ended it (the EXIT trap sees status 0 after a hangup).
+# so an interrupted run leaves it whatever ended it (the status the EXIT trap sees after a hangup
+# is no sign of how the run ended).
 STOPPED_FILE="$BACKUP_ROOT/.stopped-by-run"
+# Names what turns Ombi on again (enable, start or both: the words of the marker's OMBI_OFF), from
+# just before a run turns Ombi off. It is removed once Ombi is meant to stay off, and once the user
+# was told at a terminal that it is off. A run that ends with nobody to tell, its terminal gone or
+# the run killed, leaves it, and the next run then says it.
+OMBI_OFF_FILE="$BACKUP_ROOT/.ombi-off"
 
-# True when the process is alive and is a copy of this script. A live pid alone proves nothing: the
-# one a killed run left in the lock can belong to another program by now.  $1 = pid
-_pid_is_this_script() {
-    local pid="$1" args
-    # 0 and negative numbers would make kill test a process group
-    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
-    kill -0 "$pid" 2>/dev/null || return 1
-    args="$(ps -p "$pid" -o args= 2>/dev/null)" || return 1
-    [[ "$args" == *seerr.sh* ]]
+# Print when a process started, in clock ticks since boot: field 22 of /proc/<pid>/stat. The fields
+# are counted from the last ")", as the name of the program, field 2, can itself hold spaces and
+# brackets. Status 1 when it cannot be read.  $1 = pid
+_pid_start_time() {
+    local stat
+    local -a fields=()
+    [[ "$1" =~ ^[1-9][0-9]*$ ]] || return 1
+    stat="$(cat "$SEERR_PROC_ROOT/$1/stat" 2>/dev/null)" || return 1
+    [[ "$stat" == *")"* ]] || return 1
+    read -r -a fields <<< "${stat##*)}"
+    # The first field after the name is field 3
+    [[ "${fields[19]:-}" =~ ^[0-9]+$ ]] || return 1
+    printf '%s\n' "${fields[19]}"
 }
 
-# Create the lock file, failing when there is one already. The pid is written under another name and
-# the file is then linked into place, so the lock is never seen without it.
+# Print what the lock holds while this run has it: the pid of the run and when that process started.
+# Status 1 when the start time cannot be read.
+_lock_own() {
+    local start
+    start="$(_pid_start_time "$$")" || return 1
+    printf '%s %s\n' "$$" "$start"
+}
+
+# True when the run that wrote a lock is still going: its pid is alive and started when the lock
+# says. A live pid alone proves nothing, as the one a killed run left can belong to another program
+# by now. Neither does the name of a program: this script can be saved under any name. A lock that
+# does not hold both numbers, as one written by an earlier version of this script, is held by
+# nobody.  $1 = what the lock holds
+_lock_holder_runs() {
+    local pid start
+    # A pid of 0 would make kill test a process group
+    [[ "$1" =~ ^([1-9][0-9]*)\ ([0-9]+)$ ]] || return 1
+    pid="${BASH_REMATCH[1]}" start="${BASH_REMATCH[2]}"
+    kill -0 "$pid" 2>/dev/null || return 1
+    [[ "$(_pid_start_time "$pid")" == "$start" ]]
+}
+
+# Create the lock file, failing when there is one already. The pid and its start time are written
+# under another name and the file is then linked into place, so the lock is never seen without them.
 _lock_write() {
-    local tmp rc=1
+    local tmp own rc=1
+    own="$(_lock_own)" || return 1
     tmp="$(mktemp "$LOCK_FILE.XXXXXX")" || return 1
-    if printf '%s\n' "$$" > "$tmp" && ln -T "$tmp" "$LOCK_FILE" 2>/dev/null; then
+    if printf '%s\n' "$own" > "$tmp" && ln -T "$tmp" "$LOCK_FILE" 2>/dev/null; then
         rc=0
     fi
     rm -f "$tmp"
     return "$rc"
 }
 
-# True, and says so, when the lock names another copy of this script that is running  $1 = its pid
+# True, and says so, when the lock names another copy of this script that is running
+# $1 = what the lock holds
 _lock_is_taken() {
-    _pid_is_this_script "$1" || return 1
-    _warn "Another copy of this script is running (process $1)"
+    _lock_holder_runs "$1" || return 1
+    _warn "Another copy of this script is running (process ${1%% *})"
 }
 
 # Replace a lock left by a run that is gone. Only one copy at a time does this, and it reads the lock
@@ -1439,7 +1489,7 @@ _lock_take_over() {
         return 1
     fi
     holder="$(cat "$LOCK_FILE" 2>/dev/null)"
-    if [[ "$holder" == "$$" ]] || ! _lock_is_taken "$holder"; then
+    if [[ "$holder" == "$(_lock_own)" ]] || ! _lock_is_taken "$holder"; then
         if rm -f "$LOCK_FILE" 2>/dev/null && _lock_write; then
             rc=0
         else
@@ -1453,16 +1503,21 @@ _lock_take_over() {
 # Take the lock. Returns 1 when another running copy holds it, and 2 when the lock file cannot be
 # created.
 _lock_acquire() {
-    local holder=""
+    local holder="" own
     if ! { mkdir -p "$BACKUP_ROOT" && chmod 700 "$BACKUP_ROOT"; }; then
         _warn "Could not create $BACKUP_ROOT"
+        return 2
+    fi
+    # Without it this run could not be told from a later process that is given its pid
+    if ! own="$(_lock_own)"; then
+        _warn "Could not read when this process started from $SEERR_PROC_ROOT/$$/stat, which the lock has to record"
         return 2
     fi
     if ! _lock_write; then
         if [[ -e "$LOCK_FILE" || -L "$LOCK_FILE" ]]; then
             holder="$(cat "$LOCK_FILE" 2>/dev/null)"
             # A lock that names this process is ours, whoever wrote it
-            if [[ "$holder" != "$$" ]]; then
+            if [[ "$holder" != "$own" ]]; then
                 ! _lock_is_taken "$holder" || return 1
                 _lock_take_over || return
             fi
@@ -1474,11 +1529,18 @@ _lock_acquire() {
     LOCK_HELD=1
 }
 
+# True while the lock file names this run. That this run took the lock does not prove it: another
+# copy may have taken it over since, and what is under the lock is then that copy's.
+_lock_names_this_run() {
+    local own
+    own="$(_lock_own)" && [[ "$(cat "$LOCK_FILE" 2>/dev/null)" == "$own" ]]
+}
+
 # Remove the lock, only when this run holds it
 _lock_release() {
     [[ "$LOCK_HELD" -eq 1 ]] || return 0
     LOCK_HELD=0
-    [[ "$(cat "$LOCK_FILE" 2>/dev/null)" == "$$" ]] || return 0
+    _lock_names_this_run || return 0
     if ! rm -f "$LOCK_FILE"; then
         _warn "Could not remove $LOCK_FILE"
         return 1
@@ -1691,7 +1753,8 @@ _recover_restore() {
 }
 
 # Say that a killed run left Ombi off, with the commands that turn it on again. Nothing is said of
-# what is on again by now.  $1 = what the marker of that run recorded: enable, start, both or nothing
+# what is on again by now, and nothing is run.  $1 = what that run recorded: enable, start, both or
+# nothing  $2 = what else is said of that run (optional)
 _recover_ombi_note() {
     local command
     local -a commands=()
@@ -1704,11 +1767,34 @@ _recover_ombi_note() {
         esac
     done
     ((${#commands[@]} > 0)) || return 0
-    _warn "An earlier run turned Ombi off, and it is still off"
+    _warn "An earlier run turned Ombi off${2:+ $2}, and it is still off"
     _info "To turn it on again, use the Swizzin panel, or run:"
     for command in "${commands[@]}"; do
         _info "sudo box $command ombi"
     done
+}
+
+# Write down what turns Ombi on again, before the first command that turns it off: what was on
+# before this run, as _txn_prepare read it. Nothing is written for an Ombi that was not on. Status 1
+# when it could not be written.
+_ombi_off_record() {
+    local words=""
+    [[ "${TXN_OMBI_WAS_ENABLED:-}" != "1" ]] || words="enable"
+    [[ "${TXN_OMBI_WAS_RUNNING:-}" != "1" ]] || words+="${words:+ }start"
+    [[ -n "$words" ]] || return 0
+    mkdir -p "$BACKUP_ROOT" 2>/dev/null && printf '%s\n' "$words" 2>/dev/null > "$OMBI_OFF_FILE"
+}
+
+# Say what the record of an earlier run holds: that run turned Ombi off and ended with nobody to
+# tell. Said once, so the record goes. Needs the lock: without a run that is still going, the record
+# is a leftover.  $1 = quiet when Seerr works behind the proxy, where Ombi is meant to be off:
+# nothing is said then
+_ombi_off_report() {
+    local words
+    [[ -f "$OMBI_OFF_FILE" ]] || return 0
+    words="$(cat "$OMBI_OFF_FILE" 2>/dev/null)"
+    [[ "${1:-}" == "quiet" ]] || _recover_ombi_note "$words" "and ended before it could say so"
+    rm -f "$OMBI_OFF_FILE" || _warn "Could not remove $OMBI_OFF_FILE"
 }
 
 # Deal with a run that was killed outright, which leaves its marker. In phase "changing" the change
@@ -1716,13 +1802,15 @@ _recover_ombi_note() {
 # install. In phase "started" the user may have used the new state since: it is kept when the critical
 # checks pass, and otherwise the user decides. Whenever the change is not kept, an Ombi that the
 # killed run turned off is named with the commands that turn it on again. Needs the lock.
+# $1 = 1 when the user has set the unfinished change aside: its marker is then left as it is, for
+# the change that follows to replace
 _recover_killed_run() {
     local name phase action when question answer=2 unit ombi
     # They hold copies of settings and the database. Under the lock, whatever run made them is gone,
     # with or without a marker.
     _adopt_drop_staged
     _txn_drop_work_files
-    if [[ ! -f "$MARKER_FILE" ]]; then
+    if [[ ! -f "$MARKER_FILE" || "${1:-0}" -eq 1 ]]; then
         _recover_interrupted_install
         _recover_stopped_units
         return
@@ -1733,6 +1821,9 @@ _recover_killed_run() {
     phase="$(_marker_get PHASE)"
     action="$(_marker_get ACTION)"
     ombi="$(_marker_get OMBI_OFF)"
+    # The marker says the same as the record of an Ombi that was turned off. What is done about the
+    # marker below says it, where it is to be said: once.
+    [[ -z "$ombi" ]] || rm -f "$OMBI_OFF_FILE"
     BACKUP_DIR="$BACKUP_ROOT/$name"
     if [[ -z "$name" ]] || ! _is_backup "$BACKUP_DIR"; then
         _warn "An earlier change was not finished and its backup is missing"
@@ -1799,7 +1890,8 @@ _recover_killed_run() {
 
 # Everything before the first change: take the lock, deal with an earlier run that was not finished,
 # and read and check the install. An install this script does not manage is refused.
-# $1 = action  $2 = the mode the install is being moved to (0|1)
+# $1 = action  $2 = the mode the install is being moved to (0|1)  $3 = 1 when the user has set an
+# unfinished earlier change aside, which is then not dealt with
 _txn_prepare() {
     TXN_ACTION="$1" TXN_MODE="$2"
     TXN_ACTIVE=0 TXN_BUILD=0 TXN_STOPPED=0 TXN_OMBI_STOPPED=0 ROLLBACK_RUNNING=0
@@ -1811,7 +1903,7 @@ _txn_prepare() {
         *) _fail "Another copy of seerr.sh is changing this install. Try again when it has finished." ;;
     esac
     rm -f "$FAILED_FILE"
-    _recover_killed_run
+    _recover_killed_run "${3:-0}"
     TXN_BUILD=0
     _detect
     # Whether or not anything counts as installed: data that cannot be read can look like none
@@ -1822,6 +1914,13 @@ _txn_prepare() {
     TXN_BASELINE="$(_checks_snapshot)"
     TXN_BASELINE_OK=0
     ! _checks_critical_ok || TXN_BASELINE_OK=1
+    # An earlier run that turned Ombi off and could tell nobody. Behind a proxy that works, Ombi is
+    # meant to be off.
+    if [[ "$DET_INSTALLED" -eq 1 && "$DET_MODE" -eq 1 && "$TXN_BASELINE_OK" -eq 1 ]]; then
+        _ombi_off_report quiet
+    else
+        _ombi_off_report
+    fi
 }
 
 # A build moves the app to ~/seerr.previous, and undoing it puts that folder back. So a copy left
@@ -2005,6 +2104,8 @@ _txn_finish() {
     # Decided: from here on an interrupt must not undo a change that passed its checks
     TXN_ACTIVE=0
     _marker_clear || _warn "Could not remove $MARKER_FILE"
+    # Where this change turned Ombi off, Ombi is meant to stay off
+    rm -f "$OMBI_OFF_FILE"
     # Nothing that held a copy of the settings or the database is left lying about
     _adopt_drop_staged
     _txn_drop_work_files
@@ -2279,17 +2380,24 @@ _txn_ombi_left_off() {
 }
 
 # Offer to turn Ombi on again when this change turned it off and it was on before. A state that
-# could not be read before is left alone.
+# could not be read before is left alone. Once the question was answered at a terminal, either way,
+# the user knows that Ombi is off, and the record of it goes. It stays when nothing was asked or no
+# answer could be read: the commands are then printed where nobody may be reading, and the next run
+# says them again.
 _txn_offer_ombi() {
-    local command
+    local command answer=2
     local -a commands=()
     [[ "$TXN_OMBI_STOPPED" -eq 1 ]] || return 0
     [[ "$(_manifest_get "$BACKUP_DIR" OMBI_ENABLED)" != "1" ]] || commands+=(enable)
     [[ "$(_manifest_get "$BACKUP_DIR" OMBI_RUNNING)" != "1" ]] || commands+=(start)
     ((${#commands[@]} > 0)) || return 0
 
-    if [[ "${ROLLBACK_INTERACTIVE:-1}" -eq 1 ]] && _can_ask &&
-        _ask_yes "Ombi was on before this action. Turn it on again?"; then
+    if [[ "${ROLLBACK_INTERACTIVE:-1}" -eq 1 ]] && _can_ask; then
+        _ask_yes "Ombi was on before this action. Turn it on again?"
+        answer=$?
+        [[ "$answer" -eq 2 ]] || rm -f "$OMBI_OFF_FILE"
+    fi
+    if [[ "$answer" -eq 0 ]]; then
         for command in "${commands[@]}"; do
             sudo box "$command" ombi || _warn "'sudo box $command ombi' failed"
         done
@@ -2362,6 +2470,7 @@ _rollback() {
     _marker_clear || _warn "Could not remove $MARKER_FILE"
     TXN_ACTIVE=0
     _txn_offer_ombi
+    _action_route_note
     _lock_release
     # Nothing is left that an interrupt could damage, and the wait below can take minutes. These are
     # the traps the script sets at its start.
@@ -2396,11 +2505,11 @@ _resolve_latest_tag() {
         return 0
     fi
     local tag="" url=""
-    tag="$(curl -fsSL --proto '=https' --tlsv1.2 --max-time 20 \
+    tag="$(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 20 \
         "https://api.github.com/repos/${SEERR_REPO}/releases/latest" 2>/dev/null \
         | jq -r '.tag_name // empty' 2>/dev/null)"
     if [[ -z "$tag" ]]; then
-        url="$(curl -fsSL --proto '=https' --tlsv1.2 --max-time 20 -o /dev/null -w '%{url_effective}' \
+        url="$(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 20 -o /dev/null -w '%{url_effective}' \
             "https://github.com/${SEERR_REPO}/releases/latest" 2>/dev/null)"
         if [[ "$url" == */releases/tag/* ]]; then
             tag="${url##*/releases/tag/}"
@@ -2808,11 +2917,29 @@ _adopt_finish() {
     return "$rc"
 }
 
+# Print the port that the host's route for Ombi names in .ombi.lock, and nothing when there is no
+# route or it names none. The first OMBIPORT line that names a number counts. Every reader of that
+# file goes through this, so that the proxy, the checks and the questions agree on the port.
+_ombi_route_port() {
+    [[ ! -f "$INSTALL_DIR/.ombi.lock" ]] ||
+        grep -m1 -oP '^OMBIPORT=\K[0-9]+' "$INSTALL_DIR/.ombi.lock" 2>/dev/null || true
+}
+
+# What only the host can do about a route for Ombi whose port cannot be used
+OMBI_ROUTE_REMAKE="remove Ombi and install it again in your host's panel, or ask your host's support"
+
+# Print what is wrong with a route for Ombi that names a port no ordinary user can listen on. The
+# host's web server sends the route to that port alone, so no other port would be reached.
+# $1 = the port it names
+_ombi_route_unusable() {
+    printf "The host's route for Ombi (%s) names port %s, which is not a port an ordinary user can listen on (1024-65535). The route has to be made again: %s." \
+        "$INSTALL_DIR/.ombi.lock" "$1" "$OMBI_ROUTE_REMAKE"
+}
+
+# Print Ombi's port: the one its route names, else what was recorded or can be seen of it
 _detect_ombi_port() {
     local port=""
-    if [[ -f "$INSTALL_DIR/.ombi.lock" ]]; then
-        port="$(grep -m1 -oP '^OMBIPORT=\K[0-9]+' "$INSTALL_DIR/.ombi.lock" 2>/dev/null || true)"
-    fi
+    port="$(_ombi_route_port)"
     if [[ -z "$port" && -f "$LEDGER_FILE" ]]; then
         port="$(grep -E '^PROXY_PORT=' "$LEDGER_FILE" | head -n1 | cut -d'=' -f2 | tr -d '[:space:]')"
     fi
@@ -2825,13 +2952,17 @@ _detect_ombi_port() {
     printf '%s\n' "$port"
 }
 
+# $1 = the port Ombi holds, "" when it holds none that is known: no port is then named as its
 _stop_and_disable_ombi() {
-    local ombi_port="$1"
-    _step "Stopping and disabling Ombi to free port ${ombi_port}..."
+    local ombi_port="${1:-}"
+    _step "Stopping and disabling Ombi${ombi_port:+ to free port $ombi_port}..."
     # From here a rollback offers to turn Ombi on again, and one that fails says that this run turned
     # it off. Only when it was on: an Ombi that was off already is not turned off by this run.
     _ombi_state
     if [[ "$OMBI_ENABLED" == "1" || "$OMBI_ACTIVE" == "1" ]]; then
+        # Written down before Ombi is touched: a run that ends with nobody to tell, its terminal
+        # gone or the run killed, cannot say afterwards that it left Ombi off. The next run says it.
+        _ombi_off_record || _fail "Could not write $OMBI_OFF_FILE, so Ombi was not turned off"
         TXN_OMBI_STOPPED=1
     fi
     sudo box stop ombi 2>/dev/null || true
@@ -2849,9 +2980,9 @@ _stop_and_disable_ombi() {
     fi
 
     if pgrep -u "$(whoami)" -f 'Apps/Ombi/Ombi' >/dev/null 2>&1; then
-        _fail "Ombi is still running on port ${ombi_port}. Stop Ombi in your Swizzin panel and re-run."
+        _fail "Ombi is still running${ombi_port:+ on port $ombi_port}. Stop Ombi in your Swizzin panel and re-run."
     fi
-    _ok "Ombi stopped and disabled (port ${ombi_port} is free)"
+    _ok "Ombi stopped and disabled${ombi_port:+ (port $ombi_port is free)}"
 }
 
 _ensure_ombi_route() {
@@ -2870,6 +3001,7 @@ _ensure_ombi_route() {
         _fail "Could not read numeric OMBIPORT from $INSTALL_DIR/.ombi.lock"
     fi
     _ok "Detected Ombi port ${ombi_port}"
+    ACTION_OMBI_PORT_READ="$ombi_port"
 
     _stop_and_disable_ombi "$ombi_port"
 }
@@ -2954,6 +3086,15 @@ const server = http.createServer((req, res) => {
         !outHeaders.location.startsWith(BASE_PATH + '/')
       ) {
         outHeaders.location = outHeaders.location === '/' ? `${BASE_PATH}/` : `${BASE_PATH}${outHeaders.location}`;
+      }
+
+      // Scope cookies to this app (Path=/ -> Path=<BASE_PATH>): on a hostname shared by many accounts,
+      // a cookie set for "/" is sent to every other account's apps as well
+      const setCookie = outHeaders['set-cookie'];
+      if (setCookie !== undefined && BASE_PATH) {
+        const scope = (cookie) =>
+          String(cookie).replace(/(;\s*path\s*=\s*)\/(?=\s*(?:;|$))/gi, (match, attr) => `${attr}${BASE_PATH}`);
+        outHeaders['set-cookie'] = Array.isArray(setCookie) ? setCookie.map(scope) : scope(setCookie);
       }
 
       proxyRes.on('error', (err) => {
@@ -3485,7 +3626,8 @@ _detect_installed_apps_label() {
 # line, so other users on the host cannot read it from the process list.
 _arr_api_get() {
     local host="$1" url="$2" key="$3"
-    local opts=(-fsSL --max-time 5)
+    # Never through a proxy named in the environment: it would be sent the key
+    local opts=(-fsSL --noproxy '*' --max-time 5)
     # A loopback instance normally has a self-signed certificate; verify any other host
     case "$host" in
         127.0.0.1|localhost|::1|"[::1]") opts+=(-k) ;;
@@ -3513,9 +3655,15 @@ _installed_proxy_mode() {
 #   login defaults (Plex-only sign-in) are written only when asked for, i.e. to a brand-new file
 _base_settings_filter() {
     local use_proxy="$1" login_defaults="$2" settings_file="$3"
-    local origin proxy="false" login="false"
-    origin="https://$(hostname -f)"
+    local origin host proxy="false" login="false"
+    host="$(hostname -f 2>/dev/null)" || host=""
+    origin="https://${host}"
     if [[ "$use_proxy" -eq 1 ]]; then
+        # Without the name the address would be written as https:///<user>/ombi
+        if [[ -z "$host" ]]; then
+            _warn "Could not read this host's name (hostname -f), which the address of Seerr behind the proxy is made of" >&2
+            return 1
+        fi
         proxy="true"
     fi
     if [[ "$login_defaults" -eq 1 ]]; then
@@ -3622,7 +3770,7 @@ _arr_answers() {
 # command line, so other users on the host cannot read it from the process list.
 # $1 = host  $2 = URL  $3 = key
 _tautulli_answers() {
-    local opts=(-fsSL --max-time 5 -G) reply
+    local opts=(-fsSL --noproxy '*' --max-time 5 -G) reply
     case "$1" in
         127.0.0.1|localhost|::1|"[::1]") opts+=(-k) ;;
     esac
@@ -4149,7 +4297,7 @@ _chk_data_home() {
     elif [[ "$DET_DATA_KIND" == "linked" ]]; then
         detail="$CONFIG_DIR and $LEGACY_CONFIG_DIR are one folder through a link"
         why="An update replaces ~/seerr, so this script will not change data reached through a link."
-        fix="remove the link, move the real folder to ~/.config/seerr, then run this script again"
+        fix="stop Seerr, remove the link and move the real folder to ~/.config/seerr, then run this script again before starting Seerr"
     elif [[ "$DET_DATA_KIND" == "other" ]]; then
         detail="Seerr keeps its data in ${DET_DATA_DIR:-a folder that cannot be read from seerr.service}"
         why="This script does not back up or change data kept anywhere else."
@@ -4171,13 +4319,83 @@ _chk_data_dir() {
     printf '%s\n' "${DET_DATA_DIR:-$CONFIG_DIR}"
 }
 
-# Print the fix for settings or a database that is damaged or gone: "Restore Backup", which the menu
-# only offers when there is a backup, else what works without one.  $1 = what works without one
-_chk_fix_restore() {
-    if [[ -z "$1" || -n "$(_backup_list)" ]]; then
-        printf 'run "Restore Backup"\n'
+# True when a backup can be restored and holds what is missing: settings that are valid, or a
+# database, in a part of it that Restore Backup offers  $1 = backup folder  $2 = settings|database
+_chk_fix_backup_holds() {
+    local backup="$1" what="$2" used part
+    _restore_usable "$backup" || return 1
+    used="$(_manifest_get "$backup" DATA_IN_USE)"
+    for part in config-home app-config; do
+        # Data that was not in use is offered only when the backup says that it holds some
+        if [[ "$used" == "config-home" || "$used" == "app-config" ]] && [[ "$part" != "$used" ]] &&
+            [[ "$(_manifest_get "$backup" HAS_UNUSED_DATA)" != "1" ]]; then
+            continue
+        fi
+        if [[ "$what" == "database" ]]; then
+            [[ ! -f "$backup/$part/db/db.sqlite3" || ! -s "$backup/$part/db/db.sqlite3" ]] || return 0
+        else
+            ! _settings_valid "$backup/$part/settings.json" || return 0
+        fi
+    done
+    return 1
+}
+
+# True when the data folder is one that every action of this script refuses: it cannot be read, is
+# reached through a link, or is kept where this script does not manage it. Needs _detect.
+_chk_data_unmanaged() {
+    [[ -n "$DET_UNREADABLE" || "$DET_DATA_KIND" == "linked" || "$DET_DATA_KIND" == "other" ]]
+}
+
+# Print the action that offers a valid settings.old.json in place of a settings.json that is not
+# valid. Every action that changes Seerr does: named is the cheapest that the menu lists and that
+# takes this install. "Auto-Configure Apps Now" needs no build, but is listed only with an app to
+# link, and refuses data in the app folder under a record that says "behind the proxy". The update
+# is always listed. Needs _detect.
+_chk_fix_old_settings() {
+    local offers="offers to use settings.old.json in place of settings.json"
+    if _menu_opens_with_auto_config && [[ "$DET_DATA_KIND" != "legacy" || "$DET_MODE" -ne 1 ]]; then
+        printf 'run "Auto-Configure Apps Now", which needs no build and %s\n' "$offers"
     else
-        printf 'there is no backup to restore: %s\n' "$1"
+        printf 'run "Reinstall / Update", which %s\n' "$offers"
+    fi
+}
+
+# Print the fix for settings or a database that is damaged or gone. "Restore Backup" is named only
+# where it would help: where it accepts this install, which it does not while Seerr keeps its data in
+# the app folder or in a folder this script does not manage, and where a backup that can be restored
+# holds what is missing. Otherwise the reason is given, and what works without a backup. Needs
+# _detect.  $1 = what works without a backup  $2 = settings|database, what is missing
+_chk_fix_restore() {
+    local without="$1" what="${2:-settings}" dir any=0 helps=0
+    if [[ -z "$without" ]]; then
+        printf 'run "Restore Backup"\n'
+        return 0
+    fi
+    if [[ "$DET_DATA_KIND" == "legacy" ]]; then
+        printf 'a backup cannot be restored while Seerr keeps its data in %s: %s\n' "$LEGACY_CONFIG_DIR" "$without"
+        return 0
+    fi
+    if _chk_data_unmanaged; then
+        # Every action refuses such a folder until it is put right, which is the other check's fix
+        printf 'see the fix for "%s" first, as no action of this script changes this data folder the way it is; otherwise %s\n' \
+            "$(_status_label data_home)" "$without"
+        return 0
+    fi
+    while IFS= read -r dir; do
+        [[ -n "$dir" ]] || continue
+        any=1
+        _chk_fix_backup_holds "$dir" "$what" || continue
+        helps=1
+        break
+    done < <(_backup_list)
+    if [[ "$helps" -eq 1 ]]; then
+        printf 'run "Restore Backup"\n'
+    elif [[ "$any" -eq 0 ]]; then
+        printf 'there is no backup to restore: %s\n' "$without"
+    elif [[ "$what" == "database" ]]; then
+        printf 'no backup that can be restored holds a database: %s\n' "$without"
+    else
+        printf 'no backup that can be restored holds valid settings: %s\n' "$without"
     fi
 }
 
@@ -4196,7 +4414,13 @@ _chk_settings() {
                 state=pass detail="valid" why=""
             else
                 detail="empty, unreadable or not a JSON object"
-                without='run "Reinstall / Update", which names the error and offers settings.old.json when that file is valid'
+                # The cheapest thing that works: an action that offers a valid settings.old.json in
+                # its place, where there is one and the actions take this data folder
+                if _settings_valid "$dir/settings.old.json" && ! _chk_data_unmanaged; then
+                    without="$(_chk_fix_old_settings)"
+                else
+                    without="repair $file by hand"
+                fi
             fi
             ;;
         1)
@@ -4214,7 +4438,7 @@ _chk_settings() {
             without="make $file readable, then open Status / Help again"
             ;;
     esac
-    _chk_add settings seerr "$state" 1 "$detail" "$why" "$(_chk_fix_restore "$without")"
+    _chk_add settings seerr "$state" 1 "$detail" "$why" "$(_chk_fix_restore "$without" settings)"
 }
 
 _chk_database() {
@@ -4248,7 +4472,7 @@ _chk_database() {
                 ;;
         esac
     fi
-    _chk_add database seerr "$state" 1 "$detail" "$why" "$(_chk_fix_restore "$without")"
+    _chk_add database seerr "$state" 1 "$detail" "$why" "$(_chk_fix_restore "$without" database)"
 }
 
 _chk_env_conf() {
@@ -4275,8 +4499,22 @@ _chk_env_conf() {
     _chk_add env_conf seerr pass 0 "$detail" "" 'run "Reinstall / Update"'
 }
 
+# Print how many seconds seerr.service has been running since it last became active, which a restart
+# by systemd counts as too. Status 1 when systemd does not say, or names a time that is still to come.
+_service_running_seconds() {
+    local stamp since now
+    # systemd prints the time in the caller's time zone. UTC has no hour that comes twice in a year.
+    stamp="$(TZ=UTC systemctl --user show seerr.service --property=ActiveEnterTimestamp --value 2>/dev/null)"
+    [[ "$stamp" =~ [0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9]{2}:[0-9]{2}:[0-9]{2} ]] || return 1
+    since="$(date -u -d "${BASH_REMATCH[0]}" +%s 2>/dev/null)" || return 1
+    now="$(date +%s 2>/dev/null)" || return 1
+    [[ "$since" =~ ^[0-9]+$ && "$now" =~ ^[0-9]+$ ]] || return 1
+    ((now >= since)) || return 1
+    printf '%s\n' "$((now - since))"
+}
+
 _chk_service() {
-    local detail="" restarts
+    local detail="" restarts running="" often=0
     restarts="$(systemctl --user show seerr.service --property=NRestarts --value 2>/dev/null)"
     if [[ ! -f "$SYSTEMD_DIR/seerr.service" ]]; then
         detail="seerr.service does not exist"
@@ -4285,11 +4523,19 @@ _chk_service() {
     elif [[ "$(systemctl --user is-active seerr.service 2>/dev/null)" != "active" ]]; then
         detail="seerr.service is not running"
     elif [[ "$restarts" =~ ^[0-9]+$ ]] && ((10#$restarts >= 3)); then
-        detail="seerr.service keeps restarting ($restarts restarts)"
+        # systemd counts for as long as the unit stays loaded, so the count alone says nothing about
+        # now. Seerr keeps restarting only while it has not stayed up for five minutes.
+        often=1
+        if running="$(_service_running_seconds)" && ((running < 300)); then
+            detail="seerr.service keeps restarting ($restarts restarts)"
+        fi
     fi
     local state=pass why=""
     if [[ -n "$detail" ]]; then
         state=problem why="Without this service Seerr does not run, or does not start again."
+    elif [[ "$often" -eq 1 ]]; then
+        detail="enabled and running, restarted $restarts times since it was started"
+        [[ -n "$running" ]] || detail+=" (how long it has been running could not be read)"
     elif [[ "$restarts" =~ ^[0-9]+$ ]]; then
         detail="enabled and running"
     else
@@ -4350,8 +4596,13 @@ _chk_linger() {
     user="$(id -un)"
     if ! command -v loginctl > /dev/null 2>&1; then
         detail="loginctl is not available"
-    elif [[ "$(loginctl show-user "$user" --property=Linger 2>/dev/null)" != "Linger=yes" ]]; then
-        state=problem detail="off" why="Seerr stops when you log out and does not start at boot."
+    else
+        # No answer is not "off"
+        case "$(loginctl show-user "$user" --property=Linger 2>/dev/null)" in
+            Linger=yes) ;;
+            Linger=no) state=problem detail="off" why="Seerr stops when you log out and does not start at boot." ;;
+            *) state=unknown detail="loginctl gave no answer" ;;
+        esac
     fi
     _chk_add linger seerr "$state" 0 "$detail" "$why" "loginctl enable-linger $user"
 }
@@ -4508,13 +4759,14 @@ _is_status_reply() {
 }
 
 _chk_ombi_route() {
-    local line port="" file="$INSTALL_DIR/.ombi.lock"
-    if [[ -f "$file" ]]; then
-        while IFS= read -r line || [[ -n "$line" ]]; do
-            [[ ! "$line" =~ ^OMBIPORT=([0-9]+)[[:space:]]*$ ]] || port="${BASH_REMATCH[1]}"
-        done < "$file"
-    fi
-    if [[ -n "$port" ]]; then
+    local port file="$INSTALL_DIR/.ombi.lock"
+    port="$(_ombi_route_port)"
+    if [[ -n "$port" ]] && ! _action_port_valid "$port"; then
+        # "Configure Subpath Proxy" refuses such a route: the proxy could not listen there
+        _chk_add ombi_route proxy problem 0 "$file names port $port, which an ordinary user cannot listen on" \
+            "The host's web server sends $OMBI_BASE_PATH to the port named there, and to no other." \
+            "have the host's route for Ombi made again: $OMBI_ROUTE_REMAKE"
+    elif [[ -n "$port" ]]; then
         _chk_add ombi_route proxy pass 0 "port $port" "" 'run "Configure Subpath Proxy"'
     else
         _chk_add ombi_route proxy problem 0 "$file has no OMBIPORT" \
@@ -4751,7 +5003,8 @@ _checks_snapshot() {
 
 # Print the ids that count as failed since a snapshot: a critical check that is a problem now and
 # was not failing or unknown then, and an install that was set up and, though it answers, no longer
-# is. Status 0 when nothing is printed.  $1 = snapshot
+# is. Only Seerr's own "not set up" counts for that: a setup that could not be read proves nothing.
+# Status 0 when nothing is printed.  $1 = snapshot
 _checks_failed_since() {
     local before="$1" i id rc=0
     for ((i = 0; i < ${#CHK_ID[@]}; i++)); do
@@ -4763,7 +5016,7 @@ _checks_failed_since() {
         printf '%s\n' "$id"
         rc=1
     done
-    if _has_line "$before" "initialized=pass" && [[ "$(_chk_state initialized)" != "pass" ]] &&
+    if _has_line "$before" "initialized=pass" && [[ "$(_chk_state initialized)" == "na" ]] &&
         [[ "$(_chk_state answers)" == "pass" ]]; then
         printf 'initialized\n'
         rc=1
@@ -4853,7 +5106,10 @@ _service() {
         _warn "seerr.service could not be started"
         return 1
     fi
-    touch "$INSTALL_DIR/.seerr.lock"
+    if ! touch "$INSTALL_DIR/.seerr.lock"; then
+        _warn "Could not write $INSTALL_DIR/.seerr.lock"
+        return 1
+    fi
 }
 
 # Print where Seerr is reached  $1 = proxy mode (0|1)
@@ -4933,15 +5189,27 @@ _draw_card() {
         "$border_color" "$G_BL" "$rail" "$C_RESET"
 }
 
+# $1 = 1 when the host has no route for Ombi yet, so that Ombi is installed first
 _confirm_ombi_disable() {
+    local question="Accept that Ombi will be disabled and proceed?"
     echo ""
-    _draw_card "$C_WARN_BORDER" "$C_AMBER" "${G_WARN}  OMBI PROXY CONFIRMATION" \
-        "${C_TEXT}To serve Seerr at ${OMBI_BASE_PATH}, this installer will${C_RESET}" \
-        "${C_TEXT}automatically stop and disable Ombi (it will show as${C_RESET}" \
-        "${C_TEXT}disabled in your Swizzin panel while Seerr uses it).${C_RESET}"
+    if [[ "${1:-0}" -eq 1 ]]; then
+        question="Accept that Ombi will be installed and then disabled, and proceed?"
+        _draw_card "$C_WARN_BORDER" "$C_AMBER" "${G_WARN}  OMBI PROXY CONFIRMATION" \
+            "${C_TEXT}This host has no route for ${OMBI_BASE_PATH} yet. To serve Seerr${C_RESET}" \
+            "${C_TEXT}there, this installer will first install Ombi, which makes${C_RESET}" \
+            "${C_TEXT}the route (sudo box install ombi), and then automatically${C_RESET}" \
+            "${C_TEXT}stop and disable Ombi (it will show as disabled in your${C_RESET}" \
+            "${C_TEXT}Swizzin panel while Seerr uses it).${C_RESET}"
+    else
+        _draw_card "$C_WARN_BORDER" "$C_AMBER" "${G_WARN}  OMBI PROXY CONFIRMATION" \
+            "${C_TEXT}To serve Seerr at ${OMBI_BASE_PATH}, this installer will${C_RESET}" \
+            "${C_TEXT}automatically stop and disable Ombi (it will show as${C_RESET}" \
+            "${C_TEXT}disabled in your Swizzin panel while Seerr uses it).${C_RESET}"
+    fi
     echo ""
     # One whole line, and never without a terminal
-    if ! _confirm "Accept that Ombi will be disabled and proceed?"; then
+    if ! _confirm "$question"; then
         _warn "Aborted. Ombi was not modified."
         exit 1
     fi
@@ -5007,12 +5275,89 @@ _settings_precheck() {
     _fail "settings.json is not valid. Repair ${file} by hand${way_out}, then run this again. Nothing was changed."
 }
 
-# Serving Seerr at the Ombi route turns Ombi off, which needs a yes. Without a terminal there is
-# nobody to give it, so nothing is asked and the action ends.
+# What the user accepted about Ombi in this action. Every action that can change Ombi sets both to 0
+# at its start, and _action_confirm_ombi sets them when the question is answered with a yes.
+# 1 when stopping and disabling Ombi was accepted
+ACTION_OMBI_ACCEPTED=0
+# 1 when the question also said that Ombi is installed first, as its route was missing
+ACTION_OMBI_INSTALL_ACCEPTED=0
+
+# Serving Seerr at the Ombi route turns Ombi off, which needs a yes. Where the host has no route for
+# Ombi yet, Ombi is installed first to have it made, and the question says so. Without a terminal
+# there is nobody to give the yes, so nothing is asked and the action ends.
 _action_confirm_ombi() {
+    local install=0 does="stops and disables Ombi"
+    ACTION_OMBI_ACCEPTED=0 ACTION_OMBI_INSTALL_ACCEPTED=0
+    if [[ ! -f "$INSTALL_DIR/.ombi.lock" ]]; then
+        install=1 does="installs Ombi, which makes the host's route for it, and then stops and disables it"
+    fi
     _can_ask ||
-        _fail "Serving Seerr at ${OMBI_BASE_PATH} stops and disables Ombi, which has to be accepted at a terminal. Run this script directly in one (./seerr.sh) to accept it. Nothing was changed."
-    _confirm_ombi_disable
+        _fail "Serving Seerr at ${OMBI_BASE_PATH} ${does}, which has to be accepted at a terminal. Run this script directly in one (./seerr.sh) to accept it. Nothing was changed."
+    _confirm_ombi_disable "$install"
+    # What the yes covered, for _action_ombi_as_accepted
+    ACTION_OMBI_ACCEPTED=1 ACTION_OMBI_INSTALL_ACCEPTED="$install"
+}
+
+# True when the host's route for Ombi is there and Ombi is known to be disabled, not running and not
+# on the route's port: serving Seerr at the route then changes nothing about Ombi.
+# $1 = whether Ombi is enabled  $2 = whether it runs, each 1, 0 or unknown, as _ombi_state sets them
+_action_ombi_known_off() {
+    [[ -f "$INSTALL_DIR/.ombi.lock" ]] || return 1
+    # On, or not readable
+    [[ "$1" == "0" && "$2" == "0" ]] || return 1
+    _port_holder "$(_detect_ombi_port)"
+    [[ "$PORT_HOLDER_STATE" != "other" ]]
+}
+
+# True when Reinstall / Update has to ask before it serves Seerr at the Ombi route: it then makes the
+# route when there is none, which installs Ombi, and stops and disables Ombi. Nothing is asked only
+# of an install recorded as behind the proxy whose route is there and whose Ombi is known to be
+# disabled, not running and not on the route's port. Needs _txn_prepare, which read Ombi's state.
+_action_update_asks_about_ombi() {
+    [[ "$DET_MODE" -eq 1 ]] || return 0
+    ! _action_ombi_known_off "$TXN_OMBI_WAS_ENABLED" "$TXN_OMBI_WAS_RUNNING"
+}
+
+# Called just before the first command that changes Ombi. Between the question about Ombi and that
+# command lie a prompt, a download, a backup: time in which Ombi can be turned on again or removed
+# in the host's panel. So Ombi's state and its route are read again here, and the action ends when it
+# would now do more to Ombi than was accepted: install it, where the yes was to stopping and
+# disabling it alone, or change it at all, where nothing was asked because it was off. Doing less
+# than was accepted is no reason to end. Ombi is not touched, a change in progress is undone, and
+# nothing is asked again in the middle of one: the next run asks, with what it then finds.
+# Only a port that is held is given time. The proxy can have been stopped a moment ago, and a
+# process that has not let go of its socket yet looks like another program on the port of the
+# route. So everything is then read again a second later, 5 times at the most: the action goes on
+# once the port is no longer held by another program and all else is as it was, and ends when the
+# port is still held after that. Whatever else has changed ends the action on the read that finds
+# it, without a wait.
+# $1 = what this run has done already that is not undone, as the start of a sentence: it is said
+# when the action ends here, together with nothing else having been changed. "" when there is
+# nothing of the kind.
+_action_ombi_as_accepted() {
+    local now="" reads already="${1:-}"
+    for ((reads = 0; reads <= 5; reads++)); do
+        [[ "$reads" -eq 0 ]] || sleep 1
+        now=""
+        if [[ ! -f "$INSTALL_DIR/.ombi.lock" ]]; then
+            [[ "$ACTION_OMBI_INSTALL_ACCEPTED" -eq 1 ]] ||
+                now="the host's route for it ($INSTALL_DIR/.ombi.lock) is no longer there, so Ombi would have to be installed"
+        elif [[ "$ACTION_OMBI_ACCEPTED" -ne 1 ]]; then
+            _ombi_state
+            if [[ "$OMBI_ENABLED" == "1" || "$OMBI_ACTIVE" == "1" ]]; then
+                now="it was off and disabled, and is now enabled or running"
+            elif [[ "$OMBI_ENABLED" != "0" ]]; then
+                now="it was off and disabled, and whether it is enabled can no longer be read"
+            elif ! _action_ombi_known_off "$OMBI_ENABLED" "$OMBI_ACTIVE"; then
+                now="it was off and disabled, and now ${PORT_HOLDER_NAME:-another program} listens on the port of its route"
+                # The one thing that can pass: read again
+                continue
+            fi
+        fi
+        break
+    done
+    [[ -z "$now" ]] ||
+        _fail "Ombi's state changed while this action ran: ${now}. That was not accepted, so Ombi was not touched.${already:+ ${already}, and nothing else was changed.} Run this again: it then asks about Ombi as it is."
 }
 
 # Set ACTION_PORT to the port Seerr will listen on: the one it has, unless that is not a port, is the
@@ -5090,10 +5435,21 @@ _install_watch_ombi() {
     # trap -p prints: trap -- '<commands>' EXIT, quoted for the shell to read back
     [[ -z "$INSTALL_EXIT_TRAP" ]] || eval "words=(${INSTALL_EXIT_TRAP#trap -- })"
     # shellcheck disable=SC2064 # the commands as they are now are wanted: they are run after the note
-    trap "_txn_ombi_left_off; ${words[0]:-}" EXIT
+    trap "_install_exit_note; ${words[0]:-}" EXIT
 }
 
-# The install is in place, behind the proxy that Ombi made way for: the EXIT trap is as it was again
+# What a first install says as it ends with Ombi off. After a step that failed and said so, this is
+# said at the terminal as well, and the record of the Ombi that was turned off goes. Anything else
+# that ends the run here is an interrupt, which can come from a terminal that is gone: the record
+# stays, and the next run says it again. The status the run ends with does not tell the two apart:
+# after a hangup it is that of whatever command came last.
+_install_exit_note() {
+    _txn_ombi_left_off
+    [[ "$FAIL_SAID" -ne 1 ]] || rm -f "$OMBI_OFF_FILE"
+}
+
+# The EXIT trap is as it was again, and the record of the Ombi that was turned off goes: the install
+# is in place behind the proxy that Ombi made way for, or the user has just been told that it is off
 _install_unwatch_ombi() {
     if [[ -n "$INSTALL_EXIT_TRAP" ]]; then
         eval "$INSTALL_EXIT_TRAP"
@@ -5101,6 +5457,47 @@ _install_unwatch_ombi() {
         trap - EXIT
     fi
     INSTALL_EXIT_TRAP=""
+    rm -f "$OMBI_OFF_FILE"
+}
+
+# A first install that ends because Seerr does not answer has turned Ombi off all the same. Said
+# here, with the commands, and not again as the run ends.  $1 = proxy mode (0|1)
+_install_ends_with_ombi_off() {
+    [[ "$1" -eq 1 ]] || return 0
+    _txn_ombi_left_off
+    _install_unwatch_ombi
+}
+
+# What became of ~/seerr.previous when this run cleared it for the build, as the start of a
+# sentence. "" when this run neither removed nor renamed it. Set by _install_clear_previous.
+INSTALL_PREVIOUS_CLEARED=""
+
+# Clear ~/seerr.previous for the build, as _txn_clear_previous does it, and note what became of the
+# folder: it is removed, or, where it holds data, kept under another name. That name is the one that
+# was not there before. Status 1 when the folder could not be cleared.
+_install_clear_previous() {
+    local name before="" moved_to=""
+    INSTALL_PREVIOUS_CLEARED=""
+    if [[ ! -e "$SEERR_PREVIOUS_DIR" && ! -L "$SEERR_PREVIOUS_DIR" ]]; then
+        _txn_clear_previous
+        return
+    fi
+    # Without a folder kept earlier the pattern stays as it is written, which is no name of one
+    for name in "$SEERR_PREVIOUS_DIR".kept-*; do
+        before+="$name"$'\n'
+    done
+    _txn_clear_previous || return 1
+    # Said only of a folder that is gone from its place
+    [[ ! -e "$SEERR_PREVIOUS_DIR" && ! -L "$SEERR_PREVIOUS_DIR" ]] || return 0
+    for name in "$SEERR_PREVIOUS_DIR".kept-*; do
+        [[ -e "$name" || -L "$name" ]] || continue
+        [[ $'\n'"$before" == *$'\n'"$name"$'\n'* ]] || moved_to="$name"
+    done
+    if [[ -n "$moved_to" ]]; then
+        INSTALL_PREVIOUS_CLEARED="The older app folder $SEERR_PREVIOUS_DIR was already renamed to $moved_to"
+    else
+        INSTALL_PREVIOUS_CLEARED="The older app folder $SEERR_PREVIOUS_DIR was already removed"
+    fi
 }
 
 # Install where nothing is installed. There is nothing to back up and nothing to go back to, so a
@@ -5108,10 +5505,15 @@ _install_unwatch_ombi() {
 # $1 = proxy mode (0|1)  $2 = link the apps (0|1)
 _install_first() {
     local use_proxy="$1" auto_apps="$2" host="" proxy_port=""
+    ACTION_OMBI_ACCEPTED=0 ACTION_OMBI_INSTALL_ACCEPTED=0
+    ACTION_KNOWN_PORT="" ACTION_KNOWN_PORT_SOURCE="" ACTION_OMBI_PORT_READ=""
 
     # Ask and check before anything is touched
     _env_conf_editable || _fail "$SEERR_DIR/env.conf cannot be edited. Nothing was changed."
     if [[ "$use_proxy" -eq 1 ]]; then
+        # Before Ombi is asked about: a yes would be of no use
+        _action_refuse_unusable_route
+        _action_refuse_unusable_known_port
         _action_confirm_ombi
     else
         echo ""
@@ -5130,14 +5532,21 @@ _install_first() {
         host="$SUBNET_IP"
     fi
 
+    # Only now, with everything downloaded, is Ombi turned off: when it is still as it was accepted.
+    # That is read before anything is removed, so that an install that ends here has changed nothing.
+    [[ "$use_proxy" -ne 1 ]] || _action_ombi_as_accepted
     # The build removes ~/seerr.previous: one that holds data is kept under another name
-    _txn_clear_previous || _fail "Could not clear the way for a new build. Nothing was changed."
-    # Only now, with everything downloaded, is Ombi turned off
+    _install_clear_previous || _fail "Could not clear the way for a new build. Nothing was changed."
     if [[ "$use_proxy" -eq 1 ]]; then
+        # Clearing that folder can take a while, in which Ombi can change once more. So it is read
+        # again here, right before the first command that changes it. An install that ends here has
+        # changed that folder and nothing else, and says so.
+        _action_ombi_as_accepted "$INSTALL_PREVIOUS_CLEARED"
         _install_watch_ombi
         _ensure_ombi_route
-        proxy_port="$(_detect_ombi_port)"
-        [[ "$proxy_port" =~ ^[0-9]+$ ]] || _fail "Could not read Ombi's port from $INSTALL_DIR/.ombi.lock"
+        # The port known before Ombi was stopped is kept: its process no longer shows one
+        _action_settle_proxy_port
+        proxy_port="$ACTION_KNOWN_PORT"
     fi
     # Nothing is installed, but a unit left behind may still run
     systemctl --user stop seerr-proxy.service seerr.service 2>/dev/null
@@ -5145,13 +5554,13 @@ _install_first() {
     _action_carry_env_conf || _fail "Could not copy env.conf into the new build"
     _action_pick_port "$proxy_port" || _fail "Could not find an available port in 10000-18000"
     _action_configure "$use_proxy" "$auto_apps" "$ACTION_PORT" "$host" "$proxy_port" 0
-    [[ "$use_proxy" -ne 1 ]] || _install_unwatch_ombi
     _txn_remove_previous
 
     _step "Waiting for Seerr to answer on ${host:-127.0.0.1}:${ACTION_PORT} (a start can take a minute)..."
     if ! _wait_for_seerr; then
         _warn "Seerr did not start answering on ${host:-127.0.0.1}:${ACTION_PORT}. Last runtime log lines:"
         tail -n 20 "$LOG_DIR/seerr-runtime.log" 2>/dev/null
+        _install_ends_with_ombi_off "$use_proxy"
         _lock_release
         return 1
     fi
@@ -5163,9 +5572,12 @@ _install_first() {
         if [[ "$(_chk_state proxy_answers)" != "pass" ]]; then
             _warn "Seerr does not answer at ${OMBI_BASE_PATH} through the proxy, so that address is not ready. Last proxy log lines:"
             tail -n 10 "$LOG_DIR/seerr-proxy.log" 2>/dev/null
+            _install_ends_with_ombi_off "$use_proxy"
             _lock_release
             return 1
         fi
+        # Only now: until Seerr answers through the proxy, whatever ends the run says that Ombi is off
+        _install_unwatch_ombi
     fi
     _ok "Seerr is running"
     _print_ready "$use_proxy"
@@ -5201,14 +5613,23 @@ _action_update() {
 
     _txn_prepare update "$use_proxy"
     TXN_OMBI_TURNING_OFF=0
+    ACTION_OMBI_ACCEPTED=0 ACTION_OMBI_INSTALL_ACCEPTED=0
+    ACTION_KNOWN_PORT="" ACTION_KNOWN_PORT_SOURCE="" ACTION_OMBI_PORT_READ=""
     if [[ "$DET_INSTALLED" -eq 0 ]]; then
         _info "No Seerr install was found, so this is a first install."
         _install_first "$use_proxy" "$auto_apps"
         return
     fi
 
-    # Ask and check, before anything is touched. Data waiting in the app folder and a change of mode
-    # are reasons to go on whatever the version.
+    # Ask and check, before anything is touched. A route for Ombi that the proxy could not be reached
+    # through comes first, and with it a port for the proxy that is known now and could not be
+    # listened on: no answer to what is asked below would be of any use. A port that is known now is
+    # kept for the proxy, as stopping Ombi can leave nothing that shows it.
+    if [[ "$use_proxy" -eq 1 ]]; then
+        _action_refuse_unusable_route
+        _action_refuse_unusable_known_port
+    fi
+    # Data waiting in the app folder and a change of mode are reasons to go on whatever the version.
     if [[ "$force" -ne 1 && "$DET_MODE" == "$use_proxy" && "$DET_LEGACY_HAS_DATA" -ne 1 ]]; then
         # No answer means no question: the download step says so when the release cannot be found
         _resolve_latest_tag
@@ -5222,11 +5643,11 @@ _action_update() {
             fi
         fi
     fi
-    # Serving Seerr at the Ombi route turns Ombi off. That is asked when the install moves behind the
-    # proxy, and whenever Ombi itself is enabled or running, whatever mode is recorded: an
-    # install.conf that an earlier install left can say "behind the proxy" of an install that is not.
-    if [[ "$use_proxy" -eq 1 ]] &&
-        [[ "$DET_MODE" -ne 1 || "$TXN_OMBI_WAS_ENABLED" == "1" || "$TXN_OMBI_WAS_RUNNING" == "1" ]]; then
+    # Serving Seerr at the Ombi route turns Ombi off, and installs it first where the route is
+    # missing. That is asked when the install moves behind the proxy, and whenever the route is
+    # missing or Ombi is not known to be off, whatever mode is recorded: an install.conf that an
+    # earlier install left can say "behind the proxy" of an install that is not.
+    if [[ "$use_proxy" -eq 1 ]] && _action_update_asks_about_ombi; then
         _action_confirm_ombi
     fi
     _settings_precheck
@@ -5247,13 +5668,18 @@ _action_update() {
     [[ ! -e "$SEERR_DIR" && ! -L "$SEERR_DIR" ]] || TXN_APP_BEFORE=1
     _txn_begin full 1
     if [[ "$use_proxy" -eq 1 ]]; then
+        # The question was answered, or left out, before the download and the backup: Ombi is
+        # touched only when it is still as it was then. Before the record below, which says that
+        # Ombi is being turned off.
+        _action_ombi_as_accepted
         # Recorded before Ombi is touched: a run that is killed cannot say afterwards that it turned
         # Ombi off, and the next run then says how to turn it on again
         TXN_OMBI_TURNING_OFF=1
         _marker_write changing || _fail "Could not record the change in $MARKER_FILE"
         _ensure_ombi_route
-        proxy_port="$(_detect_ombi_port)"
-        [[ "$proxy_port" =~ ^[0-9]+$ ]] || _fail "Could not read Ombi's port from $INSTALL_DIR/.ombi.lock"
+        # The port known before Ombi was stopped is kept: its process no longer shows one
+        _action_settle_proxy_port
+        proxy_port="$ACTION_KNOWN_PORT"
     fi
 
     # Before the build, which moves ~/seerr, and the data in it, aside
@@ -5302,18 +5728,192 @@ _action_port_valid() {
     [[ "$1" =~ ^[1-9][0-9]{3,4}$ ]] && ((10#$1 >= 1024 && 10#$1 <= 65535))
 }
 
-# Set ACTION_PROXY_PORT to the port the proxy listens on, which is Ombi's: the host's web server
-# sends the route there. It is read from what the host recorded. At a terminal it can be changed, and
-# Enter keeps it; without one nothing is asked. With no usable port the action ends. Called before
-# anything is changed.
+# End the action when the host's route for Ombi names a port that the proxy could not listen on. No
+# other port would be reached, and only the host can make the route anew: so that is said first,
+# before anything is asked or changed.
+_action_refuse_unusable_route() {
+    local route
+    route="$(_ombi_route_port)"
+    [[ -z "$route" ]] || _action_port_valid "$route" ||
+        _fail "$(_ombi_route_unusable "$route") Nothing was changed."
+}
+
+# The port for the proxy that was known before Ombi was touched, where its route names none, and
+# where that port was read: route, ledger (install.conf), unit (the proxy's unit) or process (the
+# running Ombi process). Stopping Ombi takes away the process, and with it the one thing that showed
+# the port when nothing else names it: so the port is read once, before, and kept. Every action
+# that uses it empties both at its start, so that none sees what another one read.
+ACTION_KNOWN_PORT=""
+ACTION_KNOWN_PORT_SOURCE=""
+# The port _ensure_ombi_route read right before it stopped Ombi, "" when it has not come that far.
+# For a route that was made only just now and names no port, nothing was kept before, and this is
+# the one read that still saw Ombi's process. Emptied together with the two above.
+ACTION_OMBI_PORT_READ=""
+
+# Set ACTION_KNOWN_PORT to the port _detect_ombi_port prints, and ACTION_KNOWN_PORT_SOURCE to where
+# that port was read. The places are tried in the order _detect_ombi_port reads them, and each is
+# read the way it reads it: the first that names anything is the one the port is from.
+_action_read_known_port() {
+    local seen=""
+    ACTION_KNOWN_PORT="$(_detect_ombi_port)"
+    ACTION_KNOWN_PORT_SOURCE=""
+    [[ -n "$ACTION_KNOWN_PORT" ]] || return 0
+    if [[ -n "$(_ombi_route_port)" ]]; then
+        ACTION_KNOWN_PORT_SOURCE=route
+        return 0
+    fi
+    [[ ! -f "$LEDGER_FILE" ]] ||
+        seen="$(grep -E '^PROXY_PORT=' "$LEDGER_FILE" | head -n1 | cut -d'=' -f2 | tr -d '[:space:]')"
+    if [[ -n "$seen" ]]; then
+        ACTION_KNOWN_PORT_SOURCE=ledger
+        return 0
+    fi
+    [[ ! -f "$SYSTEMD_DIR/seerr-proxy.service" ]] ||
+        seen="$(grep -E '^Environment=PROXY_PORT=' "$SYSTEMD_DIR/seerr-proxy.service" | head -n1 | cut -d'=' -f3 | tr -d '[:space:]')"
+    if [[ -n "$seen" ]]; then
+        ACTION_KNOWN_PORT_SOURCE=unit
+        return 0
+    fi
+    ACTION_KNOWN_PORT_SOURCE=process
+}
+
+# End the action when the port the proxy is to listen on is none, or one that it could not listen
+# on, and say where that port was read. Called from two places. From
+# _action_refuse_unusable_known_port, before anything is asked or changed, for a port that is known
+# by then: there it is said that nothing was changed. And from _action_settle_proxy_port, once Ombi
+# has made way, when the host's route can be one that was made only just now: a change is then in
+# progress and is undone, so nothing is said of nothing having changed.
+# What is to be done about the port goes with where it was read. A port the route names can only be
+# changed by the host, which has to make the route again. A port that was recorded, or that Ombi's
+# process showed, is replaced by "Configure Subpath Proxy": for a route that names no port it asks
+# for the port at a terminal, and records what it is given.
+# $1 = the port  $2 = where it was read, as ACTION_KNOWN_PORT_SOURCE says it  $3 = 1 when nothing
+# has been changed yet
+_action_proxy_port_usable() {
+    local port="$1" from="" wrong="" unchanged="" records="writes the record anew"
+    local way_on='Run "Configure Subpath Proxy" at a terminal'
+    ! _action_port_valid "$port" || return 0
+    [[ "${3:-0}" -ne 1 ]] || unchanged=" Nothing was changed."
+    [[ -n "$port" ]] || _fail "Could not read Ombi's port from $INSTALL_DIR/.ombi.lock${unchanged}"
+    case "${2:-}" in
+        route) _fail "$(_ombi_route_unusable "$port")${unchanged}" ;;
+        ledger) from="The port recorded for the proxy in $LEDGER_FILE" ;;
+        unit) from="The port recorded for the proxy in $SYSTEMD_DIR/seerr-proxy.service" ;;
+        process) from="The port that the running Ombi process shows" records="records it" ;;
+        *) from="The port that was found for the proxy" records="records it" ;;
+    esac
+    wrong="$port, which is not a port an ordinary user can listen on (1024-65535)"
+    [[ "$port" =~ ^[0-9]+$ ]] || wrong="\"$port\", which is not a number"
+    # "Configure Subpath Proxy" changes an install that is built, and there is none yet
+    [[ -d "$SEERR_DIR/dist" ]] ||
+        way_on='Install Seerr with "Use Ombi Subpath Proxy" turned off, then run "Configure Subpath Proxy" at a terminal'
+    _fail "$from is $wrong, and the host's route for Ombi ($INSTALL_DIR/.ombi.lock) names none. $way_on: it asks for the port and $records.${unchanged}"
+}
+
+# Where the host's route for Ombi is there and names no port, read the port the proxy would be
+# given in its place, and keep it: the port recorded in install.conf or in the proxy's unit, else
+# the one Ombi's process shows. End the action when that port is one the proxy could not listen on.
+# Turning Ombi off would not make it any better, so this is checked like a route that names such a
+# port, before anything is asked or changed. The same when no port is known at all: with nothing
+# recorded and no Ombi process to show one, stopping Ombi leaves none to be read either. What is
+# said names the ways on: turn Ombi on, so that its process shows the port, or give the port to
+# "Configure Subpath Proxy". With no route yet, or a route that names its port, nothing is kept and
+# there is nothing to check here: that is left to _action_settle_proxy_port, once Ombi has made way.
+_action_refuse_unusable_known_port() {
+    local way_on='run "Configure Subpath Proxy" at a terminal'
+    ACTION_KNOWN_PORT="" ACTION_KNOWN_PORT_SOURCE="" ACTION_OMBI_PORT_READ=""
+    [[ -f "$INSTALL_DIR/.ombi.lock" && -z "$(_ombi_route_port)" ]] || return 0
+    _action_read_known_port
+    if [[ -z "$ACTION_KNOWN_PORT" ]]; then
+        # "Configure Subpath Proxy" changes an install that is built, and there is none yet
+        [[ -d "$SEERR_DIR/dist" ]] ||
+            way_on='install Seerr with "Use Ombi Subpath Proxy" turned off, then run "Configure Subpath Proxy" at a terminal'
+        _fail "The host's route for Ombi ($INSTALL_DIR/.ombi.lock) names no port, and no port is known for the proxy: none is recorded in $LEDGER_FILE or in $SYSTEMD_DIR/seerr-proxy.service, and no running Ombi process shows one. Either turn Ombi on with 'sudo box enable ombi' and 'sudo box start ombi' and run this again, or $way_on: it asks for the port and records it. Nothing was changed."
+    fi
+    _action_proxy_port_usable "$ACTION_KNOWN_PORT" "$ACTION_KNOWN_PORT_SOURCE" 1
+}
+
+# Called once Ombi has made way. Set ACTION_KNOWN_PORT to the port the proxy is to listen on, and
+# end the action when there is none or it is one the proxy could not listen on. A route that names
+# a port now wins: that is the host's own statement, and all there is to go by for a route that was
+# made only just now. Else the port that was known before Ombi was touched is used. Else, as
+# nothing was kept of a route that was not there or named its port then, the port that
+# _ensure_ombi_route read right before it stopped Ombi: for a route that was made only just now and
+# names no port, Ombi's process was all that showed it. Else what can still be read.
+# What can still be read is read in either case, as it says where a port is recorded: a port that
+# is still recorded is named as recorded, and any other was shown by Ombi's process alone.
+_action_settle_proxy_port() {
+    local route
+    route="$(_ombi_route_port)"
+    if [[ -n "$route" ]]; then
+        ACTION_KNOWN_PORT="$route" ACTION_KNOWN_PORT_SOURCE=route
+    elif [[ -z "$ACTION_KNOWN_PORT" ]]; then
+        _action_read_known_port
+        if [[ -n "$ACTION_OMBI_PORT_READ" && "$ACTION_KNOWN_PORT" != "$ACTION_OMBI_PORT_READ" ]]; then
+            ACTION_KNOWN_PORT="$ACTION_OMBI_PORT_READ" ACTION_KNOWN_PORT_SOURCE=process
+        fi
+    fi
+    _action_proxy_port_usable "$ACTION_KNOWN_PORT" "$ACTION_KNOWN_PORT_SOURCE"
+}
+
+# Give the proxy time to listen: it has only just been started, and the checks ask it once. Waits
+# until something answers on its port, whatever the answer, and ends 15 seconds after it began at
+# the latest: the time that has passed is counted, not the tries, as a port that accepts the
+# connection and says nothing costs a try all the time curl is given. So each try is given no more
+# than what is left, and no pause runs past the end. The tries are counted all the same, and 30 are
+# the most: a clock that is set back while this waits would otherwise leave the wait without an end.
+# A proxy that is not running is not waited for. Decides nothing: the checks that follow do.
+# $1 = the proxy's port
+_action_wait_for_proxy() {
+    local port="$1" began="$SECONDS" tries left rc state
+    [[ "$port" =~ ^[0-9]+$ ]] || return 0
+    for ((tries = 0; tries < 30; tries++)); do
+        # SECONDS counts whole seconds, so up to one more has passed than it shows: the wait ends
+        # when it shows 14, which is 15 at the latest
+        left=$((14 - (SECONDS - began)))
+        ((left > 0)) || break
+        rc=0
+        curl -s -o /dev/null --noproxy '*' --max-time "$((left < 3 ? left : 3))" \
+            "http://127.0.0.1:${port}${OMBI_BASE_PATH}/api/v1/status" 2>/dev/null || rc=$?
+        [[ "$rc" -ne 0 ]] || return 0
+        state="$(systemctl --user is-active seerr-proxy 2>/dev/null || true)"
+        [[ "$state" != "failed" && "$state" != "inactive" ]] || return 0
+        ((SECONDS - began < 14)) || break
+        sleep 1
+    done
+    return 0
+}
+
+# Print the port the running Ombi listens on, as its command line shows it. Nothing when it is not
+# running or shows none.
+_action_ombi_process_port() {
+    pgrep -u "$(whoami)" -fa 'Apps/Ombi/Ombi' 2>/dev/null | grep -oE 'http://[^: ]+:[0-9]+' | head -n1 |
+        awk -F':' '{print $NF}'
+}
+
+# Set ACTION_PROXY_PORT to the port the proxy listens on. The host's web server sends the route to
+# the port named in .ombi.lock, so that is the only port the proxy can use: it is used and named, and
+# nothing is asked. Only a route that names no port leaves it to be asked for, at a terminal, where
+# Enter keeps what is known otherwise; without a terminal nothing is asked. With no usable port the
+# action ends. Called before anything is changed.
 _action_ask_proxy_port() {
-    local detected
+    local route detected
     ACTION_PROXY_PORT=""
+    printf '\n  %b%s  Subpath Reverse Proxy Setup%b\n' "$C_ACCENT" "$G_DIAMOND" "$C_RESET"
+    _info "Subpath: ${OMBI_BASE_PATH}"
+    route="$(_ombi_route_port)"
+    if [[ -n "$route" ]]; then
+        # Another port would not be reached, so none is asked for in its place
+        _action_refuse_unusable_route
+        ACTION_PROXY_PORT="$route"
+        _info "Proxy port: $route, the one the host's route for Ombi names"
+        return 0
+    fi
+
     detected="$(_detect_ombi_port)"
     _action_port_valid "$detected" || detected=""
     if _can_ask; then
-        printf '\n  %b%s  Subpath Reverse Proxy Setup%b\n' "$C_ACCENT" "$G_DIAMOND" "$C_RESET"
-        _info "Subpath: ${OMBI_BASE_PATH}"
+        _info "The host's route for Ombi ($INSTALL_DIR/.ombi.lock) names no port."
         if [[ -n "$detected" ]]; then
             printf '     Ombi proxy port [%s]: ' "$detected"
         else
@@ -5323,6 +5923,7 @@ _action_ask_proxy_port() {
         ACTION_PROXY_PORT="${ANSWER:-$detected}"
     elif [[ -n "$detected" ]]; then
         ACTION_PROXY_PORT="$detected"
+        _info "Proxy port: $detected"
     else
         _fail "Ombi's port could not be read from $INSTALL_DIR/.ombi.lock. Run this at a terminal to enter it. Nothing was changed."
     fi
@@ -5330,19 +5931,42 @@ _action_ask_proxy_port() {
         _fail "Valid unprivileged numeric proxy port (1024-65535) is required. Nothing was changed."
 }
 
+# 1 from the moment this run has the host make the route for Ombi
+ACTION_ROUTE_MAKING=0
+
 # Turn Ombi off, as the proxy takes its port, making the host's route for it first when there is
 # none. Then make sure that it is off: box can report success for a service that stays on. A failure
-# ends the action, which undoes the change.  $1 = the proxy's port, "" while there is no route
+# ends the action, which undoes the change. What is said about stopping Ombi names the port Ombi
+# holds: the route's, else the one its process shows. When neither is known, no port is named: the
+# proxy's own port, typed in for a route that names none, is not one that Ombi held.
 _action_ombi_off() {
+    local held
     if [[ ! -f "$INSTALL_DIR/.ombi.lock" ]]; then
+        ACTION_ROUTE_MAKING=1
         _ensure_ombi_route
     else
-        _stop_and_disable_ombi "$1"
+        held="$(_ombi_route_port)"
+        [[ -n "$held" ]] || held="$(_action_ombi_process_port)"
+        _stop_and_disable_ombi "$held"
     fi
     _ombi_state
     if [[ "$OMBI_ENABLED" == "1" || "$OMBI_ACTIVE" == "1" ]]; then
         _fail "Ombi is still enabled or running after it was turned off. Disable it in your Swizzin panel, then run this again."
     fi
+}
+
+# Undoing a change does not undo what the host did for it: the route for Ombi that this run had it
+# make stays, and so does the Ombi that came with it. Says so in one line, after a rollback.
+_action_route_note() {
+    local state="installed"
+    [[ "${ACTION_ROUTE_MAKING:-0}" -eq 1 && -f "$INSTALL_DIR/.ombi.lock" ]] || return 0
+    _ombi_state
+    if [[ "$OMBI_ENABLED" == "1" || "$OMBI_ACTIVE" == "1" ]]; then
+        state="installed, and enabled or running"
+    elif [[ "$OMBI_ENABLED" == "0" ]]; then
+        state="installed and disabled"
+    fi
+    _info "The Ombi route this action created ($INSTALL_DIR/.ombi.lock) was left in place, and Ombi is $state."
 }
 
 # Serve Seerr at the Ombi route: env.conf, settings.json, the proxy and its unit, as one change that
@@ -5355,6 +5979,9 @@ _action_proxy() {
     local node_bin="" proxy_port="" target_port="" has_route=1 ombi_off=0 env_before="" restart=0
 
     _txn_prepare proxy 1
+    TXN_OMBI_TURNING_OFF=0
+    ACTION_ROUTE_MAKING=0
+    ACTION_OMBI_ACCEPTED=0 ACTION_OMBI_INSTALL_ACCEPTED=0
     [[ -d "$SEERR_DIR/dist" ]] || _fail "Seerr is not built ($SEERR_DIR/dist is missing). Install Seerr first."
     node_bin="$(_installed_node_bin)"
     [[ -n "$node_bin" ]] ||
@@ -5363,12 +5990,14 @@ _action_proxy() {
     # Ask and check, before anything is touched
     _env_conf_editable || _fail "$SEERR_DIR/env.conf cannot be edited. Nothing was changed."
     [[ -f "$INSTALL_DIR/.ombi.lock" ]] || has_route=0
+    # Before Ombi is asked about: a yes would be of no use
+    _action_refuse_unusable_route
     # Whatever mode is recorded: Ombi can have been turned on again since
     if [[ "$has_route" -eq 0 ]] || _ombi_is_back; then
         ombi_off=1
         _action_confirm_ombi
     fi
-    # Without a route there is no port to ask about yet: making the route names it
+    # Without a route there is no port yet: making the route names it
     if [[ "$has_route" -eq 1 ]]; then
         _action_ask_proxy_port
         proxy_port="$ACTION_PROXY_PORT"
@@ -5380,10 +6009,22 @@ _action_proxy() {
     # the backup a full one, for which Seerr is stopped.
     _txn_begin settings 0
     if [[ "$ombi_off" -eq 1 ]]; then
-        _action_ombi_off "$proxy_port"
+        # The yes was given before the port was asked for and the backup made: Ombi is installed
+        # only when the yes said so. Before the record below, which says that Ombi is being turned off.
+        _action_ombi_as_accepted
+        # Recorded before Ombi is touched: a run that is killed cannot say afterwards that it turned
+        # Ombi off, and the next run then says how to turn it on again
+        TXN_OMBI_TURNING_OFF=1
+        _marker_write changing || _fail "Could not record the change in $MARKER_FILE"
+        _action_ombi_off
         if [[ "$has_route" -eq 0 ]]; then
-            proxy_port="$(_detect_ombi_port)"
-            _action_port_valid "$proxy_port" || _fail "Could not read Ombi's port from $INSTALL_DIR/.ombi.lock"
+            # The port of the route that was just made, checked like one that was there before. One
+            # that names no port is asked for it by the next run, which finds the route in place.
+            proxy_port="$(_ombi_route_port)"
+            [[ -n "$proxy_port" ]] ||
+                _fail "The route for Ombi that the host has just made ($INSTALL_DIR/.ombi.lock) names no port. Run \"Configure Subpath Proxy\" again at a terminal: it then asks for the port."
+            _action_port_valid "$proxy_port" || _fail "$(_ombi_route_unusable "$proxy_port")"
+            _info "Proxy port: $proxy_port, the one the host's route for Ombi names"
         fi
     fi
 
@@ -5410,7 +6051,9 @@ _action_proxy() {
     _settings_apply 1 0 || _fail "settings.json could not be brought up to date"
     _step "Writing proxy.mjs and seerr-proxy.service..."
     _proxy_write "$proxy_port" "$target_port" "$node_bin" || _fail "The subpath proxy could not be set up"
-    _save_ledger 1 "$target_port" 127.0.0.1 "$proxy_port" "$OMBI_BASE_PATH"
+    _save_ledger 1 "$target_port" 127.0.0.1 "$proxy_port" "$OMBI_BASE_PATH" ||
+        _fail "Could not write $LEDGER_FILE"
+    # Read back as well: a write that reports success has to have left what was asked for
     _load_ledger
     [[ "$LEDGER_USE_OMBI_PROXY" == "1" && "$LEDGER_SEERR_PORT" == "$target_port" ]] ||
         _fail "Could not record the proxy setup in $LEDGER_FILE"
@@ -5426,6 +6069,8 @@ _action_proxy() {
         _warn "Could not enable seerr-proxy.service to start automatically"
     systemctl --user reset-failed seerr-proxy.service 2>/dev/null
     systemctl --user restart seerr-proxy || _fail "seerr-proxy.service could not be started"
+    # Seerr is waited for below, but is not always restarted: the proxy has to be given its own time
+    _action_wait_for_proxy "$proxy_port"
 
     # Keeps the change, or undoes it and ends the run
     _txn_commit
@@ -5444,8 +6089,9 @@ _action_proxy() {
 # $1 = proxy mode (0|1)  $2 = link the apps (0|1)
 _action_settings_same() {
     local file="$CONFIG_DIR/settings.json" work rc=1
-    # Beside settings.json: the copy holds the same API keys, and is as private there
-    work="$(mktemp "$CONFIG_DIR/.seerr-work.XXXXXX")" || return 2
+    # Beside settings.json: the copy holds the same API keys, and is as private there. Under the name
+    # of this script's working files, so that a run interrupted here removes it on its way out.
+    work="$(mktemp "$CONFIG_DIR/${WORK_PREFIX}settings.XXXXXX")" || return 2
     if ! _auto_config_compute "$1" "$2" "$file" "$work"; then
         rc=2
     elif _json_same "$file" "$work"; then
@@ -5458,7 +6104,8 @@ _action_settings_same() {
 # Link Radarr, Sonarr and Tautulli in settings.json by the rules of _settings_apply, as one change
 # that is undone when it leaves Seerr worse. When nothing would change it says so, takes no backup
 # and stops nothing. Data in the app folder that Seerr uses is carried to ~/.config/seerr first, as
-# that is where the settings are written. The mode is the one the install is in.
+# that is where the settings are written. The mode is the one the install is in, and is never
+# changed: such data under a record that says "behind the proxy" is refused, before anything is done.
 _action_auto_config() {
     local mode node_bin="" same=1 proxy_port="" base_path="" listen_all=""
 
@@ -5470,7 +6117,14 @@ _action_auto_config() {
     [[ -d "$SEERR_DIR/dist" ]] || _fail "Seerr is not built ($SEERR_DIR/dist is missing). Install Seerr first."
     node_bin="$(_installed_node_bin)"
 
-    # Ask and check, before anything is touched
+    # Ask and check, before anything is touched. How Seerr is reached is never changed here, and not
+    # guessed either. Data in the app folder is that of an install made by the original script,
+    # which listens on every interface at its own address. A record that an earlier install left
+    # can say "behind the proxy" of it: carried over that way it would listen on 127.0.0.1 alone,
+    # behind a proxy that may not be there. So the choice is left to the two actions that take it.
+    if [[ "$DET_DATA_KIND" == "legacy" && "$mode" -eq 1 ]]; then
+        _fail "This install is recorded as behind the subpath proxy, but the Seerr in use keeps its data in $LEGACY_CONFIG_DIR, as an install made by the original script does. Linking the apps would carry that data over, and how Seerr is reached then is yours to choose: run \"Configure Subpath Proxy\" to serve this Seerr at ${OMBI_BASE_PATH}, or turn the option \"Use Ombi Subpath Proxy\" off (press o in the menu) and run \"Reinstall / Update\" to keep it at its own address. Either carries the data over to $CONFIG_DIR. Then run this again. Nothing was changed."
+    fi
     _settings_precheck
     if [[ "$DET_DATA_KIND" == "legacy" ]]; then
         # Seerr reads its settings from the app folder. Without any there, nothing can be linked, and
@@ -5510,8 +6164,7 @@ _action_auto_config() {
             base_path="$OMBI_BASE_PATH"
         fi
         _save_ledger "$mode" "$(_env_conf_get PORT)" "$(_env_conf_get HOST)" "$proxy_port" "$base_path" \
-            "${AUTO_CONFIG_APPS:-0}" "$listen_all"
-        [[ -s "$LEDGER_FILE" ]] || _fail "Could not write $LEDGER_FILE"
+            "${AUTO_CONFIG_APPS:-0}" "$listen_all" || _fail "Could not write $LEDGER_FILE"
         # The carry-over wrote seerr.service anew
         systemctl --user daemon-reload ||
             _fail "systemctl --user daemon-reload failed: is the systemd user session available?"
@@ -5555,23 +6208,28 @@ _remove() {
         "$LOG_DIR/seerr-runtime.log"
         "$LOG_DIR/seerr-proxy.log"
     )
-    local p
+    local p left=0
     for p in "${seerr_paths[@]}"; do
         if [[ -e "$p" || -L "$p" ]]; then
             rm -rf "$p" 2>/dev/null || true
         fi
         if [[ -e "$p" || -L "$p" ]]; then
             _warn "Could not remove $p (check permissions)"
+            left=1
         fi
     done
 
     systemctl --user daemon-reload
     systemctl --user reset-failed seerr seerr-proxy 2>/dev/null || true
+    if [[ "$left" -eq 1 ]]; then
+        _warn "Seerr was not removed completely: see above for what is left"
+        return 1
+    fi
     _ok "Seerr uninstalled"
 }
 
 _clean_start() {
-    local purge_ombi="${1:-0}" dir question
+    local purge_ombi="${1:-0}" dir question left=0
     local -a found=() backups=() folders=() leftovers=()
     [[ -n "$HOME" && "$HOME" != "/" ]] || _fail "HOME does not name a home folder, so nothing was removed."
 
@@ -5619,6 +6277,9 @@ _clean_start() {
     echo ""
     # A change running in another copy depends on the backups this removes
     _action_lock
+    # An earlier run that turned Ombi off and could tell nobody: its record goes with the backups.
+    # Not said of an Ombi that is removed here as well.
+    [[ "$purge_ombi" -eq 1 ]] || _ombi_off_report
 
     if [[ "$purge_ombi" -eq 1 ]]; then
         _step "Running 'sudo box remove ombi'..."
@@ -5642,21 +6303,29 @@ _clean_start() {
             fi
             if [[ -e "$p" || -L "$p" ]]; then
                 _warn "Could not remove $p (check permissions)"
+                left=1
             fi
         done
     fi
 
-    _remove
+    _remove || left=1
     for dir in ${leftovers[@]+"${leftovers[@]}"}; do
         _leftover_remove "$dir"
+        [[ ! -e "$dir" && ! -L "$dir" ]] || left=1
     done
     rm -f "$LOG_DIR/seerr.log" "$LOG_DIR/seerr.log.1" 2>/dev/null || true
     # The lock goes with it
     if [[ "$BACKUP_ROOT" == "$HOME/.config/seerr-backups" ]]; then
         rm -rf "$BACKUP_ROOT" 2>/dev/null || true
     fi
-    [[ ! -e "$BACKUP_ROOT" ]] || _warn "Could not remove $BACKUP_ROOT, which can hold API keys"
-    if [[ "$purge_ombi" -eq 1 ]]; then
+    if [[ -e "$BACKUP_ROOT" ]]; then
+        _warn "Could not remove $BACKUP_ROOT, which can hold API keys"
+        left=1
+    fi
+    if [[ "$left" -eq 1 ]]; then
+        _warn "Clean start is not complete: see above for what is left"
+        return 1
+    elif [[ "$purge_ombi" -eq 1 ]]; then
         _ok "Clean start complete: both Ombi and Seerr have been purged"
     else
         _ok "Clean start complete: all Seerr files and logs have been purged"
@@ -5778,6 +6447,11 @@ _status_print_notes() {
     printf '\n'
     [[ ! -f "$MARKER_FILE" ]] ||
         _warn "An earlier change was not finished. The next action you run deals with it first."
+    # Left by a run that turned Ombi off and could tell nobody. Behind a proxy that works, Ombi is
+    # meant to be off. Looking changes nothing: the record stays for the next action.
+    if [[ -f "$OMBI_OFF_FILE" ]] && ! { [[ "$DET_INSTALLED" -eq 1 && "$DET_MODE" -eq 1 ]] && _checks_critical_ok; }; then
+        _recover_ombi_note "$(cat "$OMBI_OFF_FILE" 2>/dev/null)" "and ended before it could say so"
+    fi
     aside="$(_replaced_dirs | tail -n 1)"
     [[ -z "$aside" ]] || printf '  Files set aside by an earlier recovery are kept in %s\n' "$aside"
     printf '  Logs: ~/.logs/seerr.log, ~/.logs/seerr-runtime.log, ~/.logs/seerr-proxy.log\n'
@@ -6048,6 +6722,12 @@ _restore_refuse() {
         _fail "Seerr still keeps its data in $LEGACY_CONFIG_DIR, and a restore puts data into $CONFIG_DIR. Run \"Reinstall / Update\" first, which moves the data there, and then restore the backup."
 }
 
+# True when a settings.json says that Seerr was not set up, in the field Seerr answers with at
+# /api/v1/settings/public. A file that is missing or cannot be read says nothing.  $1 = file
+_settings_not_set_up() {
+    [[ -f "$1" ]] && jq -e '.public.initialized != true' "$1" > /dev/null 2>&1
+}
+
 # Put the data of a backup back into ~/.config/seerr, as a change that is undone when it leaves Seerr
 # worse. The mode, the port and the service units stay as they are. Status 1 when nothing was
 # restored.  $1 = backup folder, picked from a list when not given  $2 = config-home|app-config,
@@ -6089,13 +6769,27 @@ _action_restore() {
         return 1
     fi
 
-    # Only now, with the restore confirmed: cancelling leaves the earlier change to be finished
     if [[ -n "$aside" ]]; then
         [[ "$(_manifest_get "$aside" SEERR_ACTIVE)" != "1" ]] || seerr_ran=1
         [[ "$(_manifest_get "$aside" PROXY_ACTIVE)" != "1" ]] || proxy_ran=1
-        _marker_clear || _fail "Could not remove $MARKER_FILE. Nothing was changed."
         # What a build had moved aside may be the last app that worked
         [[ ! -e "$SEERR_PREVIOUS_DIR" ]] || TXN_KEEP_PREVIOUS=1
+    fi
+    # The record of a change that was set aside is left as it is here: the restore can still be
+    # refused below, and the earlier change is then still there to be finished
+    [[ "$prepared" -eq 1 ]] || _txn_prepare restore "$DET_MODE" "${aside:+1}"
+    # A recovery on the way can have changed the mode or the data folder
+    TXN_MODE="$DET_MODE"
+    _restore_refuse
+    # A backup from before Seerr was set up gives back a Seerr that is not set up. That is what was
+    # asked for, so a Seerr that was set up until now is no reason to undo the restore.
+    if _settings_not_set_up "$RESTORE_BACKUP/$RESTORE_PART/settings.json"; then
+        TXN_BASELINE="$(grep -vxF 'initialized=pass' <<< "$TXN_BASELINE")"
+    fi
+
+    _txn_begin full 0
+    # Only now is the earlier change set aside: the record of this one has replaced its own
+    if [[ -n "$aside" ]]; then
         if _restore_usable "$aside"; then
             _info "The unfinished change was set aside. The backup from before it is still in $aside"
         elif _is_backup "$aside"; then
@@ -6104,12 +6798,6 @@ _action_restore() {
             _info "The unfinished change was set aside. The backup of the earlier change is no longer there."
         fi
     fi
-    [[ "$prepared" -eq 1 ]] || _txn_prepare restore "$DET_MODE"
-    # A recovery on the way can have changed the mode or the data folder
-    TXN_MODE="$DET_MODE"
-    _restore_refuse
-
-    _txn_begin full 0
     _step "Restoring the data..."
     _backup_restore_data "$RESTORE_BACKUP" "$RESTORE_PART" || _fail "The data could not be restored"
     _settings_apply "$TXN_MODE" 0 || _fail "The restored settings.json could not be adjusted for this install"
@@ -6138,10 +6826,48 @@ _action_restore() {
     _info "What was there before the restore is in $BACKUP_DIR"
 }
 
+# Print the folder an uninstall removes that a data folder is, or lies inside: by its name, or,
+# through a link, by where it really is. Status 1 when it is outside all of them.  $1 = data folder
+_removed_folder_of() {
+    local dir="$1" real folder folder_real
+    real="$(cd -P -- "$dir" 2>/dev/null && pwd -P)" || real=""
+    for folder in "$SEERR_DIR" "$SEERR_PREVIOUS_DIR" "$CONFIG_DIR"; do
+        if [[ "$dir" != "$folder" && "$dir" != "$folder"/* ]]; then
+            [[ -n "$real" ]] || continue
+            folder_real="$(cd -P -- "$folder" 2>/dev/null && pwd -P)" || continue
+            [[ "$real" == "$folder_real" || "$real" == "$folder_real"/* ]] || continue
+        fi
+        printf '%s\n' "$folder"
+        return 0
+    done
+    return 1
+}
+
+# An uninstall removes whole folders, and its backup takes the files of the two data folders this
+# script manages and no others. Data that Seerr keeps in a folder of its own is not touched where
+# that folder is outside the ones that are removed. Inside one of them it would be deleted without a
+# copy anywhere, so the uninstall ends here, before anything is stopped. So it does when the unit
+# names that folder in a form that cannot be read. Needs _detect.
+_uninstall_refuse_unmanaged_data() {
+    local dir="$DET_DATA_DIR" folder
+    [[ "$DET_DATA_KIND" == "other" ]] || return 0
+    # Where the data is cannot be told, so neither can whether it is inside a folder that is removed
+    [[ -n "$dir" ]] ||
+        _fail "${SYSTEMD_DIR}/seerr.service sets CONFIG_DIRECTORY in a way this script cannot read, so it cannot tell whether Seerr's data is inside a folder that an uninstall removes. That data is in no backup. Correct that line first, then run the uninstall again. Nothing was removed."
+    # Seerr reads a name that does not start at / from the folder it is started in, the app folder
+    [[ "$dir" == /* ]] || dir="$SEERR_DIR/$dir"
+    # A folder that is provably not there holds nothing
+    _path_state "$dir"
+    [[ $? -ne 1 ]] || return 0
+    folder="$(_removed_folder_of "$dir")" || return 0
+    _fail "Seerr keeps its data in ${dir}, which this script does not manage: it is in no backup, and it is inside ${folder}, which an uninstall removes. Move it out of there first, then run the uninstall again. Nothing was removed."
+}
+
 # Uninstall with a backup kept. Nothing is removed while Seerr still runs, or without a backup unless
 # the user says so. No checks and no record of a change in progress. An older app folder that holds
 # data is kept under another name, and so is everything else earlier runs left beside the app: each
-# is named, as it can hold API keys.
+# is named, as it can hold API keys. Data that Seerr keeps in a folder this script does not manage is
+# in no backup: the uninstall is refused while such a folder is inside one that it removes.
 _action_uninstall() {
     local stopped="" dir
     if ! _confirm_uninstall; then
@@ -6151,6 +6877,10 @@ _action_uninstall() {
     echo ""
     _action_lock
     _detect
+    _uninstall_refuse_unmanaged_data
+    # An earlier run that turned Ombi off and could tell nobody: Seerr goes, so it is said whatever
+    # the mode
+    _ombi_off_report
     # What a killed run had stopped counts as running
     stopped="$(cat "$STOPPED_FILE" 2>/dev/null)"
     TXN_SEERR_WAS_ACTIVE=0 TXN_PROXY_WAS_ACTIVE=0
@@ -6185,10 +6915,11 @@ _action_uninstall() {
         _fail "Could not move $SEERR_PREVIOUS_DIR, which holds settings or a database that are in no backup, to $KEPT_PREVIOUS. Nothing was removed."
     fi
     TXN_STOPPED=0
-    _remove
-    # Either record would have the next run bring back what was just removed
+    # Before anything is removed: after an interrupt in the middle of it, either record would have
+    # the next run start Seerr, or put an earlier backup back, on an install that is half removed
     _marker_clear || _warn "Could not remove $MARKER_FILE"
     rm -f "$STOPPED_FILE"
+    _remove
     [[ -z "$BACKUP_DIR" ]] || _ok "Backup kept at: $BACKUP_DIR"
     [[ -z "$KEPT_PREVIOUS" ]] || _ok "An older app folder with data in it was kept at: $KEPT_PREVIOUS"
     _leftovers_find
@@ -6198,8 +6929,88 @@ _action_uninstall() {
     _lock_release
 }
 
+# Print whether the option "Auto-Configure Apps" is on when the menu opens (1) or off (0): as it was
+# recorded, on when nothing was, and off without an app to link. Needs _load_ledger.
+# $1 = the apps that were found, "" for none
+_menu_auto_option() {
+    if [[ -n "$1" && (-z "$LEDGER_AUTO_CONFIG_APPS" || "$LEDGER_AUTO_CONFIG_APPS" == "1") ]]; then
+        printf '1\n'
+    else
+        printf '0\n'
+    fi
+}
+
+# True when the menu lists "Auto-Configure Apps Now": an app to link was found, the option is on and
+# Seerr is built. The one rule for it: the menu asks it for every screen it draws, and so does
+# whatever names the entry to the user.  $1 = the apps that were found, "" for none  $2 = the option
+_menu_has_auto_config() {
+    [[ -n "$1" && "$2" -eq 1 && -d "$SEERR_DIR/dist" ]]
+}
+
+# True when the menu lists "Auto-Configure Apps Now" as it opens, before a key changes an option
+_menu_opens_with_auto_config() {
+    local apps
+    apps="$(_detect_installed_apps_label)"
+    _load_ledger
+    _menu_has_auto_config "$apps" "$(_menu_auto_option "$apps")"
+}
+
+# Print the size of the terminal: what tput says, else what bash keeps in $LINES or $COLUMNS, else
+# the 24 rows and 80 columns of a plain terminal  $1 = lines or cols
+_term_size() {
+    local size in_bash="${LINES:-}" plain=24
+    if [[ "$1" == "cols" ]]; then
+        in_bash="${COLUMNS:-}" plain=80
+    fi
+    size="$(tput "$1" 2>/dev/null)" || size=""
+    [[ "$size" =~ ^[1-9][0-9]*$ ]] || size="$in_bash"
+    [[ "$size" =~ ^[1-9][0-9]*$ ]] || size="$plain"
+    printf '%s\n' "$size"
+}
+
+# Print the rows the actions of the menu take beyond one each: an action too wide for the terminal
+# runs on into the next row. Before its description come 33 columns and, when it is the highlighted
+# one, one more comes after it.  $1 = the columns of the terminal  $2... = the descriptions
+_menu_wrapped_rows() {
+    local cols="$1" extra=0 desc
+    shift
+    for desc in "$@"; do
+        extra=$((extra + (33 + ${#desc}) / cols))
+    done
+    printf '%s\n' "$extra"
+}
+
+# Print the rows a drawing of the menu takes. Its last row is the key bar, which ends without a
+# newline, so the terminal needs no row below it.
+# $1 = full or compact  $2 = how many actions are listed  $3 = 1 with the proxy option on
+# $4 = 1 when an app to link was found  $5 = 1 with the line "Problems found"
+# $6 = what _menu_wrapped_rows printed, which only the full drawing takes
+_menu_rows() {
+    if [[ "$1" == "compact" ]]; then
+        # Header card 3, disclaimer 1, blank, OPTIONS and the proxy option, blank, ACTIONS, key bar;
+        # with the proxy on, the Ombi notice is one row more. An action that is too wide is cut short.
+        printf '%s\n' "$((10 + $2 + $3 + $4 + $5))"
+    else
+        # Blank, header card 3, blank, disclaimer card 5, blank, OPTIONS and the proxy option, blank,
+        # ACTIONS, blank, rule, key bar
+        printf '%s\n' "$((18 + $2 + $4 + $5 + $6))"
+    fi
+}
+
+# Print the drawing the menu uses: full where the terminal has the rows for it, else compact
+# $1 = the rows of the terminal  $2 to $6 = as $2 to $6 of _menu_rows
+_menu_layout() {
+    if (($(_menu_rows full "$2" "$3" "$4" "$5" "$6") <= $1)); then
+        printf 'full\n'
+    else
+        printf 'compact\n'
+    fi
+}
+
 _menu() {
     local selected=0
+    # The action the highlight was on when a key changed an option, "" when none did
+    local keep="" i
     local user_name
     user_name="$(whoami)"
 
@@ -6214,17 +7025,8 @@ _menu() {
     local has_detected_apps=0
     [[ -n "$apps_label" ]] && has_detected_apps=1
 
-    local auto_checked=0
-    if [[ $has_detected_apps -eq 1 ]]; then
-        if [[ -n "$LEDGER_AUTO_CONFIG_APPS" ]]; then
-            [[ "$LEDGER_AUTO_CONFIG_APPS" == "1" ]] && auto_checked=1
-        else
-            auto_checked=1
-        fi
-    fi
-
-    local seerr_installed=0
-    [[ -d "$SEERR_DIR/dist" ]] && seerr_installed=1
+    local auto_checked
+    auto_checked="$(_menu_auto_option "$apps_label")"
 
     _status_summary
     local problems=0
@@ -6259,7 +7061,7 @@ _menu() {
             actions+=("install" "reinstall")
         fi
 
-        if [[ $has_detected_apps -eq 1 && $auto_checked -eq 1 && $seerr_installed -eq 1 ]]; then
+        if _menu_has_auto_config "$apps_label" "$auto_checked"; then
             titles+=("Auto-Configure Apps Now")
             descs+=("Sync ${apps_label} into settings.json")
             actions+=("auto_config")
@@ -6294,21 +7096,43 @@ _menu() {
         fi
 
         local count=${#titles[@]}
+        # An option that was switched changed the list: the highlight stays on the action it was
+        # on, and goes to the first row when that action is no longer listed
+        if [[ -n "$keep" ]]; then
+            selected=0
+            for i in "${!actions[@]}"; do
+                [[ "${actions[$i]}" != "$keep" ]] || selected=$i
+            done
+            keep=""
+        fi
         if ((selected >= count)); then
             selected=$((count - 1))
         fi
 
+        # A terminal too short for the drawing gets a compact one, so that the header card, which
+        # holds the line "Problems found", does not scroll off: the largest menu then takes 22 rows
+        local cols layout
+        cols="$(_term_size cols)"
+        layout="$(_menu_layout "$(_term_size lines)" "$count" "$checked" "$has_detected_apps" "$problems" \
+            "$(_menu_wrapped_rows "$cols" "${descs[@]}")")"
+
         # Move cursor home without screen-flash clear (every newline clears to EOL with \033[K)
-        printf '\033[H\033[K\n'
+        printf '\033[H'
+        [[ "$layout" == "compact" ]] || printf '\033[K\n'
 
         # 1. Header Card with live service telemetry
         local header=("${C_TEXT}Seerr:${C_RESET} ${STATUS_SEERR}     ${C_TEXT}Proxy:${C_RESET} ${STATUS_PROXY}     ${C_MUTED}User: ${user_name}${C_RESET}")
         [[ $problems -eq 0 ]] || header+=("${C_AMBER}Problems found: open Status / Help${C_RESET}")
         _draw_card "$C_BORDER" "$C_ACCENT" "${G_DIAMOND}  SEERR INSTALLER" "${header[@]}"
-        printf '\033[K\n'
+        [[ "$layout" == "compact" ]] || printf '\033[K\n'
 
         # 2. Disclaimer / Warning Card (adapts dynamically to Ombi toggle)
-        if [[ $checked -eq 1 ]]; then
+        if [[ "$layout" == "compact" ]]; then
+            printf '  %b%s%b  %bCommunity script — unsupported by official Seerr / Swizzin teams.%b\033[K\n' \
+                "$C_AMBER" "$G_WARN" "$C_RESET" "$C_TEXT" "$C_RESET"
+            [[ $checked -eq 0 ]] || printf '     %bProxy: installs Ombi if missing, then disables it: Seerr takes its port.%b\033[K\n' \
+                "$C_TEXT" "$C_RESET"
+        elif [[ $checked -eq 1 ]]; then
             _draw_card "$C_WARN_BORDER" "$C_AMBER" "${G_WARN}  DISCLAIMER & OMBI NOTICE" \
                 "${C_TEXT}${G_BULLET} Community script — unsupported by official Seerr / Swizzin teams.${C_RESET}" \
                 "${C_TEXT}${G_BULLET} Ombi proxy will auto-install Ombi (if missing) and stop/disable${C_RESET}" \
@@ -6347,26 +7171,34 @@ _menu() {
 
         # 4. Dynamic Actions List (two-column modern layout)
         printf '  %bACTIONS%b\033[K\n' "$C_MUTED" "$C_RESET"
-        local i
+        # The compact drawing keeps each action on one row, short of the last column: a description
+        # too wide for that is cut. Not under 76 columns, where the highlighted row, which is filled
+        # out to 41, takes that much whatever it says.
+        local i desc room=$((cols - 35))
         for i in "${!titles[@]}"; do
+            desc="${descs[$i]}"
+            if [[ "$layout" == "compact" ]] && ((room >= 41 && ${#desc} > room)); then
+                desc="${desc:0:room-3}"
+                desc="${desc% }..."
+            fi
             if [[ $i -eq $selected ]]; then
                 printf '  %b %b%s%b %b%d%b  %b%-24s%b %b%-41s%b \033[K\n' \
                     "$C_ROW_BG" "$C_CYAN" "$G_PTR" "$C_ROW_BG" \
                     "$C_CYAN" "$((i + 1))" "$C_ROW_BG" \
                     "$C_BOLD$C_TEXT" "${titles[$i]}" "$C_ROW_BG" \
-                    "$C_TEXT" "${descs[$i]}" "$C_RESET"
+                    "$C_TEXT" "$desc" "$C_RESET"
             else
                 printf '     %b%d%b  %b%-24s%b %b%s%b\033[K\n' \
                     "$C_MUTED" "$((i + 1))" "$C_RESET" \
                     "$C_TEXT" "${titles[$i]}" "$C_RESET" \
-                    "$C_MUTED" "${descs[$i]}" "$C_RESET"
+                    "$C_MUTED" "$desc" "$C_RESET"
             fi
         done
 
-        # 5. Footer Keycap Bar
-        printf '\033[K\n  %b%s%b\033[K\n' "$C_BORDER" "$(_repeat_char "$G_HZ" 72)" "$C_RESET"
+        # 5. Footer Keycap Bar: the last row, left without a newline (see _menu_rows)
+        [[ "$layout" == "compact" ]] || printf '\033[K\n  %b%s%b\033[K\n' "$C_BORDER" "$(_repeat_char "$G_HZ" 72)" "$C_RESET"
         if [[ $has_detected_apps -eq 1 ]]; then
-            printf '  %b %s %b %bMove%b  %b o %b %bProxy%b  %b a %b %bAuto-Config%b  %b Enter %b %bRun%b  %b 1-%d %b %bJump%b  %b q %b %bQuit%b\033[K\n' \
+            printf '  %b %s %b %bMove%b  %b o %b %bProxy%b  %b a %b %bAuto-Config%b  %b Enter %b %bRun%b  %b 1-%d %b %bJump%b  %b q %b %bQuit%b\033[K' \
                 "$C_KEY" "$G_UD" "$C_RESET" "$C_MUTED" "$C_RESET" \
                 "$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET" \
                 "$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET" \
@@ -6374,7 +7206,7 @@ _menu() {
                 "$C_KEY" "$count" "$C_RESET" "$C_MUTED" "$C_RESET" \
                 "$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET"
         else
-            printf '  %b %s %b %bMove%b   %b o %b %bProxy%b   %b Enter %b %bRun%b   %b 1-%d %b %bJump%b   %b q %b %bQuit%b\033[K\n' \
+            printf '  %b %s %b %bMove%b   %b o %b %bProxy%b   %b Enter %b %bRun%b   %b 1-%d %b %bJump%b   %b q %b %bQuit%b\033[K' \
                 "$C_KEY" "$G_UD" "$C_RESET" "$C_MUTED" "$C_RESET" \
                 "$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET" \
                 "$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET" \
@@ -6395,8 +7227,10 @@ _menu() {
             esac
         elif [[ "$key" == "o" || "$key" == "O" ]]; then
             ((checked = 1 - checked))
+            keep="${actions[$selected]}"
         elif [[ ($has_detected_apps -eq 1) && ("$key" == "a" || "$key" == "A") ]]; then
             ((auto_checked = 1 - auto_checked))
+            keep="${actions[$selected]}"
         elif [[ "$key" == "k" ]]; then
             ((selected = (selected - 1 + count) % count))
         elif [[ "$key" == "j" ]]; then
@@ -6411,7 +7245,8 @@ _menu() {
     done
 
     tput cnorm 2>/dev/null || true
-    echo ""
+    # End the row of the key bar, and leave a blank row below the menu
+    printf '\n\n'
     USE_OMBI_PROXY=$checked
     AUTO_CONFIG_APPS=$auto_checked
     MENU_ACTION="${actions[$selected]}"

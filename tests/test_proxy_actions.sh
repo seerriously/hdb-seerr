@@ -10,24 +10,60 @@ P_ARR=127.0.0.1:7878/u/radarr/api/v3
 # The user's own link to Radarr, through its public address and with choices of their own
 P_LINK='{"id":0,"name":"My Radarr","hostname":"host.test","port":443,"apiKey":"KEY1","useSsl":true,"baseUrl":"/u/radarr","activeProfileId":7,"activeProfileName":"Ultra","activeDirectory":"/data/m","is4k":false,"tags":[3],"isDefault":true,"syncEnabled":true,"minimumAvailability":"announced","preventSearch":true,"tagRequests":true}'
 
-# Seerr answers, on its own port and through the proxy
+# Seerr answers on the port given, at whatever address, and on no other  $1 = Seerr's port
+p_seerr_answers() {
+    fake_http ":$1/api/v1/status" 200 '{"version":"3.5.2"}'
+    fake_http ":$1/api/v1/settings/public" 200 '{"initialized":true}'
+}
+# The proxy as it is on a host: an answer comes through it only on the port seerr-proxy.service
+# listens on, and only while that unit runs. Brought up to date before every request, so a proxy that
+# is given a port the route does not name fails its check.
+p_proxy_rule() {
+    local unit="$HOME/.config/systemd/user/seerr-proxy.service" state="" port=""
+    [[ ! -f "$HOME/.fake/units/seerr-proxy" ]] || read -r state _ < "$HOME/.fake/units/seerr-proxy"
+    [[ "$state" != "active" || ! -f "$unit" ]] || port="$(grep -m1 -oP '^Environment=PROXY_PORT=\K[0-9]+' "$unit")"
+    printf '%s' "http://127.0.0.1:${port:-none}$OMBI_BASE_PATH/api/v1/status" > "$P_PROXY_RULE/match"
+}
+# Seerr answers on its own port, through the proxy where that listens, and at the public address
+# $1 = Seerr's port
 p_answers() {
-    fake_http /api/v1/status 200 '{"version":"3.5.2"}'
-    fake_http /api/v1/settings/public 200 '{"initialized":true}'
+    p_seerr_answers "$1"
+    fake_http "https://host.test$OMBI_BASE_PATH/api/v1/status" 200 '{"version":"3.5.2"}'
+    fake_http "no proxy listens yet" 200 '{"version":"3.5.2"}'
+    P_PROXY_RULE="$(grep -lxF "no proxy listens yet" "$HOME"/.fake/http/*/match)"; P_PROXY_RULE="${P_PROXY_RULE%/match}"
+    curl() { p_proxy_rule; _t_curl "$@"; }
 }
 # The host's route for Ombi, which names its port
 p_route() {
     mkdir -p "$HOME/.install"; echo 'OMBIPORT=5054' > "$HOME/.install/.ombi.lock"
 }
+# A route that names no port
+p_route_without_a_port() {
+    mkdir -p "$HOME/.install"; echo 'OMBI=installed' > "$HOME/.install/.ombi.lock"
+}
 # A running install made by the original script: its data is in the app folder
 p_running_base() {
     fx_base; fake_unit seerr.service active enabled 4242 0; fake_proc_env 4242 PORT=2725
-    p_route; p_answers
+    p_route; p_answers 2725
 }
 # A running install of this script  $1 = proxy|standalone
 p_running_ours() {
-    fx_ours "$1"; fake_unit seerr.service active enabled 4242 0; p_answers
+    fx_ours "$1"; fake_unit seerr.service active enabled 4242 0; p_answers 12345
     [[ "$1" != "proxy" ]] || fake_unit seerr-proxy.service active enabled 4300 0
+}
+# A base install after a change was undone: the app folder and the units as they were, nothing
+# carried to ~/.config/seerr, Seerr running, no proxy, and no record of a change  $1 = p_tree before
+p_base_is_as_before() {
+    local rel
+    t_eq "$1" "$(p_tree)"
+    t_eq "fx_base" "$(cat "$HOME/seerr/config/db/db.sqlite3")"; t_contains "$(cat "$HOME/seerr/config/settings.json")" "SEERRKEY"
+    for rel in "${ADOPT_FILES[@]}"; do t_nofile "$HOME/.config/seerr/$rel"; t_nofile "$HOME/.config/seerr/$rel.adopt-tmp"; done
+    t_nofile "$HOME/.config/seerr/install.conf"; t_nofile "$HOME/.config/systemd/user/seerr-proxy.service"
+    t_eq "active enabled" "$(systemctl --user is-active seerr) $(systemctl --user is-enabled seerr)"
+    t_eq "inactive" "$(systemctl --user is-active seerr-proxy)"
+    t_contains "$(cat "$HOME/out")" "The change was undone"; t_eq "" "$(grep Ready "$HOME/out" || true)"
+    t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+    _detect; t_eq "legacy 1 0" "$DET_DATA_KIND $DET_LEGACY_HAS_DATA $DET_HOME_HAS_DATA"
 }
 # The questions are asked, as at a terminal
 p_terminal() {
@@ -135,8 +171,8 @@ test_proxy_that_fails_its_check_on_a_base_install_puts_everything_back() {
     p_running_base; p_terminal; p_ombi_on
     fake_http "127.0.0.1:5054$OMBI_BASE_PATH/api/v1/status" 502 'Bad Gateway'
     local before rel; before="$(p_tree)"
-    # Yes to Ombi, Enter for the port, and no to turning Ombi on again
-    ( _action_proxy < <(printf 'y\n\nn\n') ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    # Yes to Ombi, and no to turning Ombi on again: the port is the route's and is not asked for
+    ( _action_proxy < <(printf 'y\nn\n') ) > "$HOME/out" 2>&1; t_eq 1 "$?"
     local out; out="$(cat "$HOME/out")"
     t_contains "$out" "these checks failed after the change: proxy_answers"; t_contains "$out" "The change was undone"
     t_eq "$before" "$(p_tree)"                 # env.conf and the unit as before, and no file of the proxy
@@ -154,7 +190,7 @@ test_proxy_that_fails_its_check_on_a_base_install_puts_everything_back() {
 }
 
 test_proxy_sets_aside_data_in_the_app_folder_that_was_not_in_use() {
-    fx_base_after_proxy; fake_unit seerr.service active enabled 4242 0; p_route; p_answers
+    fx_base_after_proxy; fake_unit seerr.service active enabled 4242 0; p_route; p_answers 2725
     local used; used="$(p_sum "$HOME/.config/seerr/db/db.sqlite3")"
     _action_proxy > "$HOME/out" 2>&1; t_eq 0 "$?"
     t_eq "$used" "$(p_sum "$HOME/.config/seerr/db/db.sqlite3")"
@@ -168,14 +204,14 @@ test_proxy_sets_aside_data_in_the_app_folder_that_was_not_in_use() {
 test_proxy_stops_ombi_when_it_holds_the_port_without_its_usual_process() {
     p_running_ours proxy; fake_unit seerr-proxy.service failed enabled; p_terminal
     fake_ombi 0; fake_listen 5054 Ombi; _confirm_ombi_disable() { echo CONFIRMED; }
-    local out; out="$(_action_proxy 2>&1 < <(printf '\n'))"; t_contains "$out" "CONFIRMED"; t_called '^sudo box disable ombi'
+    local out; out="$(_action_proxy 2>&1)"; t_contains "$out" "CONFIRMED"; t_called '^sudo box disable ombi'
+    t_contains "$out" "Ready:"
     # Ombi was off as far as the host knows, so nothing is said about turning it on again
     [[ "$out" != *"Ombi was on before"* && "$out" != *"turned Ombi off"* ]] || _t_die "Ombi was reported as turned off by this run"
 }
 
 test_proxy_twice_restarts_nothing_the_second_time() {
     p_running_ours proxy
-    fake_http "127.0.0.1:5054$OMBI_BASE_PATH/api/v1/status" 200 '{"version":"3.5.2"}'
     _action_proxy > /dev/null 2>&1; t_eq 0 "$?"
     local s e; s="$(p_sum "$(p_settings)")"; e="$(p_sum "$HOME/seerr/env.conf")"
     : > "$HOME/.fake/calls"; _action_proxy > "$HOME/out" 2>&1; t_eq 0 "$?"
@@ -207,16 +243,18 @@ test_proxy_on_a_standalone_install_restarts_seerr_once() {
 test_proxy_turns_ombi_off_only_after_a_yes_at_a_terminal() {
     p_running_ours standalone; p_route; p_ombi_on
     # Not a terminal: nothing is asked, whatever stdin holds, and nothing is turned off
-    ( trap _cleanup EXIT; _action_proxy < <(printf 'y\n\n') ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    ( trap _cleanup EXIT; _action_proxy < <(printf 'y\n') ) > "$HOME/out" 2>&1; t_eq 1 "$?"
     t_contains "$(cat "$HOME/out")" "has to be accepted at a terminal"; t_contains "$(cat "$HOME/out")" "Nothing was changed"
     t_eq "" "$(grep 'Accept that Ombi' "$HOME/out" || true)"; p_nothing_changed
     p_terminal
     ( trap _cleanup EXIT; _action_proxy < <(printf 'n\n') ) > "$HOME/out" 2>&1; t_eq 1 "$?"
     t_contains "$(cat "$HOME/out")" "Ombi was not modified"; p_nothing_changed
-    _action_proxy < <(printf 'y\n\n') > "$HOME/out" 2>&1; t_eq 0 "$?"
+    _action_proxy < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?"
     t_called '^sudo box stop ombi'; t_called '^sudo box disable ombi'
     _ombi_state; t_eq "0 0" "$OMBI_ENABLED $OMBI_ACTIVE"
     t_eq "1 1" "$(_manifest_get "$(_backup_list | head -n1)" OMBI_ENABLED) $(_manifest_get "$(_backup_list | head -n1)" OMBI_RUNNING)"
+    # The port named is the one Ombi held, which is the route's
+    t_contains "$(cat "$HOME/out")" "Stopping and disabling Ombi to free port 5054..."
     t_contains "$(cat "$HOME/out")" "Ready:"
 }
 
@@ -226,23 +264,34 @@ test_proxy_asks_about_ombi_that_is_only_enabled_on_an_install_behind_the_proxy()
     ( trap _cleanup EXIT; _action_proxy < /dev/null ) > "$HOME/out" 2>&1; t_eq 1 "$?"
     t_contains "$(cat "$HOME/out")" "has to be accepted at a terminal"; p_nothing_changed
     p_terminal
-    _action_proxy < <(printf 'y\n\n') > "$HOME/out" 2>&1; t_eq 0 "$?"
+    _action_proxy < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?"
     t_contains "$(cat "$HOME/out")" "OMBI PROXY CONFIRMATION"; t_called '^sudo box disable ombi'
     _ombi_state; t_eq "0 0" "$OMBI_ENABLED $OMBI_ACTIVE"
 }
 
 # Nothing that can still stop the action comes after Ombi is turned off
 test_proxy_checks_and_asks_everything_before_ombi_is_touched() {
-    p_running_ours standalone; p_route; p_ombi_on; p_terminal
-    # A port that is none
+    p_running_ours standalone; p_route_without_a_port; p_ombi_on; p_terminal
+    # The route names no port, so one is asked for: an answer that is none
     ( trap _cleanup EXIT; _action_proxy < <(printf 'y\nabc\n') ) > "$HOME/out" 2>&1; t_eq 1 "$?"
     t_contains "$(cat "$HOME/out")" "Valid unprivileged numeric proxy port (1024-65535) is required"; p_nothing_changed
     ( trap _cleanup EXIT; _action_proxy < <(printf 'y\n80\n') ) > "$HOME/out" 2>&1; t_eq 1 "$?"; p_nothing_changed
     ( trap _cleanup EXIT; _action_proxy < <(printf 'y\n') ) > "$HOME/out" 2>&1; t_eq 1 "$?"      # the input ends at the port
-    t_contains "$(cat "$HOME/out")" "Nothing was changed"; p_nothing_changed
+    t_contains "$(cat "$HOME/out")" "No proxy port was given. Nothing was changed"; p_nothing_changed
+    # A route that names a port no ordinary user can listen on: no other port would be reached, and
+    # only the host can make the route anew. That is said before anything is asked.
+    echo 'OMBIPORT=80' > "$HOME/.install/.ombi.lock"
+    ( trap _cleanup EXIT; _action_proxy < <(printf 'y\n5099\n') ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "names port 80"; t_contains "$(cat "$HOME/out")" "Nothing was changed"; p_nothing_changed
+    t_contains "$(cat "$HOME/out")" "The route has to be made again: remove Ombi and install it again in your host's panel, or ask your host's support."
+    t_eq "" "$(grep -E 'Ombi proxy port|OMBI PROXY CONFIRMATION|Accept that Ombi' "$HOME/out" || true)"
+    # Without a terminal it is the route that is named, not the question that was not asked
+    ( trap _cleanup EXIT; _can_ask() { return 1; }; _action_proxy < /dev/null ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "names port 80"; p_nothing_changed
+    t_eq "" "$(grep 'accepted at a terminal' "$HOME/out" || true)"
     # A settings.json that is not valid
-    echo '{broken' > "$(p_settings)"
-    ( trap _cleanup EXIT; _action_proxy < <(printf 'y\n\n') ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    p_route; echo '{broken' > "$(p_settings)"
+    ( trap _cleanup EXIT; _action_proxy < <(printf 'y\n') ) > "$HOME/out" 2>&1; t_eq 1 "$?"
     t_contains "$(cat "$HOME/out")" "settings.json is not valid"; p_nothing_changed
     t_eq "{broken" "$(cat "$(p_settings)")"
 }
@@ -256,15 +305,191 @@ test_proxy_refuses_a_misread_env_conf_before_ombi_is_asked_about() {
     p_nothing_changed
 }
 
-test_proxy_port_is_asked_at_a_terminal_only() {
+# The host's web server sends the route to the port in .ombi.lock, so the proxy can use no other
+test_proxy_uses_the_port_the_route_names_and_asks_for_none() {
     p_running_ours proxy
-    _action_proxy < <(printf '5099\n') > "$HOME/out" 2>&1; t_eq 0 "$?"       # not a terminal: not asked, not read
+    _action_proxy < <(printf '5099\n') > "$HOME/out" 2>&1; t_eq 0 "$?"       # not a terminal
     t_eq "" "$(grep 'Ombi proxy port' "$HOME/out" || true)"; t_eq "PROXY_PORT=5054" "$(p_proxy_unit PROXY_PORT)"
+    t_contains "$(cat "$HOME/out")" "Proxy port: 5054"
+    # At a terminal too: a port that is typed is not read, as there is no question to answer
     p_terminal
-    _action_proxy < <(printf '\n') > "$HOME/out" 2>&1; t_eq 0 "$?"           # Enter keeps the route's port
-    t_contains "$(cat "$HOME/out")" "Ombi proxy port [5054]: "; t_eq "PROXY_PORT=5054" "$(p_proxy_unit PROXY_PORT)"
     _action_proxy < <(printf '5099\n') > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_eq "" "$(grep 'Ombi proxy port' "$HOME/out" || true)"; t_contains "$(cat "$HOME/out")" "Proxy port: 5054"
+    t_eq "PROXY_PORT=5054" "$(p_proxy_unit PROXY_PORT)"; t_eq "1" "$(p_ledger PROXY_PORT=5054)"
+    t_contains "$(cat "$HOME/out")" "Ready:"
+}
+
+# Only a route that names no port leaves the port to be asked for, and never without a terminal
+test_proxy_asks_for_a_port_only_when_the_route_names_none() {
+    p_running_ours standalone; p_route_without_a_port
+    ( trap _cleanup EXIT; _action_proxy < <(printf '5099\n') ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_eq "" "$(grep 'Ombi proxy port' "$HOME/out" || true)"; t_contains "$(cat "$HOME/out")" "Run this at a terminal to enter it"
+    p_nothing_changed
+    p_terminal
+    _action_proxy < <(printf '5099\n') > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_contains "$(cat "$HOME/out")" "Ombi proxy port (e.g. 5054): "
     t_eq "PROXY_PORT=5099" "$(p_proxy_unit PROXY_PORT)"; t_eq "1" "$(p_ledger PROXY_PORT=5099)"
+    t_contains "$(cat "$HOME/out")" "Ready:"
+    # What was recorded then is offered the next time, and Enter keeps it
+    _action_proxy < <(printf '\n') > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_contains "$(cat "$HOME/out")" "Ombi proxy port [5099]: "; t_eq "PROXY_PORT=5099" "$(p_proxy_unit PROXY_PORT)"
+    # Without a terminal what was recorded is used, and nothing is asked
+    _can_ask() { return 1; }
+    _action_proxy < <(printf '5100\n') > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_eq "" "$(grep 'Ombi proxy port' "$HOME/out" || true)"; t_eq "PROXY_PORT=5099" "$(p_proxy_unit PROXY_PORT)"
+}
+
+# The line about stopping Ombi names the port Ombi holds, not one that was typed
+test_proxy_names_the_port_ombi_holds_when_it_stops_it() {
+    p_running_ours standalone; p_route_without_a_port; p_ombi_on; p_terminal
+    _action_proxy < <(printf 'y\n5099\n') > "$HOME/out" 2>&1; t_eq 0 "$?"
+    # The fake Ombi's command line says --host http://0.0.0.0:5000
+    t_contains "$(cat "$HOME/out")" "Stopping and disabling Ombi to free port 5000..."
+    t_eq "" "$(grep -E 'free port 5099|port 5099 is free' "$HOME/out" || true)"
+    t_eq "PROXY_PORT=5099" "$(p_proxy_unit PROXY_PORT)"; t_contains "$(cat "$HOME/out")" "Ready:"
+}
+
+# Ombi is enabled, not running, and its route names no port: it holds none, so none is named as its
+test_proxy_names_no_port_when_ombi_holds_none() {
+    p_running_ours standalone; p_route_without_a_port; fake_ombi 0; fake_ombi_unit inactive enabled; p_terminal
+    _action_proxy < <(printf 'y\n5099\n') > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_contains "$(cat "$HOME/out")" "Stopping and disabling Ombi..."
+    t_eq 1 "$(grep -c 'Ombi stopped and disabled$' <(sed 's/\x1b\[[0-9;]*m//g' "$HOME/out"))"
+    t_eq "" "$(grep -E 'free port|is free' "$HOME/out" || true)"
+    t_called '^sudo box disable ombi'; t_eq "PROXY_PORT=5099" "$(p_proxy_unit PROXY_PORT)"; t_contains "$(cat "$HOME/out")" "Ready:"
+}
+
+# The record that Ombi is about to be turned off cannot be written: Ombi is left alone
+test_proxy_leaves_ombi_alone_when_that_cannot_be_recorded() {
+    p_running_ours standalone; p_route; p_ombi_on; p_terminal
+    local s e; s="$(p_sum "$(p_settings)")"; e="$(p_sum "$HOME/seerr/env.conf")"
+    eval "p_real_marker_write() $(declare -f _marker_write | tail -n +2)"
+    _marker_write() { [[ "${TXN_OMBI_TURNING_OFF:-0}" -ne 1 || "${ROLLBACK_RUNNING:-0}" -eq 1 ]] || return 1; p_real_marker_write "$@"; }
+    ( _action_proxy < <(printf 'y\n') ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "Could not record the change in $MARKER_FILE"; t_contains "$(cat "$HOME/out")" "The change was undone"
+    t_not_called '^sudo box (stop|disable|install|enable|start)'; t_not_called '^pkill'
+    _ombi_state; t_eq "1 1" "$OMBI_ENABLED $OMBI_ACTIVE"
+    t_eq "" "$(grep -E 'Ombi was on before|turned Ombi off' "$HOME/out" || true)"
+    t_eq "$s" "$(p_sum "$(p_settings)")"; t_eq "$e" "$(p_sum "$HOME/seerr/env.conf")"
+    t_nofile "$HOME/.config/systemd/user/seerr-proxy.service"; t_eq "active" "$(systemctl --user is-active seerr)"
+}
+
+# The yes was to Ombi being stopped and disabled. Its route is removed in the host's panel before
+# Ombi is reached, so Ombi would now be installed first, which nobody accepted: the action ends.
+test_proxy_stops_when_the_route_is_gone_by_the_time_ombi_is_reached() {
+    p_running_ours standalone; p_route; p_ombi_on; p_terminal
+    local s e; s="$(p_sum "$(p_settings)")"; e="$(p_sum "$HOME/seerr/env.conf")"
+    # Removed once the question is answered
+    eval "p_real_precheck() $(declare -f _settings_precheck | tail -n +2)"
+    _settings_precheck() { rm "$HOME/.install/.ombi.lock"; p_real_precheck "$@"; }
+    # The record of the change as it is while the change is undone
+    eval "p_real_restore_backup() $(declare -f _txn_restore_backup | tail -n +2)"
+    _txn_restore_backup() { cp "$MARKER_FILE" "$HOME/marker-then"; p_real_restore_backup "$@"; }
+    ( _action_proxy < <(printf 'y\n') ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    local out; out="$(cat "$HOME/out")"
+    t_contains "$out" "Accept that Ombi will be disabled and proceed? [y/N]: "
+    t_contains "$out" "Ombi's state changed while this action ran"; t_contains "$out" "$HOME/.install/.ombi.lock"
+    t_contains "$out" "Ombi was not touched. Run this again"; t_contains "$out" "The change was undone"
+    t_not_called '^sudo box (stop|disable|install|enable|start)'; t_not_called '^pkill'
+    t_not_called '^sleep'                                             # at once: a route that is gone is not waited for
+    _ombi_state; t_eq "1 1" "$OMBI_ENABLED $OMBI_ACTIVE"
+    # Nothing is asked in the middle of a change, and nothing is said of an Ombi that was turned off
+    t_eq "" "$(grep -E 'Ombi was on before|turned Ombi off|route this action created' "$HOME/out" || true)"
+    t_eq 1 "$(grep -ciF '[y/n]' "$HOME/out")"
+    t_eq "$s" "$(p_sum "$(p_settings)")"; t_eq "$e" "$(p_sum "$HOME/seerr/env.conf")"
+    t_nofile "$HOME/.config/systemd/user/seerr-proxy.service"; t_eq "active" "$(systemctl --user is-active seerr)"
+    t_eq "" "$(grep Ready "$HOME/out" || true)"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+    # The action ended before it recorded that Ombi is being turned off: the record of the change
+    # that is undone names nothing that would turn on again an Ombi this run never turned off
+    t_eq "OMBI_OFF=" "$(grep '^OMBI_OFF=' "$HOME/marker-then")"
+}
+# The yes was to Ombi being installed for its route and then turned off. The route is there by the
+# time Ombi is reached: turning it off alone is less than was accepted, so the action goes on.
+test_proxy_goes_on_when_the_route_is_there_by_the_time_ombi_is_reached() {
+    p_running_ours standalone; p_ombi_on; p_terminal
+    eval "p_real_precheck() $(declare -f _settings_precheck | tail -n +2)"
+    _settings_precheck() { p_route; p_real_precheck "$@"; }
+    _action_proxy < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_contains "$(cat "$HOME/out")" "Accept that Ombi will be installed and then disabled, and proceed? [y/N]: "
+    t_not_called '^sudo box install'; t_called '^sudo box disable ombi'
+    t_eq "PROXY_PORT=5054" "$(p_proxy_unit PROXY_PORT)"; t_contains "$(cat "$HOME/out")" "Ready:"
+}
+
+# --- The proxy is given time to listen ---------------------------------------------
+
+# The proxy has only just been started when it is checked. On a run that changes nothing Seerr is
+# not restarted, so nothing else gives the proxy time: unwaited for, a healthy setup would be undone.
+test_proxy_waits_for_the_proxy_to_listen_before_it_is_checked() {
+    p_running_ours proxy
+    # After each start of the proxy the first two connections to it are refused
+    systemctl() { [[ "$*" != "--user restart seerr-proxy" ]] || echo 2 > "$HOME/refuse"; t_systemctl "$@"; }
+    curl() {
+        local left=0
+        [[ ! -f "$HOME/refuse" || "$*" != *"127.0.0.1:5054$OMBI_BASE_PATH/"* ]] || left="$(< "$HOME/refuse")"
+        if ((left > 0)); then
+            echo $((left - 1)) > "$HOME/refuse"; _t_record "refused $*"
+            return 7
+        fi
+        p_proxy_rule; _t_curl "$@"
+    }
+    _action_proxy > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_contains "$(cat "$HOME/out")" "Ready:"; t_eq "" "$(grep -E 'Undoing|undone' "$HOME/out" || true)"
+    # It answered on the third try, and was waited for no longer
+    t_eq 2 "$(p_count '^refused ')"; t_eq 2 "$(p_count '^sleep 1$')"
+    t_eq "active active" "$(systemctl --user is-active seerr) $(systemctl --user is-active seerr-proxy)"
+}
+
+# The seconds a wait took, by the clock the script reads. That clock counts whole seconds, so up to
+# one more has passed than it shows: 14 on it is the most that is 15 at the latest.  $1 = SECONDS before
+p_waited_15_seconds_at_most() {
+    ((SECONDS - $1 <= 14)) || _t_die "the wait took $((SECONDS - $1)) seconds by the clock, which can be one more"
+}
+# The wait decides nothing: 15 seconds after it began at the latest, the checks do
+test_wait_for_the_proxy_ends_after_15_seconds_whatever_the_outcome() {
+    fx_ours proxy; fake_unit seerr-proxy.service active enabled 4300 0
+    local began="$SECONDS"
+    _action_wait_for_proxy 5054; t_eq 0 "$?"
+    p_waited_15_seconds_at_most "$began"
+    t_eq 14 "$(p_count '^sleep 1$')"; t_eq 14 "$(p_count "^curl .*http://127.0.0.1:5054$OMBI_BASE_PATH/api/v1/status")"
+    # A port that accepts the connection and says nothing costs each try the whole time curl was
+    # given. The time is counted, not the tries: the last try is given only what is left.
+    : > "$HOME/.fake/calls"
+    curl() {
+        local arg given=0 before=""
+        for arg in "$@"; do [[ "$before" != "--max-time" ]] || given="$arg"; before="$arg"; done
+        _t_record "curl $*"; _t_pass "$given"
+        return 28
+    }
+    began="$SECONDS"
+    _action_wait_for_proxy 5054; t_eq 0 "$?"
+    p_waited_15_seconds_at_most "$began"
+    t_eq 4 "$(p_count '^curl ')"; t_eq 3 "$(p_count '^curl .*--max-time 3 ')"; t_eq 1 "$(p_count '^curl .*--max-time 2 ')"
+    t_eq "curl" "$(grep -E '^(curl|sleep) ' "$HOME/.fake/calls" | tail -n 1 | cut -d' ' -f1)"   # no sleep follows it
+    # Any answer shows that the proxy listens, also one that says Seerr is not up yet
+    : > "$HOME/.fake/calls"; _t_fakes
+    fake_http "127.0.0.1:5054$OMBI_BASE_PATH/api/v1/status" 502 'Bad Gateway'
+    _action_wait_for_proxy 5054; t_eq 0 "$?"
+    t_eq 1 "$(p_count '^curl ')"; t_not_called '^sleep'
+    # A proxy that is not running will not start to listen, and without a port there is nothing to ask
+    : > "$HOME/.fake/calls"; rm -rf "$HOME/.fake/http"; mkdir -p "$HOME/.fake/http"
+    fake_unit seerr-proxy.service failed enabled
+    _action_wait_for_proxy 5054; t_eq 0 "$?"; t_eq 1 "$(p_count '^curl ')"; t_not_called '^sleep'
+    : > "$HOME/.fake/calls"
+    _action_wait_for_proxy ""; t_eq 0 "$?"; t_not_called '^(curl|sleep)'
+}
+# The time that has passed is not the only end. A clock that stands still, or is set back while the
+# proxy is waited for, would leave none: so the tries are counted as well, and 30 are the most.
+test_wait_for_the_proxy_ends_also_when_the_clock_stands_still() {
+    fx_ours proxy; fake_unit seerr-proxy.service active enabled 4300 0
+    sleep() { :; }                                                 # takes no time
+    curl() {
+        _t_record "curl $*"
+        (($(p_count '^curl ') <= 30)) || _t_die "the wait went on after 30 tries, with nothing to end it"
+        return 7
+    }
+    local began="$SECONDS"
+    _action_wait_for_proxy 5054; t_eq 0 "$?"
+    t_eq 30 "$(p_count '^curl ')"; t_eq "$began" "$SECONDS"
 }
 
 test_proxy_makes_the_route_when_the_host_has_none() {
@@ -285,9 +510,13 @@ test_proxy_is_undone_when_ombi_does_not_turn_off() {
     p_running_ours standalone; p_route; p_ombi_on; p_terminal
     sudo() { _t_record "sudo $*"; }                          # box says yes and does nothing
     local s e; s="$(p_sum "$(p_settings)")"; e="$(p_sum "$HOME/seerr/env.conf")"
-    ( _action_proxy < <(printf 'y\n\nn\n') ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    # Yes to Ombi, and no to turning it on again
+    ( _action_proxy < <(printf 'y\nn\n') ) > "$HOME/out" 2>&1; t_eq 1 "$?"
     local out; out="$(cat "$HOME/out")"
     t_contains "$out" "Ombi is still enabled or running"; t_contains "$out" "The change was undone"
+    t_not_called '^sudo box (enable|start) ombi'
+    # The route was there before, so nothing is said about one that was made
+    [[ "$out" != *"route this action created"* ]] || _t_die "a route that was there before was said to be new"
     t_eq "$s" "$(p_sum "$(p_settings)")"; t_eq "$e" "$(p_sum "$HOME/seerr/env.conf")"
     t_nofile "$HOME/.config/systemd/user/seerr-proxy.service"; t_nofile "$HOME/seerr/proxy.mjs"
     t_eq "active" "$(systemctl --user is-active seerr)"; t_eq "" "$(grep Ready "$HOME/out" || true)"
@@ -317,7 +546,7 @@ test_proxy_with_a_seerr_that_cannot_be_started_is_undone() {
 }
 
 test_proxy_never_gives_seerr_the_port_it_listens_on_itself() {
-    p_running_ours standalone; p_route; sed -i 's/^PORT=.*/PORT=5054/' "$HOME/seerr/env.conf"
+    p_running_ours standalone; p_route; sed -i 's/^PORT=.*/PORT=5054/' "$HOME/seerr/env.conf"; p_seerr_answers 15000
     _port() { [[ "$3" == "5054" ]] || _t_die "the proxy's port was not excluded"; echo 15000; }
     _action_proxy > "$HOME/out" 2>&1; t_eq 0 "$?"
     t_eq "15000" "$(_env_conf_get PORT)"; t_eq "TARGET_PORT=15000" "$(p_proxy_unit TARGET_PORT)"; t_eq "1" "$(p_ledger SEERR_PORT=15000)"
@@ -337,6 +566,186 @@ test_proxy_needs_a_build() {
     ( _action_proxy ) > "$HOME/out" 2>&1; t_eq 1 "$?"
     t_contains "$(cat "$HOME/out")" "Install Seerr first."; p_nothing_changed
     t_nofile "$HOME/seerr/env.conf"; t_nofile "$HOME/.config/systemd/user/seerr-proxy.service"
+}
+
+test_proxy_needs_node_before_anything_is_changed() {
+    p_running_ours standalone; p_route; p_ombi_on; p_terminal
+    _installed_node_bin() { return 1; }
+    ( trap _cleanup EXIT; _action_proxy < <(printf 'y\n') ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "Node.js was not found"; t_contains "$(cat "$HOME/out")" "Nothing was changed"
+    t_eq "" "$(grep 'Accept that Ombi' "$HOME/out" || true)"; p_nothing_changed
+}
+
+# --- A killed run that had turned Ombi off --------------------------------------
+
+# A run that is killed cannot say afterwards that it turned Ombi off, so the marker says it first
+test_proxy_records_ombi_in_the_marker_before_ombi_is_touched() {
+    p_running_ours standalone; p_route; p_ombi_on; p_terminal
+    # The marker as it is when the first command reaches Ombi
+    sudo() { [[ "${1:-}" != "box" || -e "$HOME/marker-then" ]] || cp "$MARKER_FILE" "$HOME/marker-then"; _t_sudo "$@"; }
+    _action_proxy < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_eq "box stop ombi" "$(grep -m1 '^sudo box' "$HOME/.fake/calls" | cut -d' ' -f2-)"
+    t_eq "OMBI_OFF=enable start" "$(grep '^OMBI_OFF=' "$HOME/marker-then")"
+    t_eq "PHASE=changing" "$(grep '^PHASE=' "$HOME/marker-then")"; t_nofile "$MARKER_FILE"
+}
+
+test_proxy_records_no_ombi_in_the_marker_when_ombi_is_left_alone() {
+    p_running_ours standalone; p_route
+    # The marker as it is when the proxy's files are written
+    eval "p_real_proxy_write() $(declare -f _proxy_write | tail -n +2)"
+    _proxy_write() { cp "$MARKER_FILE" "$HOME/marker-then"; p_real_proxy_write "$@"; }
+    _action_proxy > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_eq "OMBI_OFF=" "$(grep '^OMBI_OFF=' "$HOME/marker-then")"; t_not_called '^sudo box'
+}
+
+# What turns Ombi on again is also on record beside the marker, for a run that ends without one
+test_proxy_records_what_turns_ombi_on_again_before_ombi_is_touched() {
+    p_running_ours standalone; p_route; p_ombi_on; p_terminal
+    sudo() { [[ "${1:-}" != "box" || -e "$HOME/record-then" ]] || cp "$OMBI_OFF_FILE" "$HOME/record-then"; _t_sudo "$@"; }
+    _action_proxy < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_eq "box stop ombi" "$(grep -m1 '^sudo box' "$HOME/.fake/calls" | cut -d' ' -f2-)"
+    t_eq "enable start" "$(cat "$HOME/record-then")"
+    # Seerr is behind the proxy now, where Ombi is meant to be off
+    t_contains "$(cat "$HOME/out")" "Ready:"; t_nofile "$OMBI_OFF_FILE"
+}
+
+# Seerr works behind the proxy, so Ombi is meant to be off: a record that an earlier run left says
+# nothing, and goes
+test_a_record_of_ombi_turned_off_says_nothing_behind_a_proxy_that_works() {
+    p_running_ours proxy; mkdir -p "$BACKUP_ROOT"; echo "enable start" > "$OMBI_OFF_FILE"
+    _txn_prepare proxy 1 > "$HOME/out" 2>&1
+    t_eq "1 1" "$DET_MODE $TXN_BASELINE_OK"
+    t_eq "" "$(grep -E 'Ombi|sudo box' "$HOME/out" || true)"; t_nofile "$OMBI_OFF_FILE"
+}
+test_a_record_of_ombi_turned_off_is_said_behind_a_proxy_that_does_not_work() {
+    p_running_ours proxy; fake_unit seerr-proxy.service failed enabled
+    mkdir -p "$BACKUP_ROOT"; echo "enable start" > "$OMBI_OFF_FILE"
+    _txn_prepare proxy 1 > "$HOME/out" 2>&1
+    t_eq "1 0" "$DET_MODE $TXN_BASELINE_OK"
+    t_contains "$(cat "$HOME/out")" "An earlier run turned Ombi off and ended before it could say so, and it is still off"
+    t_contains "$(cat "$HOME/out")" "sudo box enable ombi"; t_contains "$(cat "$HOME/out")" "sudo box start ombi"
+    t_not_called '^sudo box (enable|start) ombi'; t_nofile "$OMBI_OFF_FILE"
+}
+
+test_the_run_after_a_proxy_setup_killed_with_ombi_off_says_so() {
+    p_running_ours standalone; p_route; p_ombi_on; p_terminal
+    local e; e="$(p_sum "$HOME/seerr/env.conf")"
+    # Killed once Ombi is off: nothing of that run cleans up
+    ( sudo() { _t_sudo "$@"; [[ "$*" != "box disable ombi" ]] || exit 137; }; _action_proxy < <(printf 'y\n') ) > /dev/null 2>&1
+    t_eq 137 "$?"; t_file "$MARKER_FILE"; t_eq "enable start" "$(_marker_get OMBI_OFF)"
+    _ombi_state; t_eq "0 0" "$OMBI_ENABLED $OMBI_ACTIVE"
+    _txn_prepare proxy 1 > "$HOME/out" 2>&1
+    local out; out="$(cat "$HOME/out")"
+    t_contains "$out" "An earlier run turned Ombi off, and it is still off"
+    t_contains "$out" "sudo box enable ombi"; t_contains "$out" "sudo box start ombi"
+    t_not_called '^sudo box (enable|start) ombi'           # said, not done
+    t_nofile "$MARKER_FILE"; t_eq "active" "$(systemctl --user is-active seerr)"; t_eq "$e" "$(p_sum "$HOME/seerr/env.conf")"
+}
+
+# --- A step that fails undoes the change ----------------------------------------
+
+test_proxy_carry_over_that_fails_is_undone() {
+    p_running_base; local before; before="$(p_tree)"
+    _adopt_place_data() { echo HALF > "$CONFIG_DIR/settings.json"; return 1; }
+    ( _action_proxy ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "Undoing the change: The data in $HOME/seerr/config could not be carried over"
+    p_base_is_as_before "$before"; t_not_called '^systemctl --user (enable|restart) seerr-proxy'
+}
+
+test_proxy_settings_that_cannot_be_written_undo_the_change() {
+    p_running_base; local before; before="$(p_tree)"
+    _settings_write() { return 1; }
+    ( _action_proxy ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "Undoing the change: settings.json could not be brought up to date"
+    p_base_is_as_before "$before"; t_not_called '^systemctl --user (enable|restart) seerr-proxy'
+}
+
+test_proxy_files_that_cannot_be_written_undo_the_change() {
+    p_running_base; local before; before="$(p_tree)"
+    _write_proxy_script() { return 1; }
+    ( _action_proxy ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "Undoing the change: The subpath proxy could not be set up"
+    p_base_is_as_before "$before"; t_not_called '^systemctl --user (enable|restart) seerr-proxy'
+}
+
+# The ledger that is there already says "behind the proxy" on the same port, so reading it back
+# proves nothing: only the status of the write does
+test_proxy_ledger_that_cannot_be_written_undoes_the_change() {
+    p_running_ours proxy
+    local l; l="$(p_sum "$HOME/.config/seerr/install.conf")"
+    _save_ledger() { return 1; }
+    ( _action_proxy ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "Undoing the change: Could not write $HOME/.config/seerr/install.conf"
+    t_contains "$(cat "$HOME/out")" "The change was undone"; t_eq "" "$(grep Ready "$HOME/out" || true)"
+    t_eq "false" "$(jq -r '.network.trustProxy' "$(p_settings)")"; t_eq "$l" "$(p_sum "$HOME/.config/seerr/install.conf")"
+    t_eq "active active" "$(systemctl --user is-active seerr) $(systemctl --user is-active seerr-proxy)"
+    t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+}
+
+# A write that reports success and leaves the old ledger is caught by reading it back
+test_proxy_ledger_that_does_not_say_what_was_written_undoes_the_change() {
+    p_running_ours standalone; p_route
+    local s e; s="$(p_sum "$(p_settings)")"; e="$(p_sum "$HOME/seerr/env.conf")"
+    _save_ledger() { return 0; }
+    ( _action_proxy ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "Undoing the change: Could not record the proxy setup in $HOME/.config/seerr/install.conf"
+    t_contains "$(cat "$HOME/out")" "The change was undone"; t_eq "" "$(grep Ready "$HOME/out" || true)"
+    t_eq "$s" "$(p_sum "$(p_settings)")"; t_eq "$e" "$(p_sum "$HOME/seerr/env.conf")"
+    t_nofile "$HOME/.config/systemd/user/seerr-proxy.service"; t_nofile "$HOME/seerr/proxy.mjs"
+    t_eq "active" "$(systemctl --user is-active seerr)"; t_not_called '^systemctl --user (enable|restart) seerr-proxy'
+    t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+}
+
+# --- A route that this action has the host make -----------------------------------
+
+# The port of a new route is checked like any other, before anything is written for it
+test_proxy_refuses_a_new_route_whose_port_cannot_be_used() {
+    p_running_ours standalone; p_terminal
+    local s e; s="$(p_sum "$(p_settings)")"; e="$(p_sum "$HOME/seerr/env.conf")"
+    sudo() { [[ "$*" != "box install ombi" ]] || { mkdir -p "$HOME/.install"; echo 'OMBIPORT=80' > "$HOME/.install/.ombi.lock"; p_ombi_on; }; _t_sudo "$@"; }
+    ( _action_proxy < <(printf 'y\n') ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    local out; out="$(cat "$HOME/out")"
+    t_contains "$out" "names port 80"; t_contains "$out" "The change was undone"; t_eq "" "$(grep Ready "$HOME/out" || true)"
+    t_contains "$out" "The route has to be made again: remove Ombi and install it again in your host's panel, or ask your host's support."
+    t_eq "$s" "$(p_sum "$(p_settings)")"; t_eq "$e" "$(p_sum "$HOME/seerr/env.conf")"
+    t_nofile "$HOME/.config/systemd/user/seerr-proxy.service"; t_nofile "$HOME/seerr/proxy.mjs"
+    t_not_called '^systemctl --user (enable|restart) seerr-proxy'
+    t_eq "active" "$(systemctl --user is-active seerr)"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+}
+
+# A new route that names no port leaves nothing to write the proxy for. The change is undone, and
+# what is said is what helps: the next run finds the route and asks for the port.
+test_proxy_says_what_to_do_about_a_new_route_that_names_no_port() {
+    p_running_ours standalone; p_terminal
+    local s e; s="$(p_sum "$(p_settings)")"; e="$(p_sum "$HOME/seerr/env.conf")"
+    sudo() { [[ "$*" != "box install ombi" ]] || { p_route_without_a_port; p_ombi_on; }; _t_sudo "$@"; }
+    ( _action_proxy < <(printf 'y\n') ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    local out; out="$(cat "$HOME/out")"
+    t_contains "$out" "$HOME/.install/.ombi.lock) names no port"
+    t_contains "$out" 'Run "Configure Subpath Proxy" again at a terminal: it then asks for the port.'
+    [[ "$out" != *"names port none"* && "$out" != *"ordinary user"* ]] || _t_die "a missing port was called one that cannot be used"
+    t_contains "$out" "The change was undone"; t_eq 1 "$(grep -c 'The Ombi route this action created' "$HOME/out")"
+    t_eq "$s" "$(p_sum "$(p_settings)")"; t_eq "$e" "$(p_sum "$HOME/seerr/env.conf")"
+    t_nofile "$HOME/.config/systemd/user/seerr-proxy.service"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+    # And so it does
+    _action_proxy < <(printf '5099\n') > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_contains "$(cat "$HOME/out")" "Ombi proxy port (e.g. 5054): "; t_eq "PROXY_PORT=5099" "$(p_proxy_unit PROXY_PORT)"
+}
+
+# Undoing the change does not undo what the host did: the route stays, and so does Ombi
+test_proxy_undone_after_it_made_the_route_says_what_was_left() {
+    p_running_ours standalone; p_terminal
+    sudo() { [[ "$*" != "box install ombi" ]] || { p_route; p_ombi_on; }; _t_sudo "$@"; }
+    fake_http "127.0.0.1:5054$OMBI_BASE_PATH/api/v1/status" 502 'Bad Gateway'
+    ( _action_proxy < <(printf 'y\n') ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    local out; out="$(cat "$HOME/out")"
+    t_contains "$out" "these checks failed after the change: proxy_answers"; t_contains "$out" "The change was undone"
+    t_eq 1 "$(grep -c 'The Ombi route this action created' "$HOME/out")"
+    t_contains "$out" "was left in place, and Ombi is installed and disabled."
+    t_file "$HOME/.install/.ombi.lock"; _ombi_state; t_eq "0 0" "$OMBI_ENABLED $OMBI_ACTIVE"
+    # Ombi was not on before, so nothing offers to turn it on
+    t_eq "" "$(grep -E 'Ombi was on before|sudo box (enable|start) ombi' "$HOME/out" || true)"
+    t_nofile "$HOME/.config/systemd/user/seerr-proxy.service"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
 }
 
 # --- Auto-Configure Apps -------------------------------------------------------
@@ -407,7 +816,146 @@ test_auto_config_on_a_base_install_edits_the_right_file() {
     t_eq "full" "$(_manifest_get "$(_backup_list | head -n1)" KIND)"
     t_eq "active" "$(systemctl --user is-active seerr)"; t_file "$HOME/seerr/dist/index.js"; t_not_called '^(pnpm|npm|nvm) '
     t_nofile "$HOME/.config/systemd/user/seerr-proxy.service"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+    # The carry-over wrote seerr.service anew, so systemd reads it before Seerr is started from it
+    local reload start
+    reload="$(grep -nE -m1 '^systemctl --user daemon-reload$' "$HOME/.fake/calls" | cut -d: -f1)"
+    start="$(grep -nE '^systemctl --user start seerr$' "$HOME/.fake/calls" | tail -n 1 | cut -d: -f1)"
+    if [[ -z "$reload" || -z "$start" ]] || ((reload >= start)); then
+        _t_die "expected daemon-reload ($reload) before the start of Seerr ($start)"
+    fi
     _detect; t_eq "home 0" "$DET_DATA_KIND $DET_LEGACY_HAS_DATA"
+}
+
+# An install of this script behind the proxy, over which the original script was run since: the
+# record still says "behind the proxy", while the Seerr in use keeps its data in the app folder and
+# listens on every interface, at its own address
+p_original_script_over_a_proxy_install() {
+    fx_base_after_proxy; printf 'PORT=2725\n' > "$HOME/seerr/env.conf"
+    printf '%s\n' USE_OMBI_PROXY=1 AUTO_CONFIG_APPS=1 SEERR_PORT=12345 SEERR_HOST=127.0.0.1 PROXY_PORT=5054 \
+        "BASE_PATH=$OMBI_BASE_PATH" > "$HOME/.config/seerr/install.conf"
+    fake_unit seerr.service active enabled 4242 0; fake_proc_env 4242 PORT=2725
+    p_route; p_answers 2725
+}
+# Every file of both data folders, with its checksum
+p_data_tree() {
+    (cd "$HOME" && find seerr/config .config/seerr -type f | sort | xargs cksum)
+}
+
+# Linking the apps never changes how Seerr is reached. Carried over "behind the proxy", this Seerr
+# would listen on 127.0.0.1 alone, behind a proxy that is not there: so nothing is carried over, and
+# the two actions that take the choice of the user are named.
+test_auto_config_refuses_data_in_the_app_folder_of_an_install_recorded_as_behind_the_proxy() {
+    p_original_script_over_a_proxy_install; p_radarr
+    _detect; t_eq "legacy 1" "$DET_DATA_KIND $DET_MODE"
+    local before data; before="$(p_tree)"; data="$(p_data_tree)"
+    ( trap _cleanup EXIT; _action_auto_config ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" 'run "Configure Subpath Proxy" to serve this Seerr at '"$OMBI_BASE_PATH"
+    t_contains "$(cat "$HOME/out")" 'run "Reinstall / Update" to keep it at its own address'
+    t_contains "$(cat "$HOME/out")" '"Use Ombi Subpath Proxy"'; t_contains "$(cat "$HOME/out")" "Nothing was changed"
+    # env.conf, the unit and both data folders are as they were, and Seerr was never stopped
+    t_eq "$before" "$(p_tree)"; t_eq "$data" "$(p_data_tree)"; p_nothing_changed
+    t_eq "PORT=2725" "$(cat "$HOME/seerr/env.conf")"; t_eq "active" "$(systemctl --user is-active seerr)"
+    t_nofile "$HOME/.config/systemd/user/seerr-proxy.service"
+    [[ "$(cat "$HOME/out")" != *"Radarr: added"* ]] || _t_die "an app was linked"
+    # A proxy unit left behind is such a record too
+    rm "$HOME/.config/seerr/install.conf"; : > "$HOME/.config/systemd/user/seerr-proxy.service"; : > "$HOME/.fake/calls"
+    before="$(p_tree)"; data="$(p_data_tree)"
+    ( trap _cleanup EXIT; _action_auto_config ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" 'run "Configure Subpath Proxy"'
+    t_eq "$before" "$(p_tree)"; t_eq "$data" "$(p_data_tree)"; p_nothing_changed
+}
+
+# The same install with a record that says standalone is carried over, and stays at its address
+test_auto_config_carries_over_an_original_install_recorded_as_standalone() {
+    p_original_script_over_a_proxy_install; p_radarr
+    sed -i 's/^USE_OMBI_PROXY=1$/USE_OMBI_PROXY=0/' "$HOME/.config/seerr/install.conf"
+    _action_auto_config > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_eq "KEY1" "$(jq -r '.radarr[0].apiKey' "$(p_settings)")"; t_eq "fx_base_after_proxy" "$(cat "$HOME/.config/seerr/db/db.sqlite3")"
+    t_eq "2725" "$(_env_conf_get PORT)"; t_eq "1" "$(_env_conf_get HOST > /dev/null; echo $?)"
+    t_eq "false" "$(jq -r '.network.trustProxy' "$(p_settings)")"
+    t_eq "1" "$(p_ledger USE_OMBI_PROXY=0)"; t_eq "1" "$(p_ledger LISTEN_ALL=1)"
+    t_eq "active" "$(systemctl --user is-active seerr)"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+}
+
+test_auto_config_carry_over_that_fails_is_undone() {
+    p_running_base; p_radarr; local before; before="$(p_tree)"
+    _adopt_place_data() { echo HALF > "$CONFIG_DIR/settings.json"; return 1; }
+    ( _action_auto_config ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "Undoing the change: The data in $HOME/seerr/config could not be carried over"
+    p_base_is_as_before "$before"
+}
+
+test_auto_config_settings_that_cannot_be_written_undo_the_change() {
+    p_running_base; p_radarr; local before; before="$(p_tree)"
+    _settings_write() { return 1; }
+    ( _action_auto_config ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "Undoing the change: settings.json could not be brought up to date"
+    p_base_is_as_before "$before"; t_eq "[]" "$(jq -c '.radarr' "$HOME/seerr/config/settings.json")"
+}
+
+# A ledger an earlier install left is there already, so that the file exists proves nothing: only the
+# status of the write does
+test_auto_config_ledger_that_cannot_be_written_undoes_the_change() {
+    p_running_base; p_radarr
+    printf '%s\n' USE_OMBI_PROXY=0 SEERR_PORT=2725 > "$HOME/.config/seerr/install.conf"
+    local before l; before="$(p_tree)"; l="$(p_sum "$HOME/.config/seerr/install.conf")"
+    _save_ledger() { return 1; }
+    ( _action_auto_config ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "Undoing the change: Could not write $HOME/.config/seerr/install.conf"
+    t_contains "$(cat "$HOME/out")" "The change was undone"
+    t_eq "$before" "$(p_tree)"; t_eq "$l" "$(p_sum "$HOME/.config/seerr/install.conf")"
+    t_eq "fx_base" "$(cat "$HOME/seerr/config/db/db.sqlite3")"; t_nofile "$(p_settings)"
+    t_eq "active" "$(systemctl --user is-active seerr)"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+}
+
+test_auto_config_is_undone_when_systemd_cannot_read_the_new_unit() {
+    p_running_base; p_radarr; local before; before="$(p_tree)"
+    systemctl() { [[ "$*" != "--user daemon-reload" ]] || return 1; t_systemctl "$@"; }
+    ( _action_auto_config ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "Undoing the change: systemctl --user daemon-reload failed"
+    p_base_is_as_before "$before"
+}
+
+# A recovery on the way can change the mode: the checks that decide are those of the mode it left
+test_auto_config_checks_the_mode_a_recovery_left() {
+    p_running_ours standalone; p_route; p_radarr
+    # A proxy setup that was killed at its end: the files say "behind the proxy" until the next run
+    # puts the backup back
+    ( systemctl() { [[ "$*" != "--user restart seerr-proxy" ]] || exit 137; t_systemctl "$@"; }; _action_proxy ) > /dev/null 2>&1
+    t_eq 137 "$?"; t_file "$MARKER_FILE"; _detect; t_eq 1 "$DET_MODE"
+    ( _action_auto_config ) > "$HOME/out" 2>&1; t_eq 0 "$?" "$(grep -E 'Undoing the change' "$HOME/out" || true)"
+    t_contains "$(cat "$HOME/out")" "restoring the backup"; t_contains "$(cat "$HOME/out")" "Radarr: added"
+    _detect; t_eq 0 "$DET_MODE"; t_eq "KEY1" "$(jq -r '.radarr[0].apiKey' "$(p_settings)")"
+    t_eq "false" "$(jq -r '.network.trustProxy' "$(p_settings)")"; t_nofile "$HOME/.config/systemd/user/seerr-proxy.service"
+    t_eq "active" "$(systemctl --user is-active seerr)"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+}
+
+test_auto_config_stops_before_any_change_when_the_new_settings_cannot_be_worked_out() {
+    p_running_ours standalone; p_radarr
+    local before; before="$(p_sum "$(p_settings)")"
+    _auto_config_compute() { return 1; }
+    ( trap _cleanup EXIT; _action_auto_config ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "The new settings could not be worked out from $HOME/.config/seerr/settings.json. Nothing was changed."
+    t_eq "$before" "$(p_sum "$(p_settings)")"; p_nothing_changed
+}
+
+# The working copy of the dry run holds the API keys of settings.json
+test_auto_config_interrupted_in_its_dry_run_leaves_no_working_copy() {
+    p_running_ours standalone; p_radarr
+    local before; before="$(p_sum "$(p_settings)")"
+    (
+        trap _cleanup EXIT; trap 'exit 143' TERM
+        _auto_config_compute() {
+            cp "$3" "$4"; _t_record "dry run on ${4##*/}"
+            kill -TERM "$BASHPID"
+            _t_record "went on after the signal"
+        }
+        _action_auto_config
+    ) > "$HOME/out" 2>&1; t_eq 143 "$?"
+    t_called '^dry run on \.seerr-work\.settings\.'; t_not_called '^went on'
+    t_eq "$before" "$(p_sum "$(p_settings)")"; p_nothing_changed
+    # Its name is the one the script gives all its working files, which is written in one place
+    t_eq 1 "$(grep -c '\.seerr-work\.' "$T_ROOT/seerr.sh")"
 }
 
 test_auto_config_failure_restores_settings() {
@@ -436,7 +984,7 @@ test_auto_config_that_leaves_seerr_down_is_undone() {
 
 # A Seerr that was down reads the new settings only when it starts, so it is started for them
 test_auto_config_starts_a_seerr_that_was_down_for_new_settings() {
-    fx_ours standalone; fake_unit seerr.service inactive enabled; p_answers; p_radarr
+    fx_ours standalone; fake_unit seerr.service inactive enabled; p_answers 12345; p_radarr
     _action_auto_config > "$HOME/out" 2>&1; t_eq 0 "$?"
     t_eq "KEY1" "$(jq -r '.radarr[0].apiKey' "$(p_settings)")"; t_eq "active" "$(systemctl --user is-active seerr)"
     t_not_called '^systemctl --user stop seerr$'; t_eq 1 "$(p_count '^systemctl --user start seerr$')"

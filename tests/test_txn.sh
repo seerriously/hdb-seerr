@@ -1,46 +1,48 @@
 #!/bin/bash
 # The safe-change flow: the run lock, the in-progress marker and the wait for Seerr to start.
 
-# A process table of one: every pid is alive and runs the command line in $1
+# A process table of one: every pid is alive, and pid 4321 started at the time in $1 (clock ticks
+# since boot). A lock that holds "4321 500" is then held by a running copy when $1 is 500. When it is
+# anything else, the run that wrote the lock is gone and its pid belongs to another program by now.
 # shellcheck disable=SC2329 # the fakes are called by seerr.sh
 _fake_process() {
-    T_ARGS="$1"
     kill() { [[ "$1" == "-0" ]]; }
-    ps() { printf '%s\n' "$T_ARGS"; }
+    fake_proc_stat 4321 "$1"
 }
 
 test_lock_refuses_a_second_copy() {
-    _fake_process "bash ./seerr.sh"
-    mkdir -p "$BACKUP_ROOT"; echo 4321 > "$LOCK_FILE"
+    _fake_process 500
+    mkdir -p "$BACKUP_ROOT"; echo "4321 500" > "$LOCK_FILE"
     _lock_acquire > /dev/null; t_eq 1 "$?"; t_eq 0 "$LOCK_HELD"
 }
 
 test_lock_holding_our_own_pid_is_ours() {
-    _fake_process "bash ./seerr.sh"
-    mkdir -p "$BACKUP_ROOT"; echo "$$" > "$LOCK_FILE"
+    _fake_process 500
+    mkdir -p "$BACKUP_ROOT"; _lock_own > "$LOCK_FILE"
     LOCK_HELD=0
-    _lock_acquire; t_eq 0 "$?"; t_eq 1 "$LOCK_HELD"; t_eq "$$" "$(cat "$LOCK_FILE")"
+    _lock_acquire; t_eq 0 "$?"; t_eq 1 "$LOCK_HELD"; t_eq "$$ 1000" "$(cat "$LOCK_FILE")"
 }
 
-# The lock appears with the pid already in it: it is linked into place, never created empty
+# The lock appears with the pid and its start time already in it: it is linked into place, never
+# created empty
 test_lock_appears_with_its_pid_and_leaves_no_temporary_file() {
     # shellcheck disable=SC2329 # a fake, called by seerr.sh
-    ln() { _t_record "ln"; t_eq "$$" "$(cat "${*: -2:1}")" "the file linked into place"; command ln "$@"; }
-    _lock_acquire; t_eq 0 "$?"; t_eq "$$" "$(cat "$LOCK_FILE")"; t_called '^ln$'
+    ln() { _t_record "ln"; t_eq "$$ 1000" "$(cat "${*: -2:1}")" "the file linked into place"; command ln "$@"; }
+    _lock_acquire; t_eq 0 "$?"; t_eq "$$ 1000" "$(cat "$LOCK_FILE")"; t_called '^ln$'
     t_eq ".lock" "$(ls -A "$BACKUP_ROOT")"
 }
 
 test_stale_lock_is_not_taken_over_while_another_copy_takes_it() {
-    _fake_process "vim notes.txt"
-    mkdir -p "$BACKUP_ROOT" "$LOCK_FILE.takeover"; echo 4321 > "$LOCK_FILE"
-    _lock_acquire > /dev/null; t_eq 1 "$?"; t_eq 0 "$LOCK_HELD"; t_eq 4321 "$(cat "$LOCK_FILE")"
+    _fake_process 900
+    mkdir -p "$BACKUP_ROOT" "$LOCK_FILE.takeover"; echo "4321 500" > "$LOCK_FILE"
+    _lock_acquire > /dev/null; t_eq 1 "$?"; t_eq 0 "$LOCK_HELD"; t_eq "4321 500" "$(cat "$LOCK_FILE")"
 }
 
 test_takeover_left_behind_long_ago_is_removed() {
-    _fake_process "vim notes.txt"
-    mkdir -p "$BACKUP_ROOT" "$LOCK_FILE.takeover"; echo 4321 > "$LOCK_FILE"
+    _fake_process 900
+    mkdir -p "$BACKUP_ROOT" "$LOCK_FILE.takeover"; echo "4321 500" > "$LOCK_FILE"
     touch -d '2 minutes ago' "$LOCK_FILE.takeover"
-    _lock_acquire; t_eq 0 "$?"; t_eq "$$" "$(cat "$LOCK_FILE")"
+    _lock_acquire; t_eq 0 "$?"; t_eq "$$ 1000" "$(cat "$LOCK_FILE")"
     t_nofile "$LOCK_FILE.takeover"
 }
 
@@ -48,7 +50,7 @@ test_takeover_left_behind_long_ago_is_removed() {
 test_takeover_reads_the_lock_again() {
     mkdir -p "$BACKUP_ROOT"; echo 4321 > "$LOCK_FILE"
     # shellcheck disable=SC2329 # a fake, called by seerr.sh
-    _pid_is_this_script() { [[ "$1" == "5555" ]]; }
+    _lock_holder_runs() { [[ "$1" == "5555" ]]; }
     # shellcheck disable=SC2329 # a fake, called by seerr.sh
     mkdir() {
         [[ "${*: -1}" != *.takeover ]] || echo 5555 > "$LOCK_FILE"
@@ -60,48 +62,103 @@ test_takeover_reads_the_lock_again() {
 }
 
 test_stale_lock_is_taken_over() {                         # Review Focus 4
-    mkdir -p "$BACKUP_ROOT"; echo 1 > "$LOCK_FILE"         # pid 1 is alive but is not this script
-    _lock_acquire; t_eq 0 "$?"; t_eq "$$" "$(cat "$LOCK_FILE")"
+    mkdir -p "$BACKUP_ROOT"; echo "1 1" > "$LOCK_FILE"     # pid 1 is alive but did not write this lock
+    _lock_acquire; t_eq 0 "$?"; t_eq "$$ 1000" "$(cat "$LOCK_FILE")"
 }
 
 test_lock_of_a_pid_now_used_by_another_program_is_stale() { # Review Focus 4
-    _fake_process "/usr/bin/sleep 100"
-    mkdir -p "$BACKUP_ROOT"; echo 4321 > "$LOCK_FILE"
-    _lock_acquire; t_eq 0 "$?"; t_eq "$$" "$(cat "$LOCK_FILE")"
+    _fake_process 900
+    mkdir -p "$BACKUP_ROOT"; echo "4321 500" > "$LOCK_FILE"
+    _lock_acquire; t_eq 0 "$?"; t_eq "$$ 1000" "$(cat "$LOCK_FILE")"
 }
 
 test_lock_of_a_running_copy_is_kept() {
-    _fake_process "bash ./seerr.sh"
-    mkdir -p "$BACKUP_ROOT"; echo 4321 > "$LOCK_FILE"
-    _lock_acquire; t_eq 1 "$?"; t_eq 4321 "$(cat "$LOCK_FILE")"
+    _fake_process 500
+    mkdir -p "$BACKUP_ROOT"; echo "4321 500" > "$LOCK_FILE"
+    _lock_acquire; t_eq 1 "$?"; t_eq "4321 500" "$(cat "$LOCK_FILE")"
 }
 
-test_lock_without_a_pid_is_stale() {
-    _fake_process "bash ./seerr.sh"
+# A lock that does not name a pid and a start time proves nothing, and never blocks. "4321" alone is
+# what an earlier version of this script wrote.
+test_lock_without_a_pid_and_a_start_time_is_stale() {
+    _fake_process 500
     mkdir -p "$BACKUP_ROOT"
     local content
-    for content in "" "not-a-pid" "0" "-1"; do
+    for content in "" "not-a-pid" "0" "-1" "4321" "4321 " "4321 x" "4321 500 6" "0 500" "4321 500"$'\n'"x"; do
         LOCK_HELD=0
         printf '%s\n' "$content" > "$LOCK_FILE"
-        _lock_acquire; t_eq 0 "$?" "content [$content]"; t_eq "$$" "$(cat "$LOCK_FILE")"
+        _lock_acquire; t_eq 0 "$?" "content [$content]"; t_eq "$$ 1000" "$(cat "$LOCK_FILE")"
     done
 }
 
 test_lock_taken_twice_by_one_run_is_still_ours() {
-    _fake_process "bash ./seerr.sh"
+    _fake_process 500
     _lock_acquire; t_eq 0 "$?"
     _lock_acquire; t_eq 0 "$?"; t_eq 1 "$LOCK_HELD"
 }
 
-test_pid_is_this_script() {
-    _fake_process "/bin/bash /home/u/seerr.sh"
-    _pid_is_this_script 4321; t_eq 0 "$?"
-    _fake_process "vim notes.txt"
-    _pid_is_this_script 4321; t_eq 1 "$?"
-    _fake_process "bash ./seerr.sh"
+test_lock_holder_runs() {
+    _fake_process 500
+    _lock_holder_runs "4321 500"; t_eq 0 "$?"
+    _lock_holder_runs "4321 501"; t_eq 1 "$?" "a pid that started at another time"
+    _lock_holder_runs "4322 500"; t_eq 1 "$?" "a pid whose start time cannot be read"
+    _lock_holder_runs "4321"; t_eq 1 "$?" "no start time"
     # shellcheck disable=SC2329 # a fake, called by seerr.sh
     kill() { return 1; }
-    _pid_is_this_script 4321; t_eq 1 "$?" "a dead pid"
+    _lock_holder_runs "4321 500"; t_eq 1 "$?" "a dead pid"
+}
+
+# The start time is field 22, counted from the last ")": the name of a program can itself hold
+# spaces and brackets
+test_pid_start_time_is_read_after_the_name_of_the_program() {
+    fake_proc_stat 4321 500
+    t_eq 500 "$(_pid_start_time 4321)"
+    fake_proc_stat 4321 777 'a) R 1 2 (b c) 3'
+    t_eq 777 "$(_pid_start_time 4321)"
+    _pid_start_time 4322 > /dev/null; t_eq 1 "$?" "no such process"
+    echo '4321 (bash) S 1 2 3' > "$SEERR_PROC_ROOT/4321/stat"
+    _pid_start_time 4321 > /dev/null; t_eq 1 "$?" "too few fields"
+    echo 'nothing of the kind' > "$SEERR_PROC_ROOT/4321/stat"
+    _pid_start_time 4321 > /dev/null; t_eq 1 "$?" "no name"
+    _pid_start_time "" > /dev/null; t_eq 1 "$?" "no pid"
+    _pid_start_time ../4321 > /dev/null; t_eq 1 "$?" "not a pid"
+}
+
+# Against the real process table. The holder is a program with another name altogether: what holds
+# the lock is its pid together with the time it started, whatever this script is saved as.
+test_lock_is_refused_whatever_the_holder_is_called() {
+    # shellcheck disable=SC2034 # read by seerr.sh
+    SEERR_PROC_ROOT=/proc
+    command sleep 60 & local pid=$! start rc
+    start="$(_pid_start_time "$pid")"
+    mkdir -p "$BACKUP_ROOT"; printf '%s %s\n' "$pid" "$start" > "$LOCK_FILE"
+    _lock_acquire > "$HOME/out"; rc=$?
+    command kill "$pid"
+    [[ "$start" =~ ^[0-9]+$ ]] || _t_die "no start time was read for process $pid: [$start]"
+    t_eq 1 "$rc"; t_eq 0 "$LOCK_HELD"; t_eq "$pid $start" "$(cat "$LOCK_FILE")"
+    t_contains "$(cat "$HOME/out")" "Another copy of this script is running (process $pid)"
+}
+
+# The pid a killed run left in the lock belongs to another process by now: it is alive, but did not
+# start when the lock says
+test_lock_of_a_pid_that_was_used_again_is_taken_over() {
+    # shellcheck disable=SC2034 # read by seerr.sh
+    SEERR_PROC_ROOT=/proc
+    command sleep 60 & local pid=$! start rc own
+    start="$(_pid_start_time "$pid")"
+    mkdir -p "$BACKUP_ROOT"; printf '%s %s\n' "$pid" "$((start - 1))" > "$LOCK_FILE"
+    _lock_acquire > "$HOME/out"; rc=$?
+    command kill "$pid"
+    own="$(_lock_own)"
+    t_eq 0 "$rc"; t_eq 1 "$LOCK_HELD"; t_eq "$own" "$(cat "$LOCK_FILE")"
+    [[ "$own" =~ ^"$$"\ [0-9]+$ ]] || _t_die "the lock does not hold this run's pid and start time: [$own]"
+}
+
+# Without its own start time a run could not be told from a later process with its pid
+test_lock_is_not_taken_when_the_start_time_cannot_be_read() {
+    rm -rf "${SEERR_PROC_ROOT:?}/$$"
+    _lock_acquire > "$HOME/out"; t_eq 2 "$?"; t_eq 0 "$LOCK_HELD"; t_nofile "$LOCK_FILE"
+    t_contains "$(cat "$HOME/out")" "Could not read when this process started"
 }
 
 test_release_only_removes_our_lock() {
@@ -117,6 +174,32 @@ test_release_keeps_a_lock_that_names_another_pid() {
     _lock_acquire; t_eq 0 "$?"
     echo 999999 > "$LOCK_FILE"
     _lock_release; t_eq 999999 "$(cat "$LOCK_FILE")"
+}
+
+# A lock that another copy has taken over is not this run's any more, whatever it remembers: the
+# working files beside settings.json are then that copy's, and it is still using them
+test_exit_removes_work_files_only_while_the_lock_names_this_run() {
+    fx_ours standalone
+    local work="$CONFIG_DIR/${WORK_PREFIX}settings.aB3dE6"
+    _lock_acquire; t_eq 0 "$?"; t_eq 1 "$LOCK_HELD"
+    echo KEYS > "$work"; echo 999999 > "$LOCK_FILE"
+    ( _cleanup ) > /dev/null 2>&1
+    t_eq "KEYS" "$(cat "$work")"; t_eq 999999 "$(cat "$LOCK_FILE")"
+    # The lock is gone altogether
+    rm "$LOCK_FILE"
+    ( _cleanup ) > /dev/null 2>&1
+    t_eq "KEYS" "$(cat "$work")"
+    # It names this run: the file is one this run was interrupted over
+    _lock_own > "$LOCK_FILE"
+    ( _cleanup ) > /dev/null 2>&1
+    t_nofile "$work"; t_nofile "$LOCK_FILE"
+    LOCK_HELD=0
+}
+test_lock_names_this_run() {
+    _lock_names_this_run; t_eq 1 "$?" "no lock"
+    _lock_acquire; _lock_names_this_run; t_eq 0 "$?"
+    echo 999999 > "$LOCK_FILE"; _lock_names_this_run; t_eq 1 "$?" "taken over"
+    _lock_release; t_eq 999999 "$(cat "$LOCK_FILE")"; t_eq 0 "$LOCK_HELD"
 }
 
 test_marker_round_trip() {
@@ -247,6 +330,18 @@ test_prepare_takes_the_lock_and_records_the_state() {
     t_contains "$TXN_BASELINE" "answers=pass"; t_eq 1 "$TXN_BASELINE_OK"
     t_not_called ' (stop|start|restart|enable|disable)( |$)'; t_nofile "$MARKER_FILE"
 }
+# The backup of a Seerr that crashed three times long ago and has run since is one of a healthy
+# install. One made while it is still crashing is not.
+test_backup_of_a_seerr_that_recovered_is_marked_healthy() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 3; _answering; fake_unit_active_for seerr 600
+    _txn_prepare update 0 > /dev/null; t_eq 1 "$TXN_BASELINE_OK"; t_contains "$TXN_BASELINE" "service=pass"
+    _txn_begin full 0 > /dev/null; t_eq 1 "$(_manifest_get "$BACKUP_DIR" CHECKS_OK)"; _drop_transaction
+}
+test_backup_of_a_seerr_that_keeps_restarting_is_not_marked_healthy() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 3; _answering; fake_unit_active_for seerr 60
+    _txn_prepare update 0 > /dev/null; t_eq 0 "$TXN_BASELINE_OK"; t_contains "$TXN_BASELINE" "service=problem"
+    _txn_begin full 0 > /dev/null; t_eq 0 "$(_manifest_get "$BACKUP_DIR" CHECKS_OK)"; _drop_transaction
+}
 test_prepare_refuses_data_kept_elsewhere() {
     fx_ours standalone; printf 'CONFIG_DIRECTORY=%s\n' "$HOME/elsewhere" >> "$HOME/seerr/env.conf"
     ( _txn_prepare update 0 ) > "$HOME/out" 2>&1; t_eq 1 "$?"
@@ -254,10 +349,10 @@ test_prepare_refuses_data_kept_elsewhere() {
     t_not_called ' (stop|start|restart|enable|disable)( |$)'
 }
 test_prepare_stops_while_another_copy_runs() {
-    fx_ours standalone; _fake_process "bash ./seerr.sh"; mkdir -p "$BACKUP_ROOT"; echo 4321 > "$LOCK_FILE"
+    fx_ours standalone; _fake_process 500; mkdir -p "$BACKUP_ROOT"; echo "4321 500" > "$LOCK_FILE"
     ( _txn_prepare update 0 ) > "$HOME/out" 2>&1; t_eq 1 "$?"
     t_contains "$(cat "$HOME/out")" "Another copy of seerr.sh is changing this install"
-    t_eq 4321 "$(cat "$LOCK_FILE")"
+    t_eq "4321 500" "$(cat "$LOCK_FILE")"
 }
 test_begin_that_cannot_back_up_restarts_what_it_stopped() {
     fx_ours proxy; fake_unit seerr.service active enabled 4242 0; fake_unit seerr-proxy.service active enabled 4300 0
@@ -308,6 +403,32 @@ test_rollback_returns_files_and_service_states() {
     t_same "$b/config-home/db/db.sqlite3" "$HOME/.config/seerr/db/db.sqlite3"; t_nofile "$HOME/.config/seerr/db/db.sqlite3-wal"
     t_eq "active active" "$(_states)"
     t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+    _drop_transaction
+}
+# A database is its file together with its -wal and -shm: rows that were committed can be in the
+# -wal alone, as after a Seerr that was killed. Undoing a change gives back all three as they were.
+test_rollback_puts_back_a_stored_wal_and_shm() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering
+    local db="$HOME/.config/seerr/db/db.sqlite3"
+    echo OLDWAL > "$db-wal"; echo OLDSHM > "$db-shm"
+    t_begin update 0 full 0; local b="$BACKUP_DIR"
+    t_eq "OLDWAL OLDSHM" "$(cat "$b/config-home/db/db.sqlite3-wal") $(cat "$b/config-home/db/db.sqlite3-shm")"
+    echo NEWDB > "$db"; echo NEWWAL > "$db-wal"; echo NEWSHM > "$db-shm"
+    ( _rollback "test" ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_eq "fx_ours OLDWAL OLDSHM" "$(cat "$db") $(cat "$db-wal") $(cat "$db-shm")"
+    t_eq "" "$(find "$HOME/.config/seerr/db" -name '*.restore-*')"
+    _drop_transaction
+}
+# Where there was neither before the change, neither is left: beside the database that is put back,
+# the -wal of the newer one would corrupt it
+test_rollback_to_a_database_without_wal_and_shm_leaves_none() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering
+    local db="$HOME/.config/seerr/db/db.sqlite3"
+    t_begin update 0 full 0
+    echo NEWDB > "$db"; echo NEWWAL > "$db-wal"; echo NEWSHM > "$db-shm"
+    ( _rollback "test" ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_eq fx_ours "$(cat "$db")"; t_nofile "$db-wal"; t_nofile "$db-shm"
+    t_eq "" "$(find "$HOME/.config/seerr/db" -name '*.restore-*')"
     _drop_transaction
 }
 test_rollback_never_deletes_data_in_the_new_build() {
@@ -396,6 +517,23 @@ test_commit_rolls_back_on_a_new_critical_failure() {
     t_begin auto-config 0 settings 0; fake_unit seerr.service failed enabled
     ( _txn_commit ) > "$HOME/out" 2>&1; t_eq 1 "$?"
     t_contains "$(cat "$HOME/out")" "service"; t_contains "$(cat "$HOME/out")" "The change was undone"
+    _drop_transaction
+}
+# Seerr answers, but not about its setup: that is no sign that the change lost the settings
+test_commit_keeps_a_change_after_which_the_setup_cannot_be_read() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering
+    t_begin auto-config 0 settings 0; TXN_BASELINE+=$'\nanswers=pass\ninitialized=pass'
+    fake_http /api/v1/settings/public 500 '{}'
+    ( _txn_commit ) > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_eq "" "$(grep 'Undoing the change' "$HOME/out" || true)"; t_nofile "$MARKER_FILE"
+}
+# Seerr says itself that it is no longer set up: the change lost the settings
+test_commit_rolls_back_an_install_that_is_no_longer_set_up() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering
+    t_begin auto-config 0 settings 0; TXN_BASELINE+=$'\nanswers=pass\ninitialized=pass'
+    fake_http /api/v1/settings/public 200 '{"initialized":false}'
+    ( _txn_commit ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "Undoing the change: these checks failed after the change: initialized"
     _drop_transaction
 }
 test_commit_that_cannot_record_the_start_rolls_back() {
@@ -1144,7 +1282,7 @@ test_prepare_names_a_backup_folder_it_cannot_create() {
     _expect_no_lock_file
 }
 test_a_stale_lock_in_a_folder_that_cannot_be_written_is_no_other_copy() {
-    fx_ours standalone; _fake_process "vim notes.txt"; mkdir -p "$BACKUP_ROOT"; echo 4321 > "$LOCK_FILE"
+    fx_ours standalone; _fake_process 900; mkdir -p "$BACKUP_ROOT"; echo "4321 500" > "$LOCK_FILE"
     # shellcheck disable=SC2329 # a fake, called by seerr.sh
     ln() { return 1; }
     # shellcheck disable=SC2329 # a fake, called by seerr.sh
