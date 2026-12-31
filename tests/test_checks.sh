@@ -559,12 +559,16 @@ test_chk_service() {
     # A Seerr that is merely stopped is started first: only where that does not help is the log
     # read, and only then is Seerr built again
     local then='If Seerr does not stay up, read ~/.logs/seerr-runtime.log. If that does not explain it, run "Reinstall / Update"'
-    for state in "inactive enabled" "failed enabled"; do
-        # shellcheck disable=SC2086 # two words on purpose
-        fake_unit seerr.service $state 4242 0
-        _t_check service problem
-        t_eq "start Seerr: systemctl --user start seerr. $then" "${CHK_FIX[0]}" "$state"
-    done
+    fake_unit seerr.service inactive enabled 4242 0
+    _t_check service problem
+    t_eq "seerr.service is not running" "${CHK_DETAIL[0]}"
+    t_eq "start Seerr: systemctl --user start seerr. $then" "${CHK_FIX[0]}"
+    # One that failed at every start is no longer started by systemd, and is refused a start by hand
+    # as well until its count of starts is put back: the log comes first, and the command does both
+    fake_unit seerr.service failed enabled 0 5
+    _t_check service problem
+    t_eq "seerr.service has failed, and systemd no longer starts it again" "${CHK_DETAIL[0]}"
+    t_eq "read ~/.logs/seerr-runtime.log, which says why Seerr stops. To start it again: systemctl --user reset-failed seerr && systemctl --user start seerr. If that does not explain it, run \"Reinstall / Update\"" "${CHK_FIX[0]}"
     # One that is not enabled does not start again after a reboot, whether it runs now or not
     for state in "active disabled" "inactive disabled"; do
         # shellcheck disable=SC2086 # two words on purpose
@@ -857,7 +861,8 @@ test_chk_initialized_of_a_seerr_that_failed() {
     fake_http /api/v1/settings/public 200 '{"initialized":true}'
     _t_setup_was_not_asked "could not tell: Seerr is not running"
     t_eq "Seerr is not running, so it was not asked whether it is set up." "${CHK_WHY[0]}"
-    t_eq 'start Seerr if it is not running (systemctl --user start seerr), then open Status / Help again' "${CHK_FIX[0]}"
+    # systemd refuses it a start until its count of starts is put back
+    t_eq 'start Seerr (systemctl --user reset-failed seerr && systemctl --user start seerr), then open Status / Help again' "${CHK_FIX[0]}"
     t_not_called '^sleep '
 }
 
@@ -1195,7 +1200,48 @@ test_chk_proxy_service() {
         _t_check proxy_service problem
         t_eq 'run "Configure Subpath Proxy"' "${CHK_FIX[0]}"
     done
+    t_eq "seerr-proxy.service is not enabled" "${CHK_DETAIL[0]}"
+    fake_unit seerr-proxy.service inactive enabled 4343 0
+    _t_check proxy_service problem
+    t_eq "seerr-proxy.service is not running" "${CHK_DETAIL[0]}"
+    t_eq "Without the proxy, $OMBI_BASE_PATH does not reach Seerr." "${CHK_WHY[0]}"
+    # One that failed at every start, as while another program holds its port, is given up on by
+    # systemd: it is named as that, with the log that says why. The action starts it again.
+    fake_unit seerr-proxy.service failed enabled 0 5
+    _t_check proxy_service problem
+    t_eq "seerr-proxy.service has failed, and systemd no longer starts it again" "${CHK_DETAIL[0]}"
+    t_eq "Without the proxy, $OMBI_BASE_PATH does not reach Seerr. ~/.logs/seerr-proxy.log says why the proxy stops." "${CHK_WHY[0]}"
+    t_eq 'run "Configure Subpath Proxy"' "${CHK_FIX[0]}"
+    # A proxy whose port another program holds stays up and waits for the port: the service runs,
+    # and the proxy does not listen. That is not called running well.
     fake_unit seerr-proxy.service active enabled 4343 0
+    fake_listen 5054 Ombi 999
+    _t_check proxy_service problem
+    t_eq "seerr-proxy.service runs, but the proxy does not listen: another program holds port 5054" "${CHK_DETAIL[0]}"
+    t_eq "Without the proxy, $OMBI_BASE_PATH does not reach Seerr. The proxy tries the port again each second, and takes it as soon as it is free." "${CHK_WHY[0]}"
+    t_eq 1 "${CHK_CRITICAL[0]}"
+    # So with a listener that ss names no process of, which is another account's
+    fake_listen_none; fake_listen 5054 - 1
+    _t_check proxy_service problem
+    t_eq "seerr-proxy.service runs, but the proxy does not listen: another program holds port 5054" "${CHK_DETAIL[0]}"
+    # With the proxy on the port as well, at whatever address, it listens
+    fake_listen 5054 node 4343 10.0.0.5
+    _t_check proxy_service pass
+    # Nothing is said of a port on which no listener is seen: the proxy may only just have started
+    fake_listen_none
+    _t_check proxy_service pass
+    # Nor of a listener that ss names no process for where nothing says that it is another
+    # account's: on a host that names none, that is the proxy itself
+    fake_listen 5054 - 1 127.0.0.1 unlisted
+    _t_check proxy_service pass
+    fake_listen_none; fake_listen 5054 - 1 127.0.0.1 "$(command id -u)"
+    _t_check proxy_service pass
+    fake_listen_none; fake_listen 5054 - 1; fake_socket_lists_unreadable
+    _t_check proxy_service pass
+    # Nor of another account's listener at an address that a connection to 127.0.0.1 does not reach
+    fake_listen_none; fake_listen 5054 - 1 10.0.0.5
+    _t_check proxy_service pass
+    fake_listen_none
     rm "$HOME/.config/systemd/user/seerr-proxy.service"
     _t_check proxy_service problem
 }

@@ -1543,9 +1543,44 @@ test_settings_diff_report_shows_no_part_of_the_name_and_the_password_of_the_prox
     jq '.network.proxy |= (.user = "" | .password = "")' "$old" > "$new"
     report="$(_settings_diff_report "$old" "$new")"
     t_eq "$(printf '%s\n' 'network.proxy.password: **** → ""' 'network.proxy.user: **** → ""')" "$(sort <<< "$report")"
-    # Whatever else the proxy holds beside the two is shown too, also a text this script does not know
-    jq '.network.proxy.note = "by hand"' "$old" > "$new"
-    t_eq 'network.proxy.note: (not set) → by hand' "$(_settings_diff_report "$old" "$new")"
+    # The other fields that Seerr writes there say whether the proxy is used and how: shown as well
+    jq '.network.proxy |= (.enabled = false | .useSsl = false | .bypassLocalAddresses = true)' "$old" > "$new"
+    t_eq "$(printf '%s\n' 'network.proxy.bypassLocalAddresses: false → true' 'network.proxy.enabled: true → false' 'network.proxy.useSsl: true → false')" \
+        "$(_settings_diff_report "$old" "$new" | sort)"
+    # Whatever else the proxy holds is no field that is known to be plain: no part of it is shown,
+    # of whatever kind it is
+    jq '.network.proxy.note = "by hand" | .network.proxy.pin = 123456' "$old" > "$new"
+    t_eq "$(printf '%s\n' 'network.proxy.note: (not set) → ****' 'network.proxy.pin: (not set) → ****')" \
+        "$(_settings_diff_report "$old" "$new" | sort)"
+}
+# A proxy that is not the object Seerr writes can hold a name and a password in any place: as one
+# address, in a list, under a field of another name. A restore "as not set up" takes such a proxy
+# out as a possible secret, and the lines of that change show no part of it.
+test_settings_diff_report_shows_no_part_of_a_proxy_of_another_shape() {
+    local old="$HOME/old.json" new="$HOME/new.json" report
+    jq -n '{network: {trustProxy: true}}' > "$new"
+    jq -n '{network: {trustProxy: true, proxy: "http://PROXYUSER:PROXYPASS@proxy.test:3128"}}' > "$old"
+    t_eq 'network.proxy: **** → (not set)' "$(_settings_diff_report "$old" "$new")"
+    t_eq '(not set) → ****' "$(_settings_diff_report "$new" "$old" | cut -d' ' -f2-)"
+    jq -n '{network: {trustProxy: true, proxy: ["PROXYSECRET0123456789", 3128, {user: "PROXYUSER", port: 1}]}}' > "$old"
+    report="$(_settings_diff_report "$old" "$new")"; t_eq 0 "$?"
+    t_eq 4 "$(wc -l <<< "$report" | tr -d ' ')" "the lines of [$report]"
+    t_eq "" "$(grep -v ': \*\*\*\* → (not set)$' <<< "$report" || true)" "lines that show a part"
+    ! grep -qE 'PROXY|3128' <<< "$report" || _t_die "a part of the proxy was shown: [$report]"
+    # Under a field that is plain by its name as well: only the field itself is
+    jq -n '{network: {trustProxy: true, proxy: {hostname: {user: "PROXYUSER"}}}}' > "$old"
+    t_eq 'network.proxy.hostname.user: **** → (not set)' "$(_settings_diff_report "$old" "$new")"
+    # One that holds nothing is shown as that
+    jq -n '{network: {trustProxy: true, proxy: null}}' > "$old"
+    t_eq 'network.proxy: null → (not set)' "$(_settings_diff_report "$old" "$new")"
+}
+# The address of a proxy can carry a name and a password in front of an "@"
+test_settings_diff_report_shows_no_part_of_a_hostname_of_the_proxy_that_holds_a_name() {
+    local old="$HOME/old.json" new="$HOME/new.json"
+    jq -n --argjson proxy "$T_PROXY" '{network: {proxy: $proxy}}' > "$old"
+    jq '.network.proxy.hostname = "PROXYUSER:PROXYPASS@proxy.test"' "$old" > "$new"
+    t_eq 'network.proxy.hostname: proxy.test → ****' "$(_settings_diff_report "$old" "$new")"
+    t_eq 'network.proxy.hostname: **** → proxy.test' "$(_settings_diff_report "$new" "$old")"
 }
 # What a settings file says of the setup is read in one place, with one answer for each of the three
 # things it can say
@@ -1716,10 +1751,31 @@ test_unfinished_change_of_a_running_copy_is_left_alone() {
 
 # --- Uninstall ---------------------------------------------------------------
 
+# Print the newest backup that an action took  $1 = the action, as the manifest names it
+_t_backup_made_by() {
+    local dir
+    while IFS= read -r dir; do
+        [[ "$(_manifest_get "$dir" ACTION)" != "$1" ]] || { printf '%s\n' "$dir"; return 0; }
+    done < <(_backup_list)
+    _t_die "no backup was made by $1"
+}
+
+# An uninstall that ends with nothing removed leaves the backup it took, as one of an install that
+# is still there: without the mark of an uninstall that removed Seerr
+_t_backup_of_an_uninstall_given_up() {
+    local b; b="$(_t_backup_made_by uninstall)"
+    t_eq "" "$(grep '^UNINSTALLED=' "$b/manifest" || true)" "the mark in the manifest of $b"
+    # And known as one that this script took, so that it never stands in for the backup of an
+    # uninstall from before the mark
+    t_eq 1 "$(_manifest_get "$b" REMOVAL_IS_MARKED)" "the line of an uninstall in the manifest of $b"
+}
+
 test_uninstall_keeps_a_backup() {
     fx_ours proxy; _confirm_uninstall() { return 0; }; local db; db="$(cksum < "$HOME/.config/seerr/db/db.sqlite3")"
     local out; out="$(_action_uninstall)"; t_nofile "$HOME/.config/seerr/settings.json"; t_nofile "$HOME/seerr"
     local b; b="$(_backup_list | head -n1)"; t_eq "$db" "$(cksum < "$b/config-home/db/db.sqlite3")"; t_contains "$out" "Backup kept at: $b"
+    # It is the backup of an uninstall that removed Seerr: later backups do not clear it away
+    t_eq "uninstall 1" "$(_manifest_get "$b" ACTION) $(_manifest_get "$b" UNINSTALLED)"
     t_nofile "$HOME/.config/systemd/user/seerr.service"; t_nofile "$HOME/.config/systemd/user/seerr-proxy.service"
     t_nofile "$MARKER_FILE"; t_nofile "$STOPPED_FILE"; t_nofile "$LOCK_FILE"
     [[ "$out" != *"older app folder"* && "$out" != *"remove by hand"* ]] || _t_die "a folder that is not there was named"
@@ -1808,6 +1864,9 @@ test_uninstall_interrupted_while_it_removes_leaves_no_record() {
     t_nofile "$MARKER_FILE"; t_nofile "$STOPPED_FILE"; t_nofile "$LOCK_FILE"
     t_eq no "$(cat "$HOME/stop-record")" "the stop record was still there when the removal began"
     t_eq inactive "$(systemctl --user is-active seerr)"
+    # Its backup may be the only copy of what was removed by then: it has the mark of an uninstall
+    # that removed Seerr, written before the first folder went
+    t_eq 1 "$(_manifest_get "$(_t_backup_made_by uninstall)" UNINSTALLED)" "the mark in the manifest"
     # The run after it finds nothing to bring back
     _recover_killed_run > "$HOME/out" 2>&1
     t_eq inactive "$(systemctl --user is-active seerr)"; t_eq "" "$(grep -E 'restoring|starting again' "$HOME/out" || true)"
@@ -1898,6 +1957,7 @@ test_uninstall_removes_nothing_when_the_older_app_folder_cannot_be_kept() {
     t_file "$HOME/seerr/env.conf"; t_file "$HOME/seerr/dist/index.js"
     t_file "$HOME/.config/seerr/settings.json"; t_file "$HOME/.config/seerr/db/db.sqlite3"
     t_file "$HOME/.config/systemd/user/seerr.service"; t_file "$HOME/.config/systemd/user/seerr-proxy.service"
+    _t_backup_of_an_uninstall_given_up
     t_eq "active active" "$(systemctl --user is-active seerr) $(systemctl --user is-active seerr-proxy)"
     t_not_called '^systemctl --user disable'
     t_nofile "$STOPPED_FILE"; t_nofile "$LOCK_FILE"
@@ -2402,6 +2462,18 @@ test_uninstall_interrupted_while_it_removes_ombi_starts_seerr_again() {
     t_eq 1 "$(_t_count)"; t_eq fx_ours "$(cat "$(_backup_list | head -n1)/config-home/db/db.sqlite3")"
     t_nofile "$STOPPED_FILE"; t_nofile "$LOCK_FILE"
     [[ "$(cat "$HOME/out")" != *"Seerr uninstalled"* ]] || _t_die "the uninstall went on"
+    _t_backup_of_an_uninstall_given_up
+}
+
+# The mark is one line more in the backup's manifest. Where it cannot be written the uninstall goes
+# on, as the backup itself is whole, and says that later backups can clear this one away.
+test_uninstall_says_so_when_its_backup_cannot_be_marked() {
+    fx_ours proxy; _confirm_uninstall() { return 0; }
+    _backup_mark() { return 1; }
+    local out b; out="$(_action_uninstall 2>&1 | t_shown)"
+    b="$(_backup_list | head -n1)"; t_nofile "$HOME/seerr"; t_nofile "$HOME/.config/seerr/settings.json"
+    t_contains "$out" "Could not record in $b that it is the backup of an uninstall. It is whole, but backups of later changes can clear it away: copy it elsewhere if you want to keep it."
+    t_contains "$out" "Backup kept at: $b"
 }
 
 # An interrupt after the host has removed Ombi leaves Ombi gone and all of Seerr in place, running

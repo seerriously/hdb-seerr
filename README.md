@@ -155,8 +155,8 @@ Links Radarr, Sonarr and Tautulli into `~/.config/seerr/settings.json`.
 - Your saved choices (`~/.config/seerr/install.conf`) are kept, and so is the port, unless something else has taken it: a free one is then picked and shown.
 - An install made by the original script is carried over to `~/.config/seerr`. See [Installs Made by the Original Script](#installs-made-by-the-original-script).
 - Once Seerr answers, a Seerr that is not set up is signed in to and set up, and only then are your apps linked. See [Media Server](#media-server).
-- The service units are written anew. They give Seerr and the proxy a umask of `0077`, so that what they write, `settings.json` with your API keys among it, stays readable by you alone. A Seerr or a proxy that stops with an error is started again after five seconds, not at once.
-- Behind the subpath proxy, the proxy keeps running while Seerr is stopped and built, so its port is not left free for another account of the host to listen on. Until Seerr is back, a browser gets a short page that says Seerr is being installed or updated (HTTP 503). The proxy is started again, which takes a moment, only when its own files change. A first install starts it as soon as Ombi has made way, before the build, and takes it away again if the install fails.
+- The service units are written anew. They give Seerr and the proxy a umask of `0077`, so that what they write, `settings.json` with your API keys among it, stays readable by you alone. A Seerr that stops with an error is started again after five seconds, and a proxy after one, not at once. One that fails at every start is given up on after five starts, within a minute for Seerr and half a minute for the proxy, so that it does not fill its log for ever: **Status / Help** then shows it as failed, with what to run. A proxy whose port another program holds, as when Ombi was turned on again, does not fail: it stays up and takes the port as soon as it is free.
+- Behind the subpath proxy, the proxy keeps running while Seerr is stopped and built, so its port is not left free for another account of the host to listen on. Until Seerr is back, a browser gets a short page that says Seerr is being installed or updated (HTTP 503). The proxy is started again, which takes a moment, only when its own files change. A first install starts it as soon as Ombi has made way, before the build, and takes it away again if the install fails. Only an install that is killed outright, as by a reboot, cannot: its proxy then stays on Ombi's port, with that page, until the next action that changes the install takes it away first. Where the build had begun when the install was killed, **Status / Help** names that proxy until then, with the command that stops it.
 
 > [!NOTE]
 > An existing install is never wiped. Install and Reinstall / Update find the Seerr that is already there and keep its settings and database. The one exception is your own choice: **Use the existing setup** not ticked on the Media Server screen sets the data aside, and keeps it.
@@ -209,8 +209,8 @@ A backup comes first. Before they change anything, these actions copy your data 
 - A first install takes no backup: there is nothing to back up yet.
 - Auto-Configure Apps takes no backup when it has nothing to change.
 - If the change leaves Seerr worse than it was, it is undone from that backup.
-- A change that was cut off half way, as when the run was killed, is undone from that backup by the next action you run. Files that Seerr saved in between are first copied to a `replaced-<time>` folder beside the backups, and the folder is named. Where the change is more than an hour old and Seerr runs and answers all the same, you are asked first; answer no and nothing is restored.
-- Older backups are cleared away over time; the newest three are always kept, and so are the backup of a setup that was set aside, the backup from before the links to your apps were taken out, and the newest backup that an uninstall took.
+- A change that was cut off half way, as when the run was killed, is dealt with first by the next action you run: as a rule it is undone from that backup. Files that Seerr saved in between are first copied to a `replaced-<time>` folder beside the backups, and the folder is named. Where the change is more than an hour old and Seerr runs and answers all the same, you are asked first; answer no and nothing is restored.
+- Older backups are cleared away over time; the newest three are always kept, and so are the backup of a setup that was set aside, the backup from before the links to your apps were taken out, and the backup of the last uninstall that removed Seerr.
 
 **Restore Backup** puts back the settings and database from a backup you pick. Your current data is backed up first. It is refused while Seerr still keeps its data in `~/seerr/config`: run **Reinstall / Update** first, which carries the data over, and then restore.
 
@@ -231,7 +231,7 @@ Before it restores settings, the script reads whether anybody has signed in to t
 
 ## Uninstall
 
-**Uninstall Seerr** removes Seerr and keeps a backup of its settings and database. That backup is not cleared away by the backups of later changes: it stays until a later uninstall takes one in its place. Only if no backup can be made does it ask whether to uninstall anyway, and a yes then removes Seerr without one. An older app folder that still holds data is kept too, and its new name is shown.
+**Uninstall Seerr** removes Seerr and keeps a backup of its settings and database. That backup is not cleared away by the backups of later changes: it stays until a later uninstall that removes Seerr takes one in its place. An uninstall that ends with nothing removed, as when you answer no to a question it asks, leaves its backup to be cleared away like any other. Only if no backup can be made does it ask whether to uninstall anyway, and a yes then removes Seerr without one. An older app folder that still holds data is kept too, and its new name is shown.
 
 It opens with options for what else goes, all **OFF** until you press their key:
 

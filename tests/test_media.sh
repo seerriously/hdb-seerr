@@ -3016,11 +3016,14 @@ test_signin_asks_who_listens_again_before_the_sign_in() {
 # Where Seerr's service does not run and nothing listens on its port, no program answers there: the
 # box says that Seerr is not running, and not that some program could not be known as Seerr.
 
-# Check the box of a sign-in that found Seerr stopped
+# Check the box of a sign-in that found Seerr stopped  $1 = failed where systemd gave up on it: such
+# a unit is refused a start by hand until its count of starts is put back
 _expect_seerr_not_running() {
+    local start="systemctl --user start seerr"
+    [[ "${1:-}" != "failed" ]] || start="systemctl --user reset-failed seerr && systemctl --user start seerr"
     _expect_failed
     t_contains "$(_said)" "Seerr is not running, so this script did not sign in to it"
-    t_contains "$(_said)" 'Start Seerr with "Reinstall / Update" on the menu or with systemctl --user start seerr, then run this again.'
+    t_contains "$(_said)" "Start Seerr with \"Reinstall / Update\" on the menu or with $start, then run this again."
     [[ "$(_said)" != *"Could not confirm"* ]] || _t_die "a program on the port was spoken of: [$(_said)]"
 }
 
@@ -3033,7 +3036,7 @@ test_signin_says_that_a_seerr_which_is_stopped_is_not_running() {
         fake_listen_none
         : > "$HOME/.fake/calls"
         _signin
-        _expect_seerr_not_running
+        _expect_seerr_not_running "$state"
         _expect_sent
         t_not_called '^curl '
     done
@@ -3180,7 +3183,7 @@ test_signin_points_a_seerr_that_failed_to_its_log() {
     fake_listen_none
     : > "$HOME/.fake/calls"
     _signin
-    _expect_seerr_not_running
+    _expect_seerr_not_running failed
     t_contains "$(_said)" "then run this again. If it stops again, check $HOME/.logs/seerr-runtime.log"
     t_eq 1 "$(grep -c '^ss ' "$HOME/.fake/calls")" "times the listeners were read"
     # One that was stopped has not failed, and is told nothing of a log

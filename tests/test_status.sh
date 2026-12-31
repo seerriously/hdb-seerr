@@ -334,14 +334,17 @@ test_status_says_nothing_of_ombi_behind_a_proxy_that_works() {
     t_eq "" "$(grep 'problem' <<< "$out" || true)"; t_eq "" "$(grep -E 'turned Ombi off|sudo box' <<< "$out" || true)"
 }
 
-# A run killed while it had Seerr stopped for its backup had changed nothing and left no marker:
-# only the record of what it had stopped. Looking says what is still down and what starts it, and
-# leaves the record for the next action.
+# A run killed while it had Seerr stopped for its backup had not begun to change Seerr and left no
+# marker: only the record of what it had stopped. Looking says what is still down and what starts
+# it, and leaves the record for the next action. It does not say that the run had changed nothing:
+# an uninstall can have had the host remove Ombi by then, and any run can have dealt with the one
+# before it.
 test_status_says_that_a_killed_run_left_seerr_stopped() {
     fx_ours standalone; fake_unit seerr.service inactive enabled; mkdir -p "$BACKUP_ROOT"; echo 'seerr' > "$STOPPED_FILE"
     local out; out="$(_action_status)"
     t_contains "$out" "An earlier run was killed while it had seerr stopped for a backup, and seerr is still stopped"
-    t_contains "$out" "That run had changed nothing. To start seerr now, run: systemctl --user start seerr"
+    t_contains "$out" "That run left nothing of Seerr half changed. To start seerr now, run: systemctl --user start seerr"
+    [[ "$out" != *"had changed nothing"* ]] || _t_die "the run was said to have changed nothing"
     t_contains "$out" 'Otherwise the next action you run starts it again first, unless that is "Uninstall Seerr".'
     t_eq 1 "$(grep -c 'stopped for a backup' <<< "$out")"
     t_eq 'seerr' "$(cat "$STOPPED_FILE")"; t_not_called '^systemctl --user (start|restart|reset-failed)'

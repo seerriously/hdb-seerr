@@ -555,6 +555,8 @@ _cleanup() {
 	fi
 	# The copy of a backup's database that this run was ended over while it counted its users
 	[[ -z ${DB_COPY_DIR:-} ]] || _sqlite_copy_drop
+	# nvm's installer, which this run was ended over while it waited for it
+	[[ -z ${NVM_INSTALLER_PID:-} ]] || _nvm_installer_stop
 	# Without its marker a change was concluded already, or had not started. The flag of a failure
 	# inside $( ) says otherwise: the marker went with that subshell and the run has gone on since.
 	if [[ ${TXN_ACTIVE:-0} -eq 1 && ${ROLLBACK_RUNNING:-0} -eq 0 && (-f $MARKER_FILE || -e $FAILED_FILE) ]]; then
@@ -1390,6 +1392,7 @@ _backup_part() {
 _backup_fill() {
 	local dir="$1" action="$2" kind="$3" stamp="$4"
 	local absent="" used="" part part_kind folder state in_use=none unused=0 seerr_enabled=0 proxy_enabled=0 text
+	local marks=""
 	local recorded="PART=app $kind"$'\n'"PART=units $kind"$'\n'
 
 	chmod 700 "$BACKUP_ROOT" "$dir" || return 1
@@ -1423,6 +1426,13 @@ _backup_fill() {
 	[[ "$(systemctl --user is-enabled seerr 2> /dev/null)" != "enabled" ]] || seerr_enabled=1
 	[[ "$(systemctl --user is-enabled seerr-proxy 2> /dev/null)" != "enabled" ]] || proxy_enabled=1
 
+	# The backup of an uninstall says, from the start, that the removal is marked in it when it
+	# comes (UNINSTALLED=1, _backup_mark_uninstalled). A backup of an uninstall without this line is
+	# one from before that mark, of which it is not known whether Seerr was removed
+	# (_backup_of_the_last_uninstall). It is a key of its own, not UNINSTALLED=0: _manifest_get
+	# reads the first line of a key, and the mark is a line that is added.
+	[[ $action != "uninstall" ]] || marks="REMOVAL_IS_MARKED=1"$'\n'
+
 	text="ACTION=$action
 TIME=$stamp
 KIND=$kind
@@ -1439,7 +1449,7 @@ OMBI_ENABLED=${TXN_OMBI_WAS_ENABLED:-unknown}
 OMBI_RUNNING=${TXN_OMBI_WAS_RUNNING:-unknown}
 CHECKS_OK=${TXN_BASELINE_OK:-0}
 BUILD=${TXN_BUILD:-0}
-$recorded$absent"
+$marks$recorded$absent"
 	# Written under another name first, so that a manifest is always whole
 	printf '%s' "$text" > "$dir/manifest.tmp" && chmod 600 "$dir/manifest.tmp" \
 		&& mv "$dir/manifest.tmp" "$dir/manifest"
@@ -1526,8 +1536,8 @@ _manifest_get() {
 }
 
 # Record in a backup's manifest, as one line KEY=1, that it holds something no other place does.
-# _backup_prune never removes a backup with one of the keys written here (SETUP_SET_ASIDE,
-# LINKS_TAKEN_OUT), and _backup_describe says what it holds. The manifest is written under another
+# _backup_prune never removes a backup with one of the two keys SETUP_SET_ASIDE and LINKS_TAKEN_OUT,
+# and _backup_describe says what such a backup holds. The manifest is written under another
 # name first, so that it is always whole. Status 1 when it could not be written, and the manifest
 # is then as it was.  $1 = backup folder  $2 = the key, in capital letters and underscores
 _backup_mark() {
@@ -1559,6 +1569,14 @@ _backup_mark_set_aside() {
 # names it.  $1 = backup folder
 _backup_mark_links_taken_out() {
 	_backup_mark "$1" LINKS_TAKEN_OUT
+}
+
+# Record in a backup's manifest that the uninstall it was taken for went on to remove Seerr
+# (UNINSTALLED=1). Until then the backup is one of an install that is still there: an uninstall can
+# end after its backup with nothing removed. Unlike the two marks above, this one keeps only the
+# newest backup that has it (_backup_of_the_last_uninstall).  $1 = backup folder
+_backup_mark_uninstalled() {
+	_backup_mark "$1" UNINSTALLED
 }
 
 # Print, one per line, the part/path of every tracked file that did not exist  $1 = backup folder
@@ -1604,23 +1622,45 @@ _backup_list() {
 	[[ ${#renamed[@]} -eq 0 ]] || printf '%s\n' "${renamed[@]}" | sort -rV
 }
 
+# Print the backup of the last uninstall, which _backup_prune keeps: the newest one whose uninstall
+# went on to remove Seerr (UNINSTALLED=1). A backup that an uninstall took before that mark was
+# written has none: where no backup has the mark, the newest one that such an uninstall took stands
+# in (ACTION=uninstall in the manifest, and no REMOVAL_IS_MARKED line, which every uninstall has
+# since the mark). An uninstall since then that has no mark removed nothing, and never stands in:
+# it would take the place of the backup of a real uninstall from before the mark. Nothing where
+# there is neither.
+_backup_of_the_last_uninstall() {
+	local dir by_action=""
+	while IFS= read -r dir; do
+		[[ -n $dir && ! -L $dir ]] || continue
+		_is_dated "$dir" || continue
+		if [[ "$(_manifest_get "$dir" UNINSTALLED)" == "1" ]]; then
+			printf '%s\n' "$dir"
+			return 0
+		fi
+		[[ -z $by_action && "$(_manifest_get "$dir" ACTION)" == "uninstall" ]] || continue
+		_manifest_get "$dir" REMOVAL_IS_MARKED > /dev/null || by_action="$dir"
+	done < <(_backup_list)
+	[[ -z $by_action ]] || printf '%s\n' "$by_action"
+}
+
 # Remove the backups that are no longer needed. Kept: the newest three of each kind, the newest full
 # one taken while the checks passed, all that hold data from a folder that was not in use, all that
 # hold a setup the user chose not to use, all from before the links to the apps were taken out of a
-# Seerr that is not set up, the newest one that an uninstall took, and the one taken last. An
-# uninstall leaves nothing of Seerr but its backup, which can be the only copy of the user's data: it
-# stays until a later uninstall takes one in its place. What made a backup is read from its manifest
-# (ACTION). A link, a renamed folder and a folder of a kind this script does not know are left alone
-# and not counted.
+# Seerr that is not set up, the backup of the last uninstall, and the one taken last. An uninstall
+# leaves nothing of Seerr but its backup, which can be the only copy of the user's data: it stays
+# until a later uninstall that removes Seerr takes one in its place. The backup of an uninstall that
+# ended with nothing removed is one of an install that is still there, and goes by the other rules.
+# A link, a renamed folder and a folder of a kind this script does not know are left alone and not
+# counted.
 _backup_prune() {
-	local dir keep full=0 settings=0 passed=0 uninstall=0
+	local dir keep full=0 settings=0 passed=0 uninstalled
+	uninstalled="$(_backup_of_the_last_uninstall)"
 	while IFS= read -r dir; do
 		[[ -n $dir && ! -L $dir ]] || continue
 		_is_dated "$dir" || continue
 		keep=0
-		if [[ $uninstall -eq 0 && "$(_manifest_get "$dir" ACTION)" == "uninstall" ]]; then
-			uninstall=1 keep=1
-		fi
+		[[ $dir != "$uninstalled" ]] || keep=1
 		case "$(_manifest_get "$dir" KIND)" in
 			full)
 				full=$((full + 1))
@@ -2204,6 +2244,74 @@ _nvm_version() {
 	[[ ! $said =~ ^v?([0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6})$ ]] || printf '%s\n' "${BASH_REMATCH[1]}"
 }
 
+# The process that runs nvm's installer while this run waits for it, "" otherwise. It is timeout,
+# which leads a process group of its own: the installer and all it started are in that group.
+NVM_INSTALLER_PID=""
+
+# Wait until nothing of nvm's installer runs any more, and kill what still does after five seconds:
+# what was told to end is given the time to put its files in order, as git does with its lock
+# files.  $1 = the process group of the installer
+_nvm_installer_gone() {
+	local group="$1" tries
+	[[ $group =~ ^[1-9][0-9]*$ ]] || return 0
+	for ((tries = 0; tries < 50; tries++)); do
+		kill -0 -- "-$group" 2> /dev/null || return 0
+		sleep 0.1
+	done
+	kill -KILL -- "-$group" 2> /dev/null || true
+}
+
+# End nvm's installer and all it started, where this run ends while it waits for it (_cleanup).
+# timeout passes the signal on to its whole group.
+_nvm_installer_stop() {
+	local pid="$NVM_INSTALLER_PID"
+	NVM_INSTALLER_PID=""
+	[[ $pid =~ ^[1-9][0-9]*$ ]] || return 0
+	kill -TERM "$pid" 2> /dev/null || true
+	_nvm_installer_gone "$pid"
+}
+
+# Run nvm's installer, for NVM_INSTALL_LIMIT seconds at most: it fetches with git, which can wait
+# for ever on a network that says nothing. Status 0: it ended well. 124: time was up, and it was
+# stopped. Anything else: it ended with an error or was killed. Nothing that it started is left
+# running after a status that is not 0.  $1 = the installer
+#
+# It runs in the background, and this run waits for it: bash runs a trap at once while it waits
+# with "wait", and only once the command has ended while it waits for a command in the foreground.
+# So Ctrl-C ends the run at once, and _cleanup ends the installer. timeout is not given
+# --foreground: it then makes a process group of its own, and signals all of it when time is up.
+# With --foreground it signals the installer's shell alone, and the git that the shell had started
+# would run on. The shell between timeout and the installer has no trap, so it ends at once when
+# time is up: timeout then says 124, and never the 137 of an installer that was killed by
+# something else. An installer that does not end when told to is killed by _nvm_installer_gone.
+_nvm_installer_run() {
+	local rc pid again
+	# shellcheck disable=SC2016 # expanded by the shell that is started here
+	timeout -k 10 "$NVM_INSTALL_LIMIT" bash -c 'bash "$1"; exit "$?"' nvm-install "$1" >> "$log" 2>&1 &
+	pid=$!
+	NVM_INSTALLER_PID="$pid"
+	while :; do
+		rc=0
+		# Without the shell's own word on a job that was killed
+		wait "$pid" 2> /dev/null || rc=$?
+		# A signal that this run traps and goes on after, as the one that follows Ctrl-Z and fg,
+		# ends the wait early, with the installer still running
+		((rc > 128)) || break
+		if ! kill -0 "$pid" 2> /dev/null; then
+			# It has ended. Where it ended while such a trap still ran, the shell took its status
+			# then, and rc is that of the signal: asked again, wait gives the installer's own. A
+			# shell that no longer knows the installer says 127, and the first status stands.
+			again=0
+			wait "$pid" 2> /dev/null || again=$?
+			[[ $again -eq 127 ]] || rc=$again
+			break
+		fi
+	done
+	[[ $rc -eq 0 ]] || _nvm_installer_gone "$pid"
+	NVM_INSTALLER_PID=""
+	return "$rc"
+}
+
 # Install nvm, or bring the one that is there up to nvm's latest release: nvm's own installer does
 # both, and leaves the Node versions where they are. The latest release is looked up on every run,
 # so no version of nvm is named in this script. An nvm that is there is never a reason to stop: it is
@@ -2257,19 +2365,18 @@ _nvm_ensure() {
 		_step "Installing nvm ${latest}..."
 	fi
 	nvm_script="$(mktemp)"
-	# Neither step may hold the run up for ever: the installer fetches with git, which can wait on a
-	# network that says nothing. --foreground leaves the installer in this run's process group, so
-	# that Ctrl-C still reaches it: bash runs its trap only once the command it waits for has ended.
+	# Neither step may hold the run up for ever
 	if ! curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 60 \
 		"https://raw.githubusercontent.com/${SEERR_NVM_REPO}/${tag}/install.sh" \
 		-o "$nvm_script" >> "$log" 2>&1; then
 		failed="Failed to download nvm installer"
 	else
-		timeout --foreground -k 10 "$NVM_INSTALL_LIMIT" bash "$nvm_script" >> "$log" 2>&1 || installer_rc=$?
+		_nvm_installer_run "$nvm_script" || installer_rc=$?
 		case "$installer_rc" in
 			0) ;;
-			# 124 is timeout's own word for "time was up", 137 the installer killed after that
-			124 | 137)
+			# timeout's own word for "time was up". An installer that died of anything else did
+			# not run out of time.
+			124)
 				failed="The nvm installer did not finish within ${NVM_INSTALL_LIMIT} seconds"
 				printf '%s and was stopped.\n' "$failed" >> "$log"
 				;;
@@ -2658,6 +2765,8 @@ _txn_record_stop() {
 _txn_restart_stopped() {
 	[[ $TXN_STOPPED -eq 1 ]] || return 0
 	TXN_STOPPED=0
+	# systemd counts every start, and refuses one once there were too many in the unit's time
+	systemctl --user reset-failed seerr.service seerr-proxy.service 2> /dev/null
 	if [[ $TXN_SEERR_WAS_ACTIVE == "1" ]]; then
 		systemctl --user start seerr 2> /dev/null \
 			|| _warn "Could not start Seerr again: run 'systemctl --user start seerr'"
@@ -3010,6 +3119,30 @@ _app_unfinished() {
 	[[ -e $BUILD_FLAG || -L $BUILD_FLAG ]]
 }
 
+# The line by which the proxy's unit of an earlier version of this script had systemd start Seerr
+# whenever it starts the proxy
+PROXY_WANTS_SEERR='^Wants=seerr\.service[[:space:]]*$'
+
+# Take that line out of a proxy's unit that still has it, and have systemd read the unit again. The
+# proxy now runs on while Seerr is stopped for a backup or a restore: with the line, a proxy that
+# failed in that time and was started again by systemd would have Seerr started under the backup.
+# The proxy is not started again for it: the line says nothing of how it runs. Status 0: the unit
+# has no such line, or has none any more. 1: the unit could not be written, and is as it was.
+# 2: the line is out, and systemd could not be made to read the unit again.
+_proxy_unit_drop_wants() {
+	local unit="$SYSTEMD_DIR/seerr-proxy.service" work
+	[[ -f $unit && ! -L $unit ]] || return 0
+	grep -qE "$PROXY_WANTS_SEERR" "$unit" 2> /dev/null || return 0
+	work="$(mktemp "$unit.XXXXXX" 2> /dev/null)" || return 1
+	if ! { sed -E "/$PROXY_WANTS_SEERR/d" "$unit" > "$work" && chmod --reference="$unit" "$work" \
+		&& mv -f "$work" "$unit"; } 2> /dev/null; then
+		rm -f "$work"
+		return 1
+	fi
+	systemctl --user daemon-reload 2> /dev/null || return 2
+	_info "seerr-proxy.service no longer has systemd start Seerr together with the proxy: the line Wants=seerr.service, which an earlier version of this script wrote, was taken out. The proxy was not started again for it."
+}
+
 # Stop what the change needs stopped, back up, and record the change as in progress. Needs _detect:
 # what it found before the stop describes the install.  $1 = full|settings  $2 = 1 for a build
 _txn_begin() {
@@ -3021,6 +3154,14 @@ _txn_begin() {
 	if [[ $TXN_BUILD -ne 1 ]] && _app_unfinished; then
 		_fail "$SEERR_DIR holds a build that was not finished. Run \"Reinstall / Update\" first, which builds the app again. Nothing was changed."
 	fi
+	# Before Seerr is stopped, and before the backup is made: the unit in the backup is then the one
+	# without the line, so a change that is undone does not put the line back
+	_proxy_unit_drop_wants
+	case $? in
+		0) ;;
+		1) _fail "The line Wants=seerr.service could not be taken out of $SYSTEMD_DIR/seerr-proxy.service: with it, systemd can start Seerr while it is stopped for this change. Nothing was changed." ;;
+		*) _fail "systemd could not be made to read seerr-proxy.service again (systemctl --user daemon-reload failed), so it can still start Seerr together with the proxy. The line Wants=seerr.service was taken out of $SYSTEMD_DIR/seerr-proxy.service, and nothing else was changed." ;;
+	esac
 	# Data in the app folder is carried over by any change, so the database has to be in the backup
 	[[ $DET_LEGACY_HAS_DATA -ne 1 ]] || kind=full
 
@@ -3362,6 +3503,16 @@ _txn_restore_backup() {
 	# its port free for another account of the host. It writes nothing that is restored. One that
 	# did not run before the change is stopped with Seerr.
 	[[ "$(_manifest_get "$BACKUP_DIR" PROXY_ACTIVE)" != "1" ]] || proxy_stays=1
+	# A proxy that runs on must not have systemd start Seerr under the restore: its unit can be one
+	# that a backup of an earlier version put back
+	if [[ $proxy_stays -eq 1 ]]; then
+		_quietly _proxy_unit_drop_wants
+		case $? in
+			0) ;;
+			1) _warn "The line Wants=seerr.service could not be taken out of $SYSTEMD_DIR/seerr-proxy.service: with it, systemd can start Seerr together with the proxy while Seerr is stopped for the restore." ;;
+			*) _warn "systemd could not be made to read seerr-proxy.service again (systemctl --user daemon-reload failed), so it can still start Seerr together with the proxy while Seerr is stopped for the restore. The line Wants=seerr.service was taken out of $SYSTEMD_DIR/seerr-proxy.service." ;;
+		esac
+	fi
 	[[ $proxy_stays -eq 1 ]] || systemctl --user stop seerr-proxy 2> /dev/null
 	systemctl --user stop seerr 2> /dev/null
 	# A running program could write the changed state back over the restored one
@@ -3450,7 +3601,14 @@ _txn_restore_failed() {
 	case "$1" in
 		3) _warn "Seerr or the proxy could not be stopped, so nothing was restored" ;;
 		4) _warn "The current files could not be copied aside, so nothing was restored" ;;
-		*) _warn "Not everything could be put back, so Seerr and the proxy were not started. The cause is named above" ;;
+		*)
+			# A proxy that ran before the change was not stopped for the restore
+			if _unit_is_stopped seerr-proxy; then
+				_warn "Not everything could be put back, so Seerr and the proxy were not started. The cause is named above"
+			else
+				_warn "Not everything could be put back, so Seerr was not started. The proxy still runs, and the files it runs from may be those of the change. The cause is named above"
+			fi
+			;;
 	esac
 	_txn_name_stopped
 	_info "The backup from before the change is in $BACKUP_DIR"
@@ -3641,6 +3799,28 @@ _resolve_latest_tag() {
 	LATEST_RELEASE_TAG="$tag"
 }
 
+# True when the proxy of a first install that was not finished is there: a build is unfinished, no
+# unit of Seerr was ever written, and the proxy has a unit or runs. The run of that install can
+# still be going. Not seen: the proxy of an install over an app folder that was there and is no
+# install, killed in the moment between the start of its proxy and the start of its build. Only a
+# folder that _proxy_before_build makes is said to be unfinished before the proxy starts; in one
+# that was there the build says so, and what is in that folder is not this script's to call
+# unfinished before then.
+_first_install_left_its_proxy() {
+	_app_unfinished || return 1
+	[[ ! -f "$SYSTEMD_DIR/seerr.service" ]] || return 1
+	[[ -f "$SYSTEMD_DIR/seerr-proxy.service" ]] || systemctl --user is-active --quiet seerr-proxy 2> /dev/null
+}
+
+# True when that proxy was left by a run that has ended: one that was killed outright, as every
+# other end of a first install takes its proxy away. Until the next action that changes the install
+# removes it (_recover_interrupted_install), it holds Ombi's port and says that Seerr is being
+# installed. Looking does not remove it: Status / Help and the menu only say that it is there.
+_first_install_was_left() {
+	_first_install_left_its_proxy || return 1
+	! _lock_holder_runs "$(cat "$LOCK_FILE" 2> /dev/null)"
+}
+
 # A build that was killed outright (kill -9, out of memory, reboot) cannot clean up after itself:
 # the unfinished build stays in $SEERR_DIR and the last working install in $SEERR_PREVIOUS_DIR.
 # A build says in BUILD_FLAG that it has not finished. Only with that file in $SEERR_DIR is the
@@ -3650,7 +3830,7 @@ _resolve_latest_tag() {
 # is removed while an app folder holds settings or a database, which may be the only copy there is,
 # and nothing is changed while Seerr runs. What is found is then said, and left as it is.
 _recover_interrupted_install() {
-	local started=0 folder state line tag="" what="a build"
+	local started=0 folder state line tag="" what="a build" proxy_left=0
 	_app_unfinished || return 0
 	while IFS= read -r line || [[ -n $line ]]; do
 		[[ $line != TAG=* ]] || tag="${line#TAG=}"
@@ -3660,19 +3840,22 @@ _recover_interrupted_install() {
 	# A first install behind the proxy starts the proxy for its build, and takes it away again when
 	# the build fails. One that was killed could not. With no Seerr service there is nothing
 	# installed for that proxy to serve, and Ombi cannot be turned on again while it holds Ombi's port.
-	if [[ ! -f "$SYSTEMD_DIR/seerr.service" ]] \
-		&& { [[ -f "$SYSTEMD_DIR/seerr-proxy.service" ]] || systemctl --user is-active --quiet seerr-proxy 2> /dev/null; }; then
+	if _first_install_left_its_proxy; then
 		if _quietly _disable_proxy_service; then
 			_info "The subpath proxy that the unfinished install had started was stopped and removed"
 		else
 			_warn "The subpath proxy that the unfinished install had started could not be removed. To stop it: systemctl --user disable --now seerr-proxy"
+			proxy_left=1
 		fi
 	fi
 
 	if [[ ! -d $SEERR_PREVIOUS_DIR ]]; then
-		# A folder that was made for that proxy alone is no build: it goes, and nothing is said of it
-		if _app_holds_only_the_proxy && _app_drop_if_only_the_proxy; then
-			return 0
+		# A folder that was made for that proxy alone is no build: it goes, and nothing is said of
+		# it. It stays, with the script in it, for a proxy that could not be removed: that unit is
+		# still enabled, and would fail at every start without its script.
+		if _app_holds_only_the_proxy; then
+			[[ $proxy_left -eq 0 ]] || return 0
+			! _app_drop_if_only_the_proxy || return 0
 		fi
 		_warn "$SEERR_DIR holds $what that was not finished, and there is no app folder from before it to put back"
 		_info 'It was left as it is. "Reinstall / Update" builds the app again.'
@@ -3723,11 +3906,16 @@ _recover_interrupted_install() {
 
 # True when the app folder holds no more than the proxy's script and the word that its build is not
 # finished: the folder that _proxy_before_build makes where there is none, for the proxy to run from
-# through a first build. It is no install.
+# through a first build. It is no install. A folder whose names cannot be listed is not known to
+# hold no more, and find prints nothing of it: so it has to be one that can be listed, and find has
+# to end well.
 _app_holds_only_the_proxy() {
+	local more
 	_app_unfinished || return 1
-	[[ -d $SEERR_DIR && ! -L $SEERR_DIR ]] || return 1
-	[[ -z "$(find "$SEERR_DIR" -mindepth 1 -maxdepth 1 ! -name proxy.mjs ! -name "${BUILD_FLAG##*/}" -print -quit 2> /dev/null)" ]]
+	[[ -d $SEERR_DIR && ! -L $SEERR_DIR && -r $SEERR_DIR && -x $SEERR_DIR ]] || return 1
+	more="$(find "$SEERR_DIR" -mindepth 1 -maxdepth 1 ! -name proxy.mjs ! -name "${BUILD_FLAG##*/}" -print -quit 2> /dev/null)" \
+		|| return 1
+	[[ -z $more ]]
 }
 
 # Remove the app folder where it holds no more than that: it was made for the proxy of a first
@@ -3763,7 +3951,10 @@ _build_make_way() {
 	# that it did not finish, so it says so now and takes the word back at its end
 	{ began="$(date +%Y%m%d-%H%M%S)" && printf 'TAG=%s\nTIME=%s\n' "$REL_TAG" "$began" > "$BUILD_FLAG"; } 2>> "$log" \
 		|| _fail "Could not record in $BUILD_FLAG that this build is not finished, so nothing was built."
-	# Without it the proxy runs on all the same, and what follows the build writes the script anew
+	# Without it the proxy runs on all the same, and what follows the build writes the script anew.
+	# Its name is safe through "next build": Next.js takes a file named "proxy" for its own only
+	# beside the pages folder, which is src/pages in Seerr and not the app folder, and only with
+	# one of its page extensions, which .mjs is not.
 	[[ -z $script || ! -f $script || -L $script ]] || cp -p "$script" "$SEERR_DIR/proxy.mjs" 2>> "$log" || true
 }
 
@@ -4797,8 +4988,46 @@ const newServer = () => {
   return server;
 };
 
+// True once the proxy was told to end: no address is tried again after that
+let stopping = false;
+
+// Listen on one address. While another program holds the port there, the proxy stays up and tries
+// again each second, so that it takes the port as soon as it is free. A proxy that ended over it
+// would be started again by systemd a few times only (the unit's start limit), and the port, where
+// the host sends what is meant for Seerr, would then stay free for any account of the host until
+// somebody ran the script. It says so once, not at each try. Any other error is the caller's.
+// host = the address  held = what to say once while the port is held there
+// listening = called when it listens  failed = called with any other error
+const PORT_RETRY_MS = 1000;
+const listenAt = (host, held, listening, failed) => {
+  const server = newServer();
+  let said = false;
+  server.on('listening', () => {
+    said = false;
+    listening();
+  });
+  server.on('error', (err) => {
+    if (err.code !== 'EADDRINUSE' || server.listening) {
+      failed(err);
+      return;
+    }
+    if (!said) {
+      said = true;
+      console.error(held(err));
+    }
+    setTimeout(() => {
+      if (stopping) return;
+      // As Node's manual has it for this error: closed first, then asked to listen again
+      server.close();
+      server.listen(LISTEN_PORT, host);
+    }, PORT_RETRY_MS);
+  });
+  server.listen(LISTEN_PORT, host);
+};
+
 for (const sig of ['SIGTERM', 'SIGINT']) {
   process.on(sig, () => {
+    stopping = true;
     let open = servers.length;
     // A server that never listened is closed already, and says so to the same function
     for (const server of servers) {
@@ -4810,25 +5039,42 @@ for (const sig of ['SIGTERM', 'SIGINT']) {
   });
 }
 
-newServer().listen(LISTEN_PORT, LOOPBACK, () => {
-  const target = TARGET_HOST === LOOPBACK ? '' : TARGET_HOST;
-  console.log(`Seerr subpath proxy listening on http://${LOOPBACK}:${LISTEN_PORT} -> ${target}:${TARGET_PORT} (base: ${BASE_PATH})`);
-});
+// The address the proxy is for. Any error but a port that is held ends the proxy with that error,
+// as before, and systemd starts it again.
+listenAt(
+  LOOPBACK,
+  (err) =>
+    `Could not listen on ${LOOPBACK}:${LISTEN_PORT}: another program holds the port (${err.message}). ` +
+    'The proxy stays up and tries again each second.',
+  () => {
+    const target = TARGET_HOST === LOOPBACK ? '' : TARGET_HOST;
+    console.log(`Seerr subpath proxy listening on http://${LOOPBACK}:${LISTEN_PORT} -> ${target}:${TARGET_PORT} (base: ${BASE_PATH})`);
+  },
+  (err) => {
+    throw err;
+  }
+);
 
 // The second address is an extra: when it cannot be listened on, that is said and 127.0.0.1 goes on
-// serving. It is tried once, so a restart of the proxy is what tries it again.
+// serving. A port that is held there is tried again each second as well. After any other error,
+// as for an address this machine does not have, a restart of the proxy is what tries it again.
 if (LISTEN_HOST && LISTEN_HOST !== LOOPBACK) {
-  const second = newServer();
-  second.on('error', (err) => {
-    console.error(
-      `Could not listen on ${LISTEN_HOST}:${LISTEN_PORT} (${err.message}). ` +
-        `The proxy goes on serving on ${LOOPBACK}:${LISTEN_PORT} alone. ` +
-        'To try that address again, restart it: systemctl --user restart seerr-proxy'
-    );
-  });
-  second.listen(LISTEN_PORT, LISTEN_HOST, () => {
-    console.log(`Seerr subpath proxy also listening on http://${LISTEN_HOST}:${LISTEN_PORT}`);
-  });
+  listenAt(
+    LISTEN_HOST,
+    (err) =>
+      `Could not listen on ${LISTEN_HOST}:${LISTEN_PORT}: another program holds the port (${err.message}). ` +
+      `The proxy goes on serving on ${LOOPBACK}:${LISTEN_PORT} alone, and tries that address again each second.`,
+    () => {
+      console.log(`Seerr subpath proxy also listening on http://${LISTEN_HOST}:${LISTEN_PORT}`);
+    },
+    (err) => {
+      console.error(
+        `Could not listen on ${LISTEN_HOST}:${LISTEN_PORT} (${err.message}). ` +
+          `The proxy goes on serving on ${LOOPBACK}:${LISTEN_PORT} alone. ` +
+          'To try that address again, restart it: systemctl --user restart seerr-proxy'
+      );
+    }
+  );
 }
 EOF
 }
@@ -5699,9 +5945,13 @@ _json_same() {
 
 # Print one line for each value that differs, secrets masked: a key by all but its last four
 # characters, and every text among the notification settings whole, as a password there can be
-# short and an address can hold a token in any place. So are the name and the password of the proxy
-# among the network settings: the name is as much a secret as the password. Where that proxy is and
-# what goes past it (hostname, port, bypassFilter) are shown as any other setting.
+# short and an address can hold a token in any place. So is everything under the proxy among the
+# network settings, of whatever kind, but the fields that are known to be plain: where that proxy is,
+# what goes past it and whether it is used (hostname, port, bypassFilter, enabled, useSsl,
+# bypassLocalAddresses, each directly under network.proxy). The name is as much a secret as the
+# password, a proxy that is not the object Seerr writes (one address, a list) can hold both in any
+# place, and so can a field this script does not know. A text in a plain field that holds an "@" is
+# masked as well: an address can carry a name and a password in front of it.
 # $1 = old file  $2 = new file
 _settings_diff_report() {
 	local report
@@ -5711,8 +5961,14 @@ _settings_diff_report() {
         def leaves: . as $doc | [paths | select(. as $p | $doc | getpath($p) | leaf)];
         def secret: [.[] | strings |
             test("apikey|token|password|secret|authpass|webhookurl|botapi|authheader|private"; "i")] | any;
-        def shown($hidden; $whole):
+        def proxy_plain: length == 3 and (.[2] as $field |
+            ["hostname", "port", "bypassFilter", "enabled", "useSsl", "bypassLocalAddresses"] | any(. == $field));
+        def shown($p; $hidden; $whole):
             if . == "" then "\"\""
+            elif $p[0:2] == ["network", "proxy"]
+                and ((($p | proxy_plain) | not) or (type == "string" and test("@"))) then
+                # Nothing is in a null, nor in the empty list or object that a leaf can be
+                (if . == null or type == "object" or type == "array" then tojson else "****" end)
             elif $whole and type == "string" then "****"
             elif $hidden then (tostring | if length > 8 then "****" + .[-4:] else "****" end)
             elif type == "string" then (tojson | .[1:-1])
@@ -5724,14 +5980,13 @@ _settings_diff_report() {
         ($b + ($a - $b))[] as $p |
         ($p | tojson) as $id |
         ($p | secret) as $hidden |
-        ($p[0] == "notifications"
-            or ($p[0:2] == ["network", "proxy"] and ($p[2] == "user" or $p[2] == "password"))) as $whole |
+        ($p[0] == "notifications") as $whole |
         (try ($old | getpath($p)) catch null) as $was |
         (try ($new | getpath($p)) catch null) as $is |
         # A container that gained or lost its content is reported by what is inside it
         select((($was | filled) or ($is | filled)) | not) |
         select($in_old[$id] != $in_new[$id] or $was != $is) |
-        "\($p | path_name): \(if $in_old[$id] then ($was | shown($hidden; $whole)) else "(not set)" end) \u2192 \(if $in_new[$id] then ($is | shown($hidden; $whole)) else "(not set)" end)"
+        "\($p | path_name): \(if $in_old[$id] then ($was | shown($p; $hidden; $whole)) else "(not set)" end) \u2192 \(if $in_new[$id] then ($is | shown($p; $hidden; $whole)) else "(not set)" end)"
         ' "$1" "$2")" || return 1
 	printf '%s\n' "${report:-nothing to change}"
 }
@@ -5820,7 +6075,9 @@ _settings_apply() {
 			if ! systemctl --user stop seerr; then
 				rm -f "$work"
 				_warn "Could not stop Seerr, so settings.json was left unchanged"
-				# The stop may have taken effect all the same
+				# The stop may have taken effect all the same. systemd counts every start: the count
+				# is put back first, as before every start by this script.
+				systemctl --user reset-failed seerr.service 2> /dev/null
 				systemctl --user start seerr || _warn "Could not start Seerr again. Check $LOG_DIR/seerr-runtime.log"
 				return 1
 			fi
@@ -5874,6 +6131,7 @@ _settings_apply() {
 
 	if [[ $stopped -eq 1 ]]; then
 		_step "Starting Seerr again..."
+		systemctl --user reset-failed seerr.service 2> /dev/null
 		systemctl --user start seerr || _warn "Could not start Seerr again. Check $LOG_DIR/seerr-runtime.log"
 	fi
 	return "$rc"
@@ -6392,6 +6650,11 @@ _chk_service() {
 	elif [[ "$(systemctl --user is-enabled seerr.service 2> /dev/null)" != "enabled" ]]; then
 		detail="seerr.service is not enabled"
 		fix="enable and start Seerr: systemctl --user enable --now seerr. If Seerr does not stay up, read $log. If that does not explain it, $(_chk_fix_update)"
+	elif [[ "$(systemctl --user is-active seerr.service 2> /dev/null)" == "failed" ]]; then
+		# It failed at each of its last starts (the unit's StartLimitBurst), so starting it is likely
+		# to end the same way: the log comes first
+		detail="seerr.service has failed, and systemd no longer starts it again"
+		fix="read $log, which says why Seerr stops. To start it again: $START_FAILED_SEERR. If that does not explain it, $(_chk_fix_update)"
 	elif [[ "$(systemctl --user is-active seerr.service 2> /dev/null)" != "active" ]]; then
 		detail="seerr.service is not running"
 		fix="start Seerr: systemctl --user start seerr. If Seerr does not stay up, read $log. If that does not explain it, $(_chk_fix_update)"
@@ -6620,6 +6883,8 @@ _chk_initialized() {
 			detail="could not tell: Seerr is not running"
 			why="Seerr is not running, so it was not asked whether it is set up."
 			fix="$start"
+			[[ $MEDIA_SEERR_ABSENT != "failed" ]] \
+				|| fix="start Seerr ($START_FAILED_SEERR), then open Status / Help again"
 		fi
 	else
 		detail="could not tell: the program on port $DET_PORT is not known to be this account's seerr service"
@@ -6693,11 +6958,12 @@ _chk_sqlite() {
 # the port is not free, and nothing is taken from the proxy. Any other is unnamed: a listener is
 # there, so the port is not free, and it is this account's without a name, or nothing says whose it
 # is. PORT_HOLDER_ELSEWHERE is 1 where, whatever the state, a listener of another account is on the
-# port at an address that a connection to 127.0.0.1 does not reach.  $1 = port
+# port at an address that a connection to 127.0.0.1 does not reach. PORT_HOLDER_OURS is 1 where,
+# whatever the state, this script's proxy is among the listeners.  $1 = port
 _port_holder() {
 	local out line local_address rest name pid main="" active="" ours="" other="" hidden=0 listed
 	local entry='\("([^"]*)",pid=([0-9]+)(.*)$'
-	PORT_HOLDER_STATE=unknown PORT_HOLDER_NAME="" PORT_HOLDER_ELSEWHERE=0
+	PORT_HOLDER_STATE=unknown PORT_HOLDER_NAME="" PORT_HOLDER_ELSEWHERE=0 PORT_HOLDER_OURS=0
 	[[ $1 =~ ^[0-9]+$ ]] || return 0
 	out="$(ss -Hltnp 2> /dev/null)" || return 0
 
@@ -6724,6 +6990,7 @@ _port_holder() {
 
 	[[ $hidden -eq 0 ]] || _listener_owner "$1" 127.0.0.1
 	[[ $hidden -eq 0 ]] || PORT_HOLDER_ELSEWHERE="$LISTENER_ELSEWHERE"
+	[[ -z $ours ]] || PORT_HOLDER_OURS=1
 	if [[ -n $other ]]; then
 		PORT_HOLDER_STATE=other PORT_HOLDER_NAME="$other"
 	elif [[ -n $ours ]]; then
@@ -6874,16 +7141,31 @@ _chk_ombi_stopped() {
 }
 
 _chk_proxy_service() {
-	local detail="" restarts
+	local detail="" restarts port why="Without the proxy, $OMBI_BASE_PATH does not reach Seerr."
 	if [[ ! -f "$SYSTEMD_DIR/seerr-proxy.service" ]]; then
 		detail="seerr-proxy.service does not exist"
 	elif [[ "$(systemctl --user is-enabled seerr-proxy.service 2> /dev/null)" != "enabled" ]]; then
 		detail="seerr-proxy.service is not enabled"
+	elif [[ "$(systemctl --user is-active seerr-proxy.service 2> /dev/null)" == "failed" ]]; then
+		# It failed at each of its last starts (the unit's StartLimitBurst). The action that is the
+		# fix starts it again.
+		detail="seerr-proxy.service has failed, and systemd no longer starts it again"
+		# shellcheck disable=SC2088 # text for the user, not a path to expand
+		why+=' ~/.logs/seerr-proxy.log says why the proxy stops.'
 	elif [[ "$(systemctl --user is-active seerr-proxy.service 2> /dev/null)" != "active" ]]; then
 		detail="seerr-proxy.service is not running"
+	else
+		# The service runs. A proxy whose port another program holds stays up and waits for it, so
+		# that it does not listen: who holds the port is said by the check of the port.
+		port="$(_env_conf_get Environment=PROXY_PORT "$SYSTEMD_DIR/seerr-proxy.service")"
+		_proxy_listens "$port"
+		if [[ $? -eq 1 ]]; then
+			detail="seerr-proxy.service runs, but the proxy does not listen: another program holds port $port"
+			why+=" The proxy tries the port again each second, and takes it as soon as it is free."
+		fi
 	fi
 	if [[ -n $detail ]]; then
-		_chk_add proxy_service proxy problem 1 "$detail" "Without the proxy, $OMBI_BASE_PATH does not reach Seerr." \
+		_chk_add proxy_service proxy problem 1 "$detail" "$why" \
 			"$(_chk_fix_proxy)"
 	else
 		detail="enabled and running"
@@ -6915,6 +7197,22 @@ _chk_proxy_config() {
 		# The ports, the addresses and the path are stated above the checks of the proxy, once
 		_chk_add proxy_config proxy pass 0 "match the configuration above" "" "$(_chk_fix_proxy)"
 	fi
+}
+
+# Whether the proxy's own process listens on a port, at whatever address. Status 0: it does. 1: it
+# is not seen there, and another program is known to hold the port, so the proxy waits for it
+# (proxy.mjs stays up and tries the port again each second). 2: neither is known. No listener is
+# seen, as where the proxy has only just been started; or one that ss names no process for and that
+# nothing says is another account's, which on a host where ss names none is the proxy itself; or the
+# ports could not be read. Only what is known counts as 1: this is asked of a proxy that may be well.
+# Sets what _port_holder sets.  $1 = port
+_proxy_listens() {
+	_port_holder "$1"
+	[[ $PORT_HOLDER_OURS -ne 1 ]] || return 0
+	case "$PORT_HOLDER_STATE" in
+		other | hidden) return 1 ;;
+	esac
+	return 2
 }
 
 _chk_port_owner() {
@@ -6981,8 +7279,8 @@ _chk_proxy_answers() {
 }
 
 # Ask the proxy at the second address its unit has it listen on, the subnet address. The proxy goes
-# on without that address when it could not listen on it as it started, so that the unit names the
-# address does not say that the proxy is there. Not critical: the proxy serves 127.0.0.1 all the
+# on without that address while it cannot listen on it, so that the unit names the address does not
+# say that the proxy is there. Not critical: the proxy serves 127.0.0.1 all the
 # same, which is where most hosts' route for Ombi leads. No row when the unit names no such address.
 _chk_proxy_subnet() {
 	local port also url fix="run 'systemctl --user restart seerr-proxy', then read $LOG_DIR/seerr-proxy.log"
@@ -7228,6 +7526,11 @@ _check_linger() {
 	fi
 }
 
+# The command that starts a Seerr whose unit is "failed": systemd has given up on it after it failed
+# at each of its last starts, and refuses it a start by hand as well until its count of starts is
+# put back
+START_FAILED_SEERR="systemctl --user reset-failed seerr && systemctl --user start seerr"
+
 # Write seerr.service in this script's form  $1 = the node to run it with
 # UMask: Seerr writes settings.json, which holds API keys, anew with the mode its umask leaves, so
 # the 600 this script gives the file would not last under the umask systemd gives a service.
@@ -7235,6 +7538,16 @@ _check_linger() {
 # Seerr that dies a few seconds into each start is started over and over without a pause. With the
 # pause such a service is "activating" between two starts, which _wait_for_seerr, the first sign-in
 # and Status / Help each read as not running yet.
+# StartLimitIntervalSec and StartLimitBurst: with that pause, systemd's own limit of five starts in
+# ten seconds is never met, and a Seerr that fails at every start would be started for ever. Five
+# starts in a minute are met by one that dies within seven seconds of each start: the sixth start
+# is refused, and the unit is "failed", which each of those three reads as not running. One that
+# dies later in each start is started again and again as before, and is seen by its restarts.
+# systemd counts every start, one by hand or by this script as well, and refuses any until the
+# minute is over or the count is put back: so this script runs "reset-failed" before each start of
+# its own, and names that command where it tells the user to start a unit that has failed
+# (START_FAILED_SEERR). The minute is no longer than that, so that Seerr started again by hand a
+# few times in a row does not meet the limit.
 _write_seerr_unit() {
 	local node_bin="$1"
 	mkdir -p "$SYSTEMD_DIR" || return 1
@@ -7243,6 +7556,8 @@ _write_seerr_unit() {
 Description=Seerr Service
 Wants=network-online.target
 After=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 EnvironmentFile=${SEERR_DIR}/env.conf
@@ -7352,6 +7667,13 @@ _print_ready() {
 # and connects to Seerr there. Only for another address does the unit name one: the proxy then
 # connects to Seerr at it and listens on it as well. It has to be one address: anything else, the
 # address that stands for every interface among it, is refused before a file is written.
+# The proxy is started again one second after it failed, not five as Seerr is: while it is down its
+# port is free for another account of the host, and no slow start of its own speaks for a longer
+# pause. One that fails at every start is given up on after five starts in half a minute and is
+# "failed": otherwise each start would write its error to the log, for ever. A port that another
+# program holds, as an Ombi that was turned on again does, is no such failure: the proxy stays up
+# and takes the port as soon as it is free (listenAt in proxy.mjs), where one that was given up on
+# would leave the port free for any account until somebody ran this script.
 # The unit names the files that say a change is in progress (CHANGE_FILES): the marker of a change,
 # the flag of a build that is not finished, and the record of what was stopped for the backup, which
 # is there from before Seerr is stopped until the marker is written. No run that ends leaves that
@@ -7377,6 +7699,8 @@ _proxy_write() {
 [Unit]
 Description=Seerr Subpath Proxy
 After=seerr.service
+StartLimitIntervalSec=30
+StartLimitBurst=5
 
 [Service]
 Environment=PROXY_PORT=${proxy_port}
@@ -7384,7 +7708,7 @@ Environment=TARGET_PORT=${target_port}
 Environment=BASE_PATH=${OMBI_BASE_PATH}
 ${addresses}Type=exec
 Restart=on-failure
-RestartSec=5
+RestartSec=1
 UMask=0077
 Environment=CHANGE_FILES=${MARKER_FILE}:${BUILD_FLAG}:${STOPPED_FILE}
 ExecStart=${node_bin} ${SEERR_DIR}/proxy.mjs
@@ -7435,14 +7759,19 @@ _proxy_note_running() {
 	PROXY_RUNS_FROM="$(_proxy_runs_from)" || PROXY_RUNS_FROM=""
 }
 
+# True when the proxy runs, as the process that was noted, from its files as they are now
+_proxy_runs_as_noted() {
+	local now
+	now="$(_proxy_runs_from)" || return 1
+	[[ -n $now && $now == "$PROXY_RUNS_FROM" ]]
+}
+
 # Have the proxy run from its files as they are now: it is started where it does not run, started
 # again where it runs from other files or this run does not know from which, and left alone where
 # it is the process that was noted, with the files that were noted. systemd has read the unit by
 # now (_proxy_write). Status 1 when it could not be started.
 _proxy_up() {
-	local now
-	now="$(_proxy_runs_from)" || now=""
-	[[ -z $now || $now != "$PROXY_RUNS_FROM" ]] || return 0
+	! _proxy_runs_as_noted || return 0
 	# A unit that crashed over and over is refused a start until this. It fails for a unit that did not.
 	systemctl --user reset-failed seerr-proxy.service 2> /dev/null
 	systemctl --user restart seerr-proxy || return 1
@@ -7463,11 +7792,26 @@ _proxy_before_build() {
 		{ mkdir -p "$SEERR_DIR" && printf 'TAG=%s\nTIME=%s\n' "${REL_TAG:-}" "$(date +%Y%m%d-%H%M%S)" > "$BUILD_FLAG"; } 2>> "$log" \
 			|| _fail "Could not create $SEERR_DIR for the subpath proxy"
 	fi
-	_step "Starting the subpath proxy, which holds its port through the build..."
 	_proxy_write "$proxy_port" "$port" "$SEERR_NODE_BIN" "$host" || _fail "The subpath proxy could not be set up"
 	systemctl --user enable seerr-proxy > /dev/null 2>&1 \
 		|| _warn "Could not enable seerr-proxy.service to start automatically"
+	if _proxy_runs_as_noted; then
+		_proxy_port_held_note "$proxy_port" \
+			|| _step "The subpath proxy keeps running: it holds its port through the build."
+		return 0
+	fi
+	_step "Starting the subpath proxy, which holds its port through the build..."
 	_proxy_up || _fail "seerr-proxy.service could not be started"
+	_proxy_port_held_note "$proxy_port" || true
+}
+
+# Say that the proxy runs without its port, where another program is seen to hold it: the proxy
+# stays up and waits for the port. Status 1, and nothing said, where that is not seen.
+# $1 = the proxy's port
+_proxy_port_held_note() {
+	_proxy_listens "$1"
+	[[ $? -eq 1 ]] || return 1
+	_warn "The subpath proxy runs, but another program${PORT_HOLDER_NAME:+ ($PORT_HOLDER_NAME)} holds port $1: the proxy takes the port as soon as it is free."
 }
 
 # $1 = 1 when the host has no route for Ombi yet, so that Ombi is installed first
@@ -7816,10 +8160,18 @@ INSTALL_PROXY_EARLY=0
 _install_proxy_drop() {
 	[[ $INSTALL_PROXY_EARLY -eq 1 ]] || return 0
 	INSTALL_PROXY_EARLY=0
-	_quietly _disable_proxy_service \
-		|| _warn "The subpath proxy that this install had started could not be removed. Before Ombi is turned on again, stop it: systemctl --user disable --now seerr-proxy"
-	# The folder that was made for it, where the build has put nothing into it yet
-	_app_drop_if_only_the_proxy || true
+	if ! _quietly _disable_proxy_service; then
+		_warn "The subpath proxy that this install had started could not be removed. Before Ombi is turned on again, stop it: systemctl --user disable --now seerr-proxy"
+		# That unit is still enabled, and would fail at every start without its script: the script
+		# stays, and the folder it is in
+		return 0
+	fi
+	# The folder that was made for it, where the build has put nothing into it yet. Not where the
+	# build has moved a folder aside that was there before, which is no install then, as one with
+	# an env.conf alone: the new folder says that a build was not finished, and only by that word
+	# does the next run put the folder from before back (_recover_interrupted_install). Without it
+	# the install after that would clear the folder from before away, with what the user kept in it.
+	[[ -e $SEERR_PREVIOUS_DIR || -L $SEERR_PREVIOUS_DIR ]] || _app_drop_if_only_the_proxy || true
 }
 
 # A first install has no rollback to say that Ombi was left off. So from here until
@@ -8405,7 +8757,9 @@ _action_settle_proxy_port() {
 # connection and says nothing costs a try all the time curl is given. So each try is given no more
 # than what is left, and no pause runs past the end. The tries are counted all the same, and 30 are
 # the most: a clock that is set back while this waits would otherwise leave the wait without an end.
-# A proxy that is not running is not waited for. Decides nothing: the checks that follow do.
+# A proxy that is not running is not waited for. An answer from the port while another program is
+# seen to hold it is not the proxy's, which then waits for the port and takes it once it is free: the
+# wait goes on, as for a port that does not answer. Decides nothing: the checks that follow do.
 # $1 = the proxy's port
 _action_wait_for_proxy() {
 	local port="$1" began="$SECONDS" tries left rc state
@@ -8418,7 +8772,10 @@ _action_wait_for_proxy() {
 		rc=0
 		curl -s -o /dev/null --noproxy '*' --max-time "$((left < 3 ? left : 3))" \
 			"http://127.0.0.1:${port}${OMBI_BASE_PATH}/api/v1/status" 2> /dev/null || rc=$?
-		[[ $rc -ne 0 ]] || return 0
+		if [[ $rc -eq 0 ]]; then
+			_proxy_listens "$port"
+			[[ $? -eq 1 ]] || return 0
+		fi
 		state="$(systemctl --user is-active seerr-proxy 2> /dev/null || true)"
 		[[ $state != "failed" && $state != "inactive" ]] || return 0
 		((SECONDS - began < 14)) || break
@@ -8600,7 +8957,13 @@ _action_proxy() {
 	_seerr_unit_refresh "$node_bin"
 	case $? in
 		0) ;;
-		1) restart=1 ;;
+		1)
+			restart=1
+			# Whatever was in the unit: this script cannot tell a line of an earlier version of
+			# itself from one that the user added. The backup of this change has the unit as it was.
+			[[ ! -f "$BACKUP_DIR/units/seerr.service" ]] \
+				|| _info "seerr.service was written anew in the form this script gives it. Lines that were added to it by hand, if there were any, are no longer in it. The unit as it was is kept in $BACKUP_DIR/units/seerr.service"
+			;;
 		*) _fail "Could not write $SYSTEMD_DIR/seerr.service" ;;
 	esac
 
@@ -8863,7 +9226,7 @@ _auto_config_change() {
 	local mode="$1" node_bin="$2" links="$3" leave_stopped="${4:-0}" proxy_port="" base_path="" listen_all=""
 
 	# Back up. From here a failure or an interrupt undoes everything. Data in the app folder makes
-	# the backup a full one, for which Seerr and the proxy are stopped.
+	# the backup a full one, for which Seerr is stopped. A proxy that runs is left running.
 	_txn_begin settings 0
 	# The change has begun: whatever ends it from here undoes it, and says so
 	FAIL_KEPT_CHANGE=""
@@ -9256,9 +9619,14 @@ _status_print_guidance() {
 	fi
 }
 
-# A run that was killed while it had Seerr stopped for its backup had changed nothing yet and left
-# no marker: only the record of what it had stopped, which the next action that changes the install
-# reads and starts again (_recover_stopped_units). Says what of it is still down and what starts it.
+# A run that was killed while it had Seerr stopped for its backup had not begun to change Seerr and
+# left no marker: only the record of what it had stopped, which the next action that changes the
+# install reads and starts again (_recover_stopped_units). Says what of it is still down and what
+# starts it. That the run had changed nothing at all would not be true: by then it can have dealt
+# with a run before it, taken the line Wants=seerr.service out of the proxy's unit, made a backup,
+# moved or removed an app folder that an earlier build had left (~/seerr.previous), and, as an
+# uninstall with that option, had the host remove Ombi. None of that leaves Seerr half changed, which
+# is what a start by hand needs.
 # Nothing is said where a marker says that a change was not finished (the next action deals with
 # both), while the run that wrote the record is still going, or once everything runs again. Looking
 # changes nothing: the record stays for the next action.
@@ -9281,7 +9649,7 @@ _status_stopped_note() {
 	else
 		_warn "An earlier run was killed while it had $had stopped for a backup, and $down is still stopped"
 	fi
-	_info "That run had changed nothing. To start $what now, run: systemctl --user start $down"
+	_info "That run left nothing of Seerr half changed. To start $what now, run: systemctl --user start $down"
 	_info "Otherwise the next action you run starts $it again first, unless that is \"Uninstall Seerr\"."
 }
 
@@ -9299,6 +9667,11 @@ _status_print_notes() {
 	[[ ! -f $MARKER_FILE ]] \
 		|| _warn "An earlier change was not finished. The next action you run deals with it first."
 	_status_stopped_note
+	if _first_install_was_left; then
+		_warn "An install of Seerr behind the subpath proxy was not finished, and the proxy it had started is still there. It holds Ombi's port, and tells a browser that Seerr is being installed or updated."
+		_info 'To go on, run "Install Seerr", which takes that proxy away first.'
+		_info "To take it away without installing: systemctl --user disable --now seerr-proxy"
+	fi
 	# Left by a run that turned Ombi off and could tell nobody. Behind a proxy that works, Ombi is
 	# meant to be off. Looking changes nothing: the record stays for the next action.
 	if [[ -f $OMBI_OFF_FILE ]] && ! { [[ $DET_INSTALLED -eq 1 && $DET_MODE -eq 1 ]] && _checks_critical_ok; }; then
@@ -9322,14 +9695,16 @@ _action_status() {
 	_status_print_notes
 }
 
-# Status 0 when the menu should point to Status / Help: a quick check is a problem or an earlier
-# change was not finished. It prints nothing and no check of it makes a network request. One fix
+# Status 0 when the menu should point to Status / Help: a quick check is a problem, an earlier
+# change was not finished, or a first install that was killed left its proxy. It prints nothing and
+# no check of it makes a network request. One fix
 # does: where settings that are not valid have an older copy, it asks Seerr whether it is set up, to
 # name an action the menu lists (_chk_fix_old_settings). Sets the DET_* facts.
 _status_quick_problem() {
 	local i
 	_detect > /dev/null 2>&1
 	[[ ! -f $MARKER_FILE ]] || return 0
+	! _first_install_was_left || return 0
 	_run_checks "$DET_MODE" quick > /dev/null 2>&1
 	for ((i = 0; i < ${#CHK_ID[@]}; i++)); do
 		[[ ${CHK_STATE[i]} != "problem" ]] || return 0
@@ -10209,6 +10584,11 @@ _action_uninstall() {
 	# removed
 	_marker_clear || _warn "Could not remove $MARKER_FILE"
 	rm -f "$STOPPED_FILE"
+	# From here on Seerr is removed, and the backup can be the only copy of its data: marked now, not
+	# after the removal, so that the backup of a removal that is cut off half way has the mark too.
+	# An uninstall that ended above, with nothing removed, leaves its backup without it.
+	[[ -z $BACKUP_DIR ]] || _backup_mark_uninstalled "$BACKUP_DIR" \
+		|| _warn "Could not record in $BACKUP_DIR that it is the backup of an uninstall. It is whole, but backups of later changes can clear it away: copy it elsewhere if you want to keep it."
 	_remove || left=1
 	[[ $UNINSTALL_LEFTOVERS -ne 1 ]] || _uninstall_leftovers || left=1
 	[[ $UNINSTALL_BACKUPS -ne 1 ]] || _uninstall_backups || left=1
@@ -11483,7 +11863,7 @@ _media_not_your_seerr() {
 				;;
 			failed)
 				_media_not_set_up "Seerr is not running, so this script did not sign in to it" \
-					"$start If it stops again, check $runtime_log"
+					"Start Seerr with \"Reinstall / Update\" on the menu or with $START_FAILED_SEERR, then run this again. If it stops again, check $runtime_log"
 				;;
 			*) _media_not_set_up "Seerr is not running, so this script did not sign in to it" "$start" ;;
 		esac
@@ -12033,7 +12413,9 @@ _menu() {
 
 	_status_summary
 	local problems=0
-	if _status_quick_problem && [[ $DET_INSTALLED -eq 1 ]]; then
+	# Without an install there is nothing to check, so no problem to point to: but for the proxy
+	# that a first install left when it was killed, after which nothing counts as installed
+	if _status_quick_problem && { [[ $DET_INSTALLED -eq 1 ]] || _first_install_was_left; }; then
 		problems=1
 	fi
 	local has_backups=0

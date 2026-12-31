@@ -214,13 +214,36 @@ test_both_units_keep_what_their_service_writes_private() {
     t_unit_setting seerr UMask 0077; t_unit_setting seerr-proxy UMask 0077
 }
 # systemd starts a service that failed again after a tenth of a second unless told otherwise: a Seerr
-# that dies a few seconds into each start would be started without a pause, for good
+# that dies a few seconds into each start would be started without a pause, for good. The proxy
+# waits one second only: while it is down, its port is free for another account of the host.
 test_both_units_wait_before_they_start_a_service_that_failed_again() {
     fx_ours standalone; SEERR_NODE_BIN="$HOME/.fake/bin/node"
     _service 12399 10.0.0.9 > /dev/null 2>&1; t_eq 0 "$?"
     _proxy_write 5054 12399 /usr/bin/node > /dev/null 2>&1; t_eq 0 "$?"
     t_unit_setting seerr Restart on-failure; t_unit_setting seerr-proxy Restart on-failure
-    t_unit_setting seerr RestartSec 5; t_unit_setting seerr-proxy RestartSec 5
+    t_unit_setting seerr RestartSec 5; t_unit_setting seerr-proxy RestartSec 1
+}
+# With a pause between two starts, systemd's own limit of five starts in ten seconds is never met,
+# and a service that fails at every start would be started for ever, each time with its error in the
+# log. Each unit names a limit that its pause can meet: such a service ends as "failed".
+test_both_units_give_up_on_a_service_that_fails_at_every_start() {
+    fx_ours standalone; SEERR_NODE_BIN="$HOME/.fake/bin/node"
+    _service 12399 10.0.0.9 > /dev/null 2>&1; t_eq 0 "$?"
+    _proxy_write 5054 12399 /usr/bin/node > /dev/null 2>&1; t_eq 0 "$?"
+    t_unit_start_limit seerr 60 5; t_unit_start_limit seerr-proxy 30 5
+}
+# systemd counts every start of a unit, one by this script or by hand as well, and refuses a start
+# once there were more than the unit allows in its time. So this script puts the count back
+# (reset-failed) before each start of its own: read from the script, for every line that starts or
+# restarts a unit.
+test_every_start_of_a_unit_puts_its_count_of_starts_back_first() {
+    local file="$T_ROOT/seerr.sh" n from missing="" starts=0
+    while IFS=: read -r n _; do
+        starts=$((starts + 1)); from=$((n > 15 ? n - 15 : 1))
+        sed -n "${from},${n}p" "$file" | grep -q 'systemctl --user reset-failed' || missing+="$n "
+    done < <(grep -nE '^[[:space:]]*(if ! )?systemctl --user (start|restart) ' "$file")
+    ((starts >= 12)) || _t_die "only $starts lines that start a unit were found"
+    t_eq "" "$missing" "lines of seerr.sh that start a unit with no reset-failed in the 15 lines above"
 }
 test_update_gives_the_units_of_an_install_that_is_there_the_umask() {
     s_proxy; _t_running_ours proxy; fake_unit seerr-proxy.service active enabled 4300 0
@@ -1606,6 +1629,17 @@ test_no_ready_after_a_restore_that_failed() {
     ( _action_update 0 0 1 ) > "$HOME/out" 2>&1; t_eq 1 "$?"
     t_eq "" "$(grep Ready "$HOME/out" || true)"; t_not_called '^systemctl --user start seerr'
     t_file "$MARKER_FILE"; t_contains "$(cat "$HOME/out")" "Seerr and the proxy were not started"
+}
+# A proxy that ran before the change runs on through a restore: it is not said to be stopped
+test_a_restore_that_failed_says_that_the_proxy_still_runs() {
+    _t_running_behind_todays_proxy
+    _service() { fake_unit seerr.service failed enabled; return 0; }
+    _backup_restore_all() { return 1; }
+    ( _action_update 1 0 1 ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_eq "active" "$(systemctl --user is-active seerr-proxy)"
+    local out; out="$(t_shown < "$HOME/out")"
+    t_contains "$out" "Not everything could be put back, so Seerr was not started. The proxy still runs"
+    t_eq "" "$(grep 'Seerr and the proxy were not started' <<< "$out" || true)" "$out"
 }
 # With no app folder before the change there is none to put back, and the build that failed must not
 # stay where the next run would take it for the installed version
@@ -3306,6 +3340,23 @@ test_update_leaves_a_proxy_running_whose_files_stay_the_same() {
     t_called '^build'; t_file "$HOME/seerr/proxy.mjs"
     t_eq "active active" "$(systemctl --user is-active seerr) $(systemctl --user is-active seerr-proxy)"
     t_eq 4300 "$(_t_pid_of_the_proxy)"; t_eq 0 "$(_t_proxy_starts)"; _t_the_proxy_was_not_stopped
+    # And it is not said to be started
+    local out; out="$(t_shown < "$HOME/out")"
+    t_contains "$out" "The subpath proxy keeps running: it holds its port through the build"
+    t_eq "" "$(grep 'Starting the subpath proxy' <<< "$out" || true)" "$out"
+}
+
+# A proxy whose port another program holds runs, waits for the port and does not listen: it is not
+# said to hold its port, and who holds it is named. It is not started again for that.
+test_before_a_build_a_proxy_that_waits_for_its_port_is_not_said_to_hold_it() {
+    _t_running_behind_todays_proxy
+    SEERR_NODE_BIN="$T_NODE"
+    _proxy_note_running
+    fake_listen 5054 Ombi 999
+    local out; out="$(_proxy_before_build 5054 12345 127.0.0.1 2>&1 | t_shown)"
+    t_contains "$out" "The subpath proxy runs, but another program (Ombi) holds port 5054: the proxy takes the port as soon as it is free."
+    [[ "$out" != *"holds its port through the build"* ]] || _t_die "the proxy was said to hold its port: [$out]"
+    t_eq 0 "$(_t_proxy_starts)"
 }
 
 # The unit of an earlier version of the script: the proxy is started again once, before the build,
@@ -3318,6 +3369,9 @@ test_update_starts_a_proxy_whose_files_change_again_before_the_build() {
     _called_in_order '^systemctl --user restart seerr-proxy' '^build'
     t_eq 1 "$(_t_proxy_starts)"; _t_the_proxy_was_not_stopped
     t_eq "active" "$(systemctl --user is-active seerr-proxy)"
+    local out; out="$(t_shown < "$HOME/out")"
+    t_contains "$out" "Starting the subpath proxy, which holds its port through the build"
+    t_eq "" "$(grep 'The subpath proxy keeps running' <<< "$out" || true)" "$out"
 }
 
 # Seerr is stopped while the proxy is started: its unit must not have systemd start Seerr with it
@@ -3423,6 +3477,37 @@ test_a_first_install_that_was_killed_has_its_proxy_taken_away_by_the_next_run() 
     # The folder that was made for the proxy alone goes too, and is not called a build
     t_nofile "$HOME/seerr"; t_eq "" "$(grep 'was not finished' "$HOME/out" || true)"
 }
+# Until that next run the proxy holds Ombi's port and tells a browser that Seerr is being installed.
+# Looking does not take it away: Status / Help says what is there and what to run, and the menu
+# points to it. Nothing is said while that install still runs, or once the proxy is gone.
+test_status_names_the_proxy_that_a_killed_first_install_left() {
+    s_ombi_on; fx_none
+    ( _seerr_build() { command kill -KILL "$BASHPID"; }; _action_install 1 0 ) > /dev/null 2>&1; t_eq 137 "$?"
+    : > "$HOME/.fake/calls"
+    local out
+    # The lock names the process of this test, which the killed run was a part of: here it is gone
+    ( _lock_holder_runs() { return 1; }
+      out="$(_action_status | t_shown)"
+      t_contains "$out" "An install of Seerr behind the subpath proxy was not finished, and the proxy it had started is still there."
+      t_contains "$out" "It holds Ombi's port, and tells a browser that Seerr is being installed or updated."
+      t_contains "$out" 'To go on, run "Install Seerr", which takes that proxy away first.'
+      t_contains "$out" "To take it away without installing: systemctl --user disable --now seerr-proxy"
+      _status_quick_problem; t_eq 0 "$?" "the menu points to Status / Help"
+      # The menu's own line: nothing counts as installed here, and it is shown all the same
+      _menu < <(printf 'q') > "$HOME/menu"
+      t_contains "$(t_shown < "$HOME/menu")" "Problems found: open Status / Help" ) || exit 1
+    t_file "$HOME/.config/systemd/user/seerr-proxy.service"; t_eq "active" "$(systemctl --user is-active seerr-proxy)"
+    t_not_called '^systemctl --user (stop|disable|start|restart)'
+    # While the install still runs, it is not one that was not finished
+    ( _lock_holder_runs() { [[ -n "$1" ]]; }
+      out="$(_action_status | t_shown)"; t_eq "" "$(grep 'was not finished' <<< "$out" || true)" "$out"
+      _first_install_was_left; t_eq 1 "$?"
+      _menu < <(printf 'q') > "$HOME/menu"
+      t_eq "" "$(t_shown < "$HOME/menu" | grep 'Problems found' || true)" "the menu while the install runs" ) || exit 1
+    _txn_prepare install 1 > /dev/null 2>&1
+    ( _lock_holder_runs() { return 1; }
+      out="$(_action_status | t_shown)"; t_eq "" "$(grep 'was not finished' <<< "$out" || true)" "$out" ) || exit 1
+}
 # A build that had begun in that folder is left as every unfinished build is
 test_a_first_install_that_was_killed_in_its_build_keeps_what_was_built() {
     s_ombi_on; fx_none
@@ -3432,6 +3517,72 @@ test_a_first_install_that_was_killed_in_its_build_keeps_what_was_built() {
     t_nofile "$HOME/.config/systemd/user/seerr-proxy.service"; t_eq "inactive" "$(systemctl --user is-active seerr-proxy)"
     t_file "$HOME/seerr/package.json"; t_contains "$(cat "$HOME/out")" "that was not finished"
 }
+# A proxy that could not be turned off is still enabled, and systemd starts it again from its
+# script: the script and the folder it is in stay, for the failed install and for the next run
+# after a killed one. Without the script the unit would fail at every start, every few seconds.
+_t_the_proxy_cannot_be_turned_off() {
+    # shellcheck disable=SC2329 # called by seerr.sh
+    systemctl() { [[ "$*" != "--user disable --now seerr-proxy" ]] || return 1; t_systemctl "$@"; }
+}
+_t_the_proxy_kept_its_script() {
+    t_file "$HOME/.config/systemd/user/seerr-proxy.service"; t_eq "active" "$(systemctl --user is-active seerr-proxy)"
+    t_file "$HOME/seerr/proxy.mjs"
+}
+test_a_first_install_whose_proxy_cannot_be_turned_off_leaves_it_the_script_it_runs_from() {
+    s_ombi_on; fx_none; _t_the_proxy_cannot_be_turned_off
+    ( trap _cleanup EXIT; _seerr_build() { _fail "Failed to build Seerr"; }; _action_install 1 0 ) > "$HOME/out" 2>&1
+    t_eq 1 "$?"
+    t_contains "$(t_shown < "$HOME/out")" "The subpath proxy that this install had started could not be removed."
+    _t_the_proxy_kept_its_script
+}
+test_a_killed_first_install_whose_proxy_cannot_be_turned_off_leaves_it_the_script_it_runs_from() {
+    s_ombi_on; fx_none
+    ( _seerr_build() { command kill -KILL "$BASHPID"; }; _action_install 1 0 ) > /dev/null 2>&1; t_eq 137 "$?"
+    _t_the_proxy_cannot_be_turned_off
+    _txn_prepare install 1 > "$HOME/out" 2>&1
+    t_contains "$(t_shown < "$HOME/out")" "The subpath proxy that the unfinished install had started could not be removed."
+    _t_the_proxy_kept_its_script
+    # The folder holds nothing but that script, and is not called a build
+    t_eq "" "$(grep 'was not finished' "$HOME/out" || true)" "$(cat "$HOME/out")"
+}
+
+# An app folder that is there and is no install, as one with an env.conf written by hand: the build
+# moves it to ~/seerr.previous. Where the build then ends before anything is in the new folder, the
+# new folder stays, with its word that a build was not finished. Without it the next run would not
+# put ~/seerr.previous back, and the install after that would remove it with what the user had there.
+_t_a_folder_that_is_no_install() {
+    s_ombi_on; fx_none
+    mkdir -p "$HOME/seerr"; echo 'PORT=12001' > "$HOME/seerr/env.conf"; echo mine > "$HOME/seerr/notes.txt"
+}
+_t_the_folder_was_put_back() {
+    t_eq "PORT=12001" "$(cat "$HOME/seerr/env.conf")"; t_eq "mine" "$(cat "$HOME/seerr/notes.txt")"
+    t_nofile "$SEERR_PREVIOUS_DIR"; t_nofile "$BUILD_FLAG"
+    t_nofile "$HOME/.config/systemd/user/seerr-proxy.service"; t_eq "inactive" "$(systemctl --user is-active seerr-proxy)"
+}
+test_a_first_install_whose_build_fails_leaves_the_folder_that_was_there_to_be_put_back() {
+    _t_a_folder_that_is_no_install
+    ( trap _cleanup EXIT; _seerr_build() { _build_make_way; _fail "Extraction failed"; }; _action_install 1 0 ) > "$HOME/out" 2>&1
+    t_eq 1 "$?" "$(cat "$HOME/out")"
+    # The proxy is gone, and the folder is where the build moved it, beside the unfinished one
+    t_nofile "$HOME/.config/systemd/user/seerr-proxy.service"; t_eq "inactive" "$(systemctl --user is-active seerr-proxy)"
+    t_eq "mine" "$(cat "$SEERR_PREVIOUS_DIR/notes.txt")"; t_file "$BUILD_FLAG"
+    _txn_prepare install 1 > "$HOME/out" 2>&1
+    t_contains "$(cat "$HOME/out")" "Previous Seerr install restored"
+    _t_the_folder_was_put_back
+    # And the install after that finds it in its place
+    _install_clear_previous > /dev/null 2>&1; t_eq 0 "$?"; t_eq "mine" "$(cat "$HOME/seerr/notes.txt")"
+}
+test_a_first_install_that_was_killed_leaves_the_folder_that_was_there_to_be_put_back() {
+    _t_a_folder_that_is_no_install
+    ( _seerr_build() { _build_make_way; command kill -KILL "$BASHPID"; }; _action_install 1 0 ) > /dev/null 2>&1; t_eq 137 "$?"
+    t_eq "active" "$(systemctl --user is-active seerr-proxy)"
+    t_eq "mine" "$(cat "$SEERR_PREVIOUS_DIR/notes.txt")"; t_file "$BUILD_FLAG"
+    _txn_prepare install 1 > "$HOME/out" 2>&1
+    t_contains "$(cat "$HOME/out")" "The subpath proxy that the unfinished install had started was stopped and removed"
+    t_contains "$(cat "$HOME/out")" "Previous Seerr install restored"
+    _t_the_folder_was_put_back
+}
+
 # A folder that holds anything else is never removed for holding little
 test_only_a_folder_made_for_the_proxy_alone_is_removed() {
     mkdir -p "$SEERR_DIR"; : > "$BUILD_FLAG"; echo x > "$SEERR_DIR/proxy.mjs"; echo x > "$SEERR_DIR/env.conf"
@@ -3441,6 +3592,34 @@ test_only_a_folder_made_for_the_proxy_alone_is_removed() {
     _app_drop_if_only_the_proxy; t_eq 0 "$?"; t_file "$SEERR_DIR/proxy.mjs"
     : > "$BUILD_FLAG"
     _app_drop_if_only_the_proxy; t_eq 0 "$?"; t_nofile "$SEERR_DIR"
+}
+
+# A folder whose names cannot be listed is not known to hold only the proxy: it may hold a build. It
+# is not removed, and a build moves it aside as any other folder. (Root lists every folder, so this
+# is not run as root.)
+test_a_folder_that_cannot_be_listed_is_not_taken_for_one_made_for_the_proxy_alone() {
+    [[ "$(command id -u)" -ne 0 ]] || { echo "skip: root can list every folder"; return 0; }
+    mkdir -p "$SEERR_DIR"; : > "$BUILD_FLAG"; echo x > "$SEERR_DIR/proxy.mjs"; echo half > "$SEERR_DIR/package.json"
+    # Nothing is asserted while the folder cannot be listed: the sandbox could not be removed then
+    local only dropped built log="$HOME/build.log" REL_TAG=v9.9.9
+    chmod 300 "$SEERR_DIR"
+    _app_holds_only_the_proxy; only=$?
+    _app_drop_if_only_the_proxy; dropped=$?
+    chmod 700 "$SEERR_DIR"
+    t_eq 1 "$only" "a folder that cannot be listed"; t_eq 0 "$dropped"
+    t_file "$BUILD_FLAG"; t_file "$SEERR_DIR/proxy.mjs"; t_file "$SEERR_DIR/package.json"
+    # A build does not build in it: it moves it aside
+    chmod 300 "$SEERR_DIR"
+    ( _build_make_way ) > "$HOME/out" 2>&1; built=$?
+    chmod 700 "$SEERR_DIR" "$SEERR_PREVIOUS_DIR" 2> /dev/null
+    t_eq 0 "$built" "$(cat "$HOME/out" "$log" 2> /dev/null)"
+    t_eq "half" "$(cat "$SEERR_PREVIOUS_DIR/package.json")"; t_nofile "$SEERR_DIR/package.json"
+    t_file "$BUILD_FLAG"
+    # One that can be listed and holds no more than the proxy is built in as it is
+    rm -rf "$SEERR_PREVIOUS_DIR" "$SEERR_DIR"; mkdir -p "$SEERR_DIR"; : > "$BUILD_FLAG"; echo x > "$SEERR_DIR/proxy.mjs"
+    _app_holds_only_the_proxy; t_eq 0 "$?"
+    ( _build_make_way ) > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_nofile "$SEERR_PREVIOUS_DIR"; t_file "$SEERR_DIR/proxy.mjs"
 }
 
 # An install that is there keeps its proxy when a build of it was killed: only where nothing is

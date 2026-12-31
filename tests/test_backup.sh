@@ -386,7 +386,7 @@ test_prune_keeps_the_newest_backup_of_an_uninstall() {
     local n
     for n in 1 2; do
         _fake_backup "20260101-00000$n-uninstall" full 0 0
-        echo 'ACTION=uninstall' >> "$BACKUP_ROOT/20260101-00000$n-uninstall/manifest"
+        printf 'ACTION=uninstall\nUNINSTALLED=1\n' >> "$BACKUP_ROOT/20260101-00000$n-uninstall/manifest"
     done
     for n in 3 4 5 6; do
         _fake_backup "20260101-00000$n-update" full 0 0
@@ -400,12 +400,99 @@ test_prune_keeps_the_newest_backup_of_an_uninstall() {
     _backup_prune
     t_eq "20260101-000002-uninstall 20260101-000005-update 20260101-000006-update 20260101-000007-update 20260101-000008-auto-config" "$(_backup_names)"
 }
+# An uninstall takes its backup first and can end after that with nothing removed: at a question
+# answered no, at a folder that cannot be kept, at an interrupt while the host removes Ombi. Its
+# backup is one of an install that is still there, and does not take the place of the backup of the
+# last uninstall that did remove Seerr (UNINSTALLED=1 in the manifest).
+test_prune_keeps_the_backup_of_the_last_uninstall_that_removed_seerr() {
+    fx_ours standalone; mkdir -p "$BACKUP_ROOT"
+    local n
+    _fake_backup 20260101-000001-uninstall full 0 0
+    printf 'ACTION=uninstall\nUNINSTALLED=1\n' >> "$BACKUP_ROOT/20260101-000001-uninstall/manifest"
+    _fake_backup 20260101-000002-uninstall full 0 0         # given up: nothing was removed
+    printf 'ACTION=uninstall\nREMOVAL_IS_MARKED=1\n' >> "$BACKUP_ROOT/20260101-000002-uninstall/manifest"
+    for n in 3 4 5; do
+        _fake_backup "20260101-00000$n-update" full 0 0
+        echo 'ACTION=update' >> "$BACKUP_ROOT/20260101-00000$n-update/manifest"
+    done
+    BACKUP_DIR=""
+    _backup_prune
+    # The one that was given up goes by the rules for every backup
+    t_eq "20260101-000001-uninstall 20260101-000003-update 20260101-000004-update 20260101-000005-update" "$(_backup_names)"
+    # Only the mark itself counts
+    _fake_backup 20260101-000006-uninstall full 0 0
+    printf 'ACTION=uninstall\nREMOVAL_IS_MARKED=1\nUNINSTALLED=0\n' >> "$BACKUP_ROOT/20260101-000006-uninstall/manifest"
+    _fake_backup 20260101-000007-update full 0 0; _fake_backup 20260101-000008-update full 0 0
+    _fake_backup 20260101-000009-update full 0 0
+    _backup_prune
+    t_eq "20260101-000001-uninstall 20260101-000007-update 20260101-000008-update 20260101-000009-update" "$(_backup_names)"
+}
+# A backup that an uninstall took before that mark was written has none. Where no backup has the
+# mark, the newest one that an uninstall took is kept, as it was then.
+test_prune_keeps_the_newest_backup_of_an_uninstall_from_before_the_mark() {
+    fx_ours standalone; mkdir -p "$BACKUP_ROOT"
+    local n
+    for n in 1 2; do
+        _fake_backup "20260101-00000$n-uninstall" full 0 0
+        echo 'ACTION=uninstall' >> "$BACKUP_ROOT/20260101-00000$n-uninstall/manifest"
+    done
+    for n in 3 4 5 6; do
+        _fake_backup "20260101-00000$n-update" full 0 0
+        echo 'ACTION=update' >> "$BACKUP_ROOT/20260101-00000$n-update/manifest"
+    done
+    BACKUP_DIR=""
+    _backup_prune
+    t_eq "20260101-000002-uninstall 20260101-000004-update 20260101-000005-update 20260101-000006-update" "$(_backup_names)"
+}
+# An uninstall by this script says in its backup, from the start, that it marks a removal
+# (REMOVAL_IS_MARKED). One that was given up has that line and no mark, and is no stand-in: it does
+# not take the place of the backup of a real uninstall from before the mark, which has neither.
+test_prune_keeps_an_uninstall_from_before_the_mark_over_a_later_one_that_was_given_up() {
+    fx_ours standalone; mkdir -p "$BACKUP_ROOT"
+    local n
+    _fake_backup 20260101-000001-uninstall full 0 0         # from before the mark: Seerr was removed
+    echo 'ACTION=uninstall' >> "$BACKUP_ROOT/20260101-000001-uninstall/manifest"
+    _fake_backup 20260101-000002-uninstall full 0 0         # by this script, given up
+    printf 'ACTION=uninstall\nREMOVAL_IS_MARKED=1\n' >> "$BACKUP_ROOT/20260101-000002-uninstall/manifest"
+    for n in 3 4 5; do
+        _fake_backup "20260101-00000$n-update" full 0 0
+        echo 'ACTION=update' >> "$BACKUP_ROOT/20260101-00000$n-update/manifest"
+    done
+    BACKUP_DIR=""
+    t_eq "$BACKUP_ROOT/20260101-000001-uninstall" "$(_backup_of_the_last_uninstall)"
+    _backup_prune
+    t_eq "20260101-000001-uninstall 20260101-000003-update 20260101-000004-update 20260101-000005-update" "$(_backup_names)"
+    # With nothing from before the mark, one that was given up is not kept for being an uninstall's
+    rm -rf "$BACKUP_ROOT/20260101-000001-uninstall"
+    _fake_backup 20260101-000006-uninstall full 0 0
+    printf 'ACTION=uninstall\nREMOVAL_IS_MARKED=1\n' >> "$BACKUP_ROOT/20260101-000006-uninstall/manifest"
+    t_eq "" "$(_backup_of_the_last_uninstall)"
+    for n in 7 8 9; do _fake_backup "20260101-00000$n-update" full 0 0; done
+    _backup_prune
+    t_eq "20260101-000007-update 20260101-000008-update 20260101-000009-update" "$(_backup_names)"
+}
+# The backup of an uninstall says so from the start, and that of another action does not
+test_the_backup_of_an_uninstall_says_that_a_removal_is_marked() {
+    fx_ours standalone; _detect; fake_clock
+    _backup_create uninstall full > /dev/null; t_eq 0 "$?"
+    t_eq 1 "$(_manifest_get "$BACKUP_DIR" REMOVAL_IS_MARKED)" "in the backup of an uninstall"
+    t_eq "" "$(grep '^UNINSTALLED=' "$BACKUP_DIR/manifest" || true)" "the mark before anything is removed"
+    _restore_usable "$BACKUP_DIR" || _t_die "the backup of an uninstall cannot be restored"
+    local taken="$BACKUP_DIR"
+    _backup_mark_uninstalled "$taken"; t_eq 0 "$?"
+    t_eq "1 1" "$(_manifest_get "$taken" REMOVAL_IS_MARKED) $(_manifest_get "$taken" UNINSTALLED)"
+    fake_clock_step 60
+    _backup_create update full > /dev/null; t_eq 0 "$?"
+    t_eq "" "$(grep '^REMOVAL_IS_MARKED=' "$BACKUP_DIR/manifest" || true)" "in the backup of an update"
+}
 # What made a backup is read from its manifest, as _backup_create writes it, not from its name
 test_prune_knows_the_backup_of_an_uninstall_by_its_manifest() {
     fx_ours standalone; _detect; fake_clock
     _backup_create uninstall full > /dev/null; t_eq 0 "$?"
     local n kept="$BACKUP_DIR"
     t_eq "uninstall" "$(_manifest_get "$kept" ACTION)"
+    # As the uninstall does when it goes on to remove Seerr
+    _backup_mark_uninstalled "$kept"; t_eq 0 "$?"
     for n in 1 2 3 4; do
         fake_clock_step 60
         _backup_create update full > /dev/null; t_eq 0 "$?" "backup $n"

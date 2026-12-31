@@ -641,10 +641,21 @@ test_deps_keeps_the_nvm_that_is_there_when_the_update_fails() {
 }
 
 # nvm's installer fetches with git, which can wait for ever on a network that says nothing. The fake
-# installer is run by a real bash under the real timeout.
+# installer is run by a real bash under the real timeout, and has a child that it waits for, as
+# nvm's has its git: the limit has to stop that child too.
+# shellcheck disable=SC2016 # expanded by the shell that runs the installer
+S_INSTALLER_WAITS='bash -c '\''echo "$$" > "$HOME/installer-child.pid"; exec sleep 300'\'
+_t_the_installer_left_no_child() {
+    local pid; pid="$(cat "$HOME/installer-child.pid" 2> /dev/null)"
+    [[ "$pid" =~ ^[0-9]+$ ]] || _t_die "the installer's child never ran"
+    if builtin kill -0 "$pid" 2> /dev/null; then
+        builtin kill -KILL "$pid" 2> /dev/null
+        _t_die "the installer's child was left running"
+    fi
+}
 test_deps_keeps_the_nvm_that_is_there_when_its_installer_does_not_end() {
     fx_ours standalone; s_nvm 0.40.3; s_nvm_latest v0.42.0
-    s_nvm_installer v0.42.0 200 "exec sleep 20"
+    s_nvm_installer v0.42.0 200 "$S_INSTALLER_WAITS"
     REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
     # shellcheck disable=SC2034 # read by seerr.sh
     NVM_INSTALL_LIMIT=1
@@ -655,17 +666,88 @@ test_deps_keeps_the_nvm_that_is_there_when_its_installer_does_not_end() {
     [[ "$out" != *"nvm updated"* ]] || _t_die "called an update: $out"
     t_contains "$(cat "$log")" "The nvm installer did not finish within 1 second"
     t_called '^nvm install -b v22\.24\.0$'
+    _t_the_installer_left_no_child
 }
 
 test_deps_stops_when_there_is_no_nvm_and_its_installer_does_not_end() {
     fx_ours standalone; s_nvm; rm -rf "$HOME/.nvm"; s_nvm_latest v0.42.0
-    s_nvm_installer v0.42.0 200 "exec sleep 20"
+    s_nvm_installer v0.42.0 200 "$S_INSTALLER_WAITS"
     REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
     # shellcheck disable=SC2034 # read by seerr.sh
     NVM_INSTALL_LIMIT=1
     local out; out="$( (_deps) 2>&1 )"; t_eq 1 "$?"
     t_contains "$out" "The nvm installer did not finish within 1 second"
     t_not_called '^nvm (install|use|which|ls-remote)'
+    _t_the_installer_left_no_child
+}
+
+# A run that is ended while it waits for the installer ends at once, and takes the installer and
+# its child with it
+test_a_run_that_is_ended_while_nvm_is_installed_leaves_no_installer_behind() {
+    fx_ours standalone; s_nvm 0.40.3; s_nvm_latest v0.42.0
+    s_nvm_installer v0.42.0 200 "$S_INSTALLER_WAITS"
+    REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
+    ( trap _cleanup EXIT; trap 'exit 143' TERM; _deps ) > "$HOME/out" 2>&1 &
+    # The clock of these tests stands still, so the real one is read
+    local run=$! waited=0 began=$EPOCHSECONDS rc=0
+    until [[ -s "$HOME/installer-child.pid" ]]; do
+        ((waited++ < 100)) || { builtin kill -KILL "$run" 2> /dev/null; _t_die "the installer never ran: $(cat "$HOME/out")"; }
+        command sleep 0.1
+    done
+    builtin kill -TERM "$run"; wait "$run" || rc=$?
+    t_eq 143 "$rc" "$(cat "$HOME/out")"
+    ((EPOCHSECONDS - began < 20)) || _t_die "the run waited for the installer: $((EPOCHSECONDS - began)) s"
+    _t_the_installer_left_no_child
+}
+
+# An installer that does not end when it is told to is killed, with what it started, and is still
+# one that ran out of time
+test_deps_kills_an_nvm_installer_that_does_not_end_when_told_to() {
+    fx_ours standalone; s_nvm 0.40.3; s_nvm_latest v0.42.0
+    s_nvm_installer v0.42.0 200 "trap '' TERM; $S_INSTALLER_WAITS"
+    REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
+    # shellcheck disable=SC2034 # read by seerr.sh
+    NVM_INSTALL_LIMIT=1
+    local out; out="$(_deps 2>&1)"; t_eq 0 "$?"
+    t_contains "$out" "nvm 0.40.3 is kept as it is"
+    t_contains "$(cat "$log")" "The nvm installer did not finish within 1 second"
+    t_eq "" "$(grep -i 'Killed' <<< "$out" || true)" "$out"
+    _t_the_installer_left_no_child
+}
+
+# An installer that dies of something else has not run out of time, and is not said to have
+test_deps_does_not_call_an_installer_that_was_killed_one_that_ran_out_of_time() {
+    fx_ours standalone; s_nvm 0.40.3; s_nvm_latest v0.42.0
+    s_nvm_installer v0.42.0 200 'kill -KILL "$$"'
+    REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
+    local out; out="$(_deps 2>&1)"; t_eq 0 "$?"
+    t_contains "$out" "nvm could not be updated to 0.42.0"; t_contains "$out" "nvm 0.40.3 is kept as it is"
+    t_eq "" "$(grep 'did not finish within' "$log" || true)"
+    t_eq "" "$(grep 'did not finish within' <<< "$out" || true)" "$out"
+    # Nothing of the shell's own word on a job that was killed
+    t_eq "" "$(grep -i 'Killed' <<< "$out" || true)" "$out"
+}
+
+# A signal that the run traps and goes on after ends the wait for the installer early. Where the
+# installer ends while that trap still runs, the shell takes its status then: the status of the
+# installer is still the one that counts, not that of the signal.
+test_an_installer_that_ends_while_a_trap_runs_keeps_its_own_status() {
+    local status run waited
+    for status in 0 3; do
+        rm -f "$HOME/installer.up" "$HOME/installer.done" "$HOME/rc"
+        # shellcheck disable=SC2016 # expanded by the shell that runs the installer
+        printf '%s\n' ': > "$HOME/installer.up"' 'sleep 0.5' ': > "$HOME/installer.done"' "exit $status" > "$HOME/installer"
+        # The trap ends only once the installer and the timeout over it are gone
+        ( trap 'until [[ -e "$HOME/installer.done" ]]; do command sleep 0.05; done; command sleep 0.5' CONT
+          _nvm_installer_run "$HOME/installer"; printf '%s\n' "$?" > "$HOME/rc" ) > /dev/null 2>&1 &
+        run=$!; waited=0
+        until [[ -e "$HOME/installer.up" ]]; do
+            ((waited++ < 100)) || { builtin kill -KILL "$run" 2> /dev/null; _t_die "the installer never ran"; }
+            command sleep 0.05
+        done
+        builtin kill -CONT "$run"; wait "$run"
+        t_eq "$status" "$(cat "$HOME/rc")" "the status of an installer that ended with $status while the trap ran"
+    done
 }
 
 test_deps_gives_the_download_of_the_nvm_installer_a_time_limit() {

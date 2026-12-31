@@ -223,6 +223,22 @@ test_proxy_twice_restarts_nothing_the_second_time() {
     t_eq "$u" "$(p_sum "$HOME/.config/systemd/user/seerr.service")"
     t_contains "$(cat "$HOME/out")" "settings.json was not changed"; t_contains "$(cat "$HOME/out")" "Ready:"
     t_eq "settings" "$(_manifest_get "$(_backup_list | head -n1)" KIND)"
+    # A unit that stays as it is is not said to be written anew
+    t_eq "" "$(grep 'written anew' "$HOME/out" || true)"
+}
+
+# Seerr's unit is written anew in this script's form, whatever was in it: a line that the user added
+# by hand goes. That is said, with where the unit as it was is kept.
+test_proxy_says_that_seerrs_unit_was_written_anew_and_where_the_old_one_is() {
+    p_running_ours proxy
+    local unit="$HOME/.config/systemd/user/seerr.service" out backup
+    sed -i 's|^\[Service\]$|&\nMemoryMax=2G|' "$unit"; grep -qx 'MemoryMax=2G' "$unit" || _t_die "the line was not added"
+    _action_proxy > "$HOME/out" 2>&1; t_eq 0 "$?"
+    out="$(t_shown < "$HOME/out")"; backup="$(_backup_list | head -n1)"
+    t_eq "" "$(grep '^MemoryMax=' "$unit" || true)"
+    t_contains "$out" "seerr.service was written anew in the form this script gives it. Lines that were added to it by hand, if there were any, are no longer in it."
+    t_contains "$out" "The unit as it was is kept in $backup/units/seerr.service"
+    t_eq 1 "$(grep -cx 'MemoryMax=2G' "$backup/units/seerr.service")"
 }
 
 # Configure Subpath Proxy builds nothing, and still brings both units to the form the script writes
@@ -515,6 +531,30 @@ test_wait_for_the_proxy_ends_after_15_seconds_whatever_the_outcome() {
     _action_wait_for_proxy 5054; t_eq 0 "$?"; t_eq 1 "$(p_count '^curl ')"; t_not_called '^sleep'
     : > "$HOME/.fake/calls"
     _action_wait_for_proxy ""; t_eq 0 "$?"; t_not_called '^(curl|sleep)'
+}
+# An answer from the port while another program holds it is not the proxy's. The proxy waits for the
+# port and takes it once it is free, so the wait goes on, and ends when the proxy listens there.
+test_wait_for_the_proxy_goes_on_while_another_program_answers_on_its_port() {
+    fx_ours proxy; fake_unit seerr-proxy.service active enabled 4300 0
+    fake_http "127.0.0.1:5054$OMBI_BASE_PATH/api/v1/status" 200 'this is Ombi'
+    fake_listen 5054 Ombi 999
+    local began="$SECONDS" n=0
+    _action_wait_for_proxy 5054; t_eq 0 "$?"
+    p_waited_15_seconds_at_most "$began"; t_eq 14 "$(p_count '^sleep 1$')"
+    # The other program goes, and the proxy takes the port
+    : > "$HOME/.fake/calls"
+    sleep() {
+        _t_record "sleep $*"; _t_pass "${1:-0}"; n=$((n + 1))
+        ((n != 3)) || { fake_listen_none; fake_listen 5054 node 4300; }
+    }
+    _action_wait_for_proxy 5054; t_eq 0 "$?"
+    t_eq 3 "$(p_count '^sleep 1$')"
+    # A listener that ss names no process for, and that nothing says is another account's, can be
+    # the proxy on a host that names none: its answer ends the wait at once, as before
+    sleep() { _t_record "sleep $*"; _t_pass "${1:-0}"; }
+    fake_listen_none; fake_listen 5054 - 1 127.0.0.1 unlisted; : > "$HOME/.fake/calls"
+    _action_wait_for_proxy 5054; t_eq 0 "$?"
+    t_eq 0 "$(p_count '^sleep 1$')"
 }
 # The time that has passed is not the only end. A clock that stands still, or is set back while the
 # proxy is waited for, would leave none: so the tries are counted as well, and 30 are the most.

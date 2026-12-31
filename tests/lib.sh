@@ -264,6 +264,11 @@ _t_unit_stop() {
     _t_unit_write "$1"
 }
 
+# What this stand-in for systemctl does not do, so that no test is taken to show it: it reads no
+# unit file, so a "Wants=" or "After=" starts and orders nothing; it never starts a unit again by
+# itself, whatever "Restart=" says, and counts no start limit; and it does not look whether the
+# program of "ExecStart=" is there, so a unit starts without its script. What a unit's text has
+# systemd do is pinned by tests of that text alone.
 t_systemctl() {
     _t_record "systemctl $*"
     local user=0 quiet=0 now=0 value=0 property="" cmd="" arg unit rc=0
@@ -1196,6 +1201,16 @@ t_called() {
 t_unit_setting() {
     t_eq "$2=$3" "$(sed -n '/^\[Service\]$/,/^\[Install\]$/p' "$HOME/.config/systemd/user/$1.service" | grep "^$2=")" \
         "$2 in $1.service"
+}
+
+# Fails unless the [Unit] section of a user unit, where systemd reads them, holds these limits on
+# its starts once each, and its [Service] section none  $1 = unit name without .service
+# $2 = the seconds counted over  $3 = the starts allowed in them
+t_unit_start_limit() {
+    local file="$HOME/.config/systemd/user/$1.service"
+    t_eq "StartLimitIntervalSec=$2 StartLimitBurst=$3" \
+        "$(sed -n '/^\[Unit\]$/,/^\[Service\]$/p' "$file" | grep '^StartLimit' | paste -sd' ')" "the start limit of $1.service"
+    t_eq "" "$(sed -n '/^\[Service\]$/,$p' "$file" | grep '^StartLimit' || true)" "a start limit outside [Unit] in $1.service"
 }
 
 # Print what was printed as a terminal shows it: without a row that was taken away again (the row

@@ -379,8 +379,13 @@ s_database() {
     } | s_sql "$1"
 }
 
+S_NO_WAL="skip: the sqlite3 program on PATH leaves no -wal beside a database as it closes (it does not know \".dbconfig no_ckpt_on_close\", or does not keep to it), so a database as a running Seerr has it cannot be made here"
+
 # Make a database as a running Seerr has it: $2 users are in the file, and $3 more only in the -wal
 # beside it, which sqlite3 is told to leave there as it closes  $1 = path
+# Status 1 where this sqlite3 wrote them into the file as it closed all the same: the test then
+# skips, as it has nothing to read (S_NO_WAL). An older sqlite3 answers the line it does not know
+# with an error and goes on, so its status is not looked at: the database says what it did.
 s_database_with_wal() {
     local i
     s_database "$1" "$2"
@@ -390,8 +395,12 @@ s_database_with_wal() {
         for ((i = 1; i <= $3; i++)); do
             printf "insert into \"user\" (email) values ('later%d@example.test');\n" "$i"
         done
-    } | s_sql "$1"
-    [[ -s "$1-wal" ]] || _t_die "sqlite3 left no -wal beside $1"
+    } | "$S_SQLITE3" -batch -init /dev/null "$1" > /dev/null 2>&1
+    [[ ! -s "$1-wal" ]] || return 0
+    # Anything but all users in the file is a fault of the helper, not a sqlite3 that cannot do it
+    [[ "$("$S_SQLITE3" -batch -init /dev/null -noheader -list "$1" 'select count(*) from "user";' 2> /dev/null)" == "$(($2 + $3))" ]] \
+        || _t_die "sqlite3 left no -wal beside $1, and the users are not in the file either"
+    return 1
 }
 
 # The names and check sums of all that lies in a folder
@@ -430,7 +439,7 @@ test_reading_a_real_database_leaves_it_and_its_folder_as_they_were() {
 test_users_of_a_real_database_in_use_are_read_with_its_wal() {
     s_real_sqlite3 || { echo "$S_NO_SQLITE3"; return 0; }
     local db="$HOME/.config/seerr/db/db.sqlite3"
-    s_database_with_wal "$db" 0 1
+    s_database_with_wal "$db" 0 1 || { echo "$S_NO_WAL"; return 0; }
     # The file alone has no user
     cp "$db" "$HOME/alone.sqlite3"
     _seerr_db_users "$HOME/alone.sqlite3"; t_eq "none" "$SEERR_DB_USERS" "$SEERR_DB_WHY"
@@ -443,7 +452,8 @@ test_users_of_a_real_database_in_use_are_read_with_its_wal() {
 test_users_of_a_real_database_in_a_backup_are_read_from_a_copy() {
     s_real_sqlite3 || { echo "$S_NO_SQLITE3"; return 0; }
     local dir="$HOME/backup/config-home/db" db before
-    db="$dir/db.sqlite3"; s_database_with_wal "$db" 0 2; rm -f "$db-shm"
+    db="$dir/db.sqlite3"; s_database_with_wal "$db" 0 2 || { echo "$S_NO_WAL"; return 0; }
+    rm -f "$db-shm"
     before="$(s_folder "$dir")"
     _seerr_db_users "$db" backup
     t_eq "some" "$SEERR_DB_USERS" "$SEERR_DB_WHY"

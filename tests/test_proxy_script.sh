@@ -19,7 +19,8 @@ s_proxy_written() {
 # Sets S_PORT, the port the proxy listens on, and S_UPSTREAM_PORT, the port of the upstream.
 # $1 = the address the upstream listens on (default 127.0.0.1)  $2... = more for the environment of
 # the proxy, each as NAME=value. With S_BLOCK set to an address, another program holds the proxy's
-# port at that address before the proxy starts.
+# port at that address before the proxy starts (s_blocker_ends frees it). With S_BLOCK set to
+# 127.0.0.1 the proxy cannot listen there, and is not waited for.
 s_proxy_up() {
     local i upstream_port="" upstream_host="${1:-127.0.0.1}"
     (($# == 0)) || shift
@@ -146,9 +147,11 @@ EOF
             command sleep 0.05
         done
         [[ -s "$HOME/blocker.up" ]] || _t_die "nothing could hold $S_BLOCK:$S_PORT: $(cat "$HOME/blocker.log")"
+        S_BLOCKER="${T_STARTED[-1]}"
     fi
     t_background "$HOME/proxy.log" env PROXY_PORT="$S_PORT" TARGET_PORT="$upstream_port" BASE_PATH="$S_BASE" "$@" \
         "$S_NODE" "$SEERR_DIR/proxy.mjs"
+    [[ "${S_BLOCK:-}" != "127.0.0.1" ]] || return 0
     for ((i = 0; i < 200; i++)); do
         ! grep -q "listening on http://127.0.0.1:$S_PORT " "$HOME/proxy.log" || return 0
         command sleep 0.05
@@ -177,6 +180,20 @@ s_logged() {
         command sleep 0.05
     done
     _t_die "the proxy did not log [$1]: $(cat "$HOME/proxy.log")"
+}
+
+# End the program that holds the proxy's port (S_BLOCK), and wait until it is gone
+s_blocker_ends() {
+    local pid
+    pid="$(command pgrep -P "$S_BLOCKER")" || _t_die "nothing holds the port any more"
+    kill -TERM "$pid"
+    wait "$S_BLOCKER" 2> /dev/null
+    return 0
+}
+
+# True while the proxy that was started last runs
+s_proxy_runs() {
+    command pgrep -P "${T_STARTED[-1]}" > /dev/null
 }
 
 # Stop the proxy that was started last, as systemd stops it, and return the status it ends with
@@ -348,20 +365,69 @@ test_proxy_with_both_addresses_in_its_environment_serves_seerr_from_the_second()
     t_contains "$(s_get /plain 127.0.0.2)" "body: upstream saw /plain"
 }
 
-# The second address is held by another program: the proxy says so and serves on 127.0.0.1
+# The second address is held by another program: the proxy says so once, serves on 127.0.0.1, and
+# takes the second address as soon as it is free
 test_proxy_goes_on_serving_on_loopback_when_the_second_address_cannot_be_listened_on() {
     s_proxy_written || { echo "$S_NO_NODE"; return 0; }
     S_BLOCK=127.0.0.2
     s_proxy_up 127.0.0.1 LISTEN_HOST=127.0.0.2
     s_logged "Could not listen on 127.0.0.2:$S_PORT"
-    t_contains "$(cat "$HOME/proxy.log")" "The proxy goes on serving on 127.0.0.1:$S_PORT alone."
+    t_contains "$(cat "$HOME/proxy.log")" "The proxy goes on serving on 127.0.0.1:$S_PORT alone, and tries that address again each second."
     [[ "$(cat "$HOME/proxy.log")" != *"also listening"* ]] || _t_die "the proxy says it listens where it cannot"
     local out
     out="$(s_get /plain)"
     t_contains "$out" "status: 200"; t_contains "$out" "body: upstream saw /plain"
-    command sleep 0.3
+    # Some tries later: it serves as before, and has said it once
+    command sleep 2.3
     t_contains "$(s_get /plain)" "status: 200"
-    s_proxy_stop; t_eq 0 "$?" "stopped after the second address could not be listened on"
+    t_eq 1 "$(grep -c 'Could not listen' "$HOME/proxy.log")" "lines about the address that is held"
+    s_blocker_ends
+    s_logged "Seerr subpath proxy also listening on http://127.0.0.2:$S_PORT"
+    t_contains "$(s_get /plain 127.0.0.2)" "body: upstream saw /plain"
+    t_eq 3 "$(wc -l < "$HOME/proxy.log")" "lines of the log: [$(cat "$HOME/proxy.log")]"
+    s_proxy_stop; t_eq 0 "$?" "stopped after the second address was taken"
+}
+
+# The proxy's own port is held by another program, as by an Ombi that was turned on again. The proxy
+# does not end over it: it stays up, says so once, and takes the port as soon as it is free. One
+# that ended would be started again by systemd only a few times, and the port would then stay free,
+# for any account of the host, until somebody ran the script.
+test_proxy_waits_for_its_port_while_another_program_holds_it_and_takes_it_once_it_is_free() {
+    s_proxy_written || { echo "$S_NO_NODE"; return 0; }
+    local began took
+    S_BLOCK=127.0.0.1
+    s_proxy_up
+    s_logged "Could not listen on 127.0.0.1:$S_PORT: another program holds the port"
+    t_contains "$(cat "$HOME/proxy.log")" "The proxy stays up and tries again each second."
+    # Some tries later: it still runs, and has said it once
+    command sleep 2.5
+    s_proxy_runs || _t_die "the proxy ended while its port was held: $(cat "$HOME/proxy.log")"
+    t_eq 1 "$(wc -l < "$HOME/proxy.log")" "lines of the log while the port is held: [$(cat "$HOME/proxy.log")]"
+    s_blocker_ends
+    began="$(date +%s%N)"
+    s_logged "Seerr subpath proxy listening on http://127.0.0.1:$S_PORT "
+    took=$((($(date +%s%N) - began) / 1000000))
+    # A try each second, so about a second at the most: more is allowed for a machine that is busy
+    ((took < 4000)) || _t_die "the proxy took the port only after $took ms"
+    t_contains "$(s_get /plain)" "body: upstream saw /plain"
+    t_eq 2 "$(wc -l < "$HOME/proxy.log")" "lines of the log: [$(cat "$HOME/proxy.log")]"
+    s_proxy_stop; t_eq 0 "$?" "stopped after the port was taken"
+}
+
+# One that is stopped while it waits for its port ends at once and well, as systemd expects of it
+test_proxy_that_waits_for_its_port_ends_well_when_it_is_stopped() {
+    s_proxy_written || { echo "$S_NO_NODE"; return 0; }
+    S_BLOCK=127.0.0.1
+    s_proxy_up
+    s_logged "Could not listen on 127.0.0.1:$S_PORT: another program holds the port"
+    command sleep 1.2
+    local began="$EPOCHSECONDS"
+    s_proxy_stop; t_eq 0 "$?" "stopped while the port was held"
+    ((EPOCHSECONDS - began < 3)) || _t_die "the proxy took $((EPOCHSECONDS - began)) seconds to end"
+    # The port is not taken behind the stop
+    s_blocker_ends
+    command sleep 1.5
+    t_eq 1 "$(wc -l < "$HOME/proxy.log")" "lines of the log: [$(cat "$HOME/proxy.log")]"
 }
 
 # Whatever its environment names, it never listens on every interface and never connects to "any"

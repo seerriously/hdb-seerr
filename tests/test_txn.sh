@@ -291,6 +291,16 @@ test_wait_gives_up_at_the_maximum() {
     _wait_for_seerr 3 6; t_eq 1 "$?"; t_eq 6 "$n"
 }
 
+# A Seerr that fails at every start is given up on by systemd after five starts (the unit's start
+# limit) and is "failed": the wait ends at once, and is not one for a Seerr that is still coming up
+test_wait_ends_at_once_for_a_seerr_that_systemd_gave_up_on() {
+    fx_ours standalone; fake_unit seerr.service activating enabled 0 4
+    local n=0
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    sleep() { n=$((n + 1)); ((n < 2)) || fake_unit seerr.service failed enabled 0 5; }
+    _wait_for_seerr 180 600; t_eq 1 "$?"; t_eq 2 "$n"
+}
+
 test_wait_does_not_go_on_unless_the_service_is_active() {
     fx_ours standalone; fake_unit seerr.service activating enabled 4242 0
     local n=0
@@ -299,9 +309,11 @@ test_wait_does_not_go_on_unless_the_service_is_active() {
     _wait_for_seerr 3 6; t_eq 1 "$?"; t_eq 3 "$n"
 }
 
-# The units ask for five seconds between two starts. A Seerr that dies two seconds into each start is
-# then "activating" most of the time, and started every seven seconds: still seen as one that keeps
-# crashing, and long before the time is up.
+# Seerr's unit asks for five seconds between two starts. A Seerr that dies two seconds into each
+# start is then "activating" most of the time, and started every seven seconds: still seen as one
+# that keeps crashing, and long before the time is up. This and the next test pin how the wait reads
+# the states that the pause brings, not the unit itself: its lines are pinned where the units are
+# written (test_both_units_wait_before_they_start_a_service_that_failed_again and the test after it).
 test_wait_sees_a_crash_loop_through_the_pause_between_two_starts() {
     fx_ours standalone; fake_unit seerr.service active enabled 4242 0
     local n=0
@@ -620,6 +632,119 @@ test_commit_rolls_back_a_change_after_which_another_account_holds_the_port_of_se
 # Only a listener that the kernel's lists name another account for is another account's. A Seerr
 # that answers after the change is kept where ss names no process for its listener, and where
 # nothing says whose the listener is: "could not tell" undoes nothing.
+# The proxy's unit as an earlier version of this script wrote it has "Wants=seerr.service": systemd
+# then starts Seerr whenever it starts the proxy, also a proxy that failed and is started again. The
+# proxy now runs on while Seerr is stopped for a change, so that line goes first, systemd reads the
+# unit again, and the proxy is not started again for it.
+_t_an_old_unit_of_the_proxy() {
+    fx_ours proxy; fake_unit seerr.service active enabled 4242 0; fake_unit seerr-proxy.service active enabled 4300 0
+    sed -i 's|^Description=Seerr Subpath Proxy$|&\nAfter=seerr.service\nWants=seerr.service|' "$T_PROXY_UNIT"
+    grep -qx 'Wants=seerr.service' "$T_PROXY_UNIT" || _t_die "the old unit was not written: $(cat "$T_PROXY_UNIT")"
+    : > "$HOME/.fake/calls"
+}
+T_PROXY_UNIT=""
+_t_systemd_read_the_units_before_seerr_was_stopped() {
+    local read stop
+    read="$(grep -n '^systemctl --user daemon-reload' "$HOME/.fake/calls" | head -n 1)"
+    stop="$(grep -n '^systemctl --user stop seerr$' "$HOME/.fake/calls" | head -n 1)"
+    [[ -n "$read" && -n "$stop" && "${read%%:*}" -lt "${stop%%:*}" ]] || _t_die "not in that order: $(cat "$HOME/.fake/calls")"
+}
+# A restore stops Seerr as well, under a proxy that runs on. Its unit can have the line again by
+# then: a backup of an earlier version, restored, puts it back.
+test_a_restore_takes_that_line_out_before_it_stops_seerr_under_a_proxy_that_runs_on() {
+    T_PROXY_UNIT="$HOME/.config/systemd/user/seerr-proxy.service"; _t_an_old_unit_of_the_proxy
+    t_begin restore 1 full 0 > /dev/null 2>&1
+    sed -i 's|^After=seerr.service$|&\nWants=seerr.service|' "$T_PROXY_UNIT"
+    systemctl --user start seerr; : > "$HOME/.fake/calls"
+    _txn_restore_backup > "$HOME/out" 2>&1; t_eq 0 "$?" "$(cat "$HOME/out")"
+    _t_systemd_read_the_units_before_seerr_was_stopped
+    t_eq "" "$(grep '^Wants=' "$T_PROXY_UNIT" || true)"; t_eq "active active" "$(_states)"
+    _drop_transaction
+}
+# A restore goes on where the line cannot be dealt with, and says which of the two it was: the line
+# is still in the unit, or it is out and systemd could not be made to read the unit again
+test_a_restore_says_that_the_line_is_out_where_systemd_cannot_read_the_unit_again() {
+    T_PROXY_UNIT="$HOME/.config/systemd/user/seerr-proxy.service"; _t_an_old_unit_of_the_proxy
+    t_begin restore 1 full 0 > /dev/null 2>&1
+    sed -i 's|^After=seerr.service$|&\nWants=seerr.service|' "$T_PROXY_UNIT"
+    systemctl --user start seerr; : > "$HOME/.fake/calls"
+    # The first time systemd is told to read the units again, it fails
+    : > "$HOME/reload-fails"
+    # shellcheck disable=SC2329 # called by seerr.sh
+    systemctl() {
+        if [[ "$*" == "--user daemon-reload" && -e "$HOME/reload-fails" ]]; then
+            rm -f "$HOME/reload-fails"; _t_record "systemctl $*"; return 1
+        fi
+        t_systemctl "$@"
+    }
+    _txn_restore_backup > "$HOME/out" 2>&1; t_eq 0 "$?" "$(cat "$HOME/out")"
+    t_nofile "$HOME/reload-fails"
+    local out; out="$(t_shown < "$HOME/out" | sed 's/│//g' | tr -s ' \n' ' ')"
+    t_contains "$out" "systemd could not be made to read seerr-proxy.service again (systemctl --user daemon-reload failed), so it can still start Seerr together with the proxy while Seerr is stopped for the restore."
+    t_contains "$out" "The line Wants=seerr.service was taken out of $T_PROXY_UNIT."
+    [[ "$out" != *"could not be taken out"* ]] || _t_die "the line was said to be still there: $out"
+    _drop_transaction
+}
+test_a_restore_says_that_the_line_is_still_there_where_the_unit_cannot_be_written() {
+    [[ "$(command id -u)" -ne 0 ]] || { echo "skip: root writes every file"; return 0; }
+    T_PROXY_UNIT="$HOME/.config/systemd/user/seerr-proxy.service"; _t_an_old_unit_of_the_proxy
+    t_begin restore 1 full 0 > /dev/null 2>&1
+    sed -i 's|^After=seerr.service$|&\nWants=seerr.service|' "$T_PROXY_UNIT"
+    systemctl --user start seerr; : > "$HOME/.fake/calls"
+    # No file can be made beside the unit, so the unit cannot be written anew
+    # shellcheck disable=SC2329 # called by seerr.sh
+    mktemp() { [[ "$*" != "$T_PROXY_UNIT."* ]] || return 1; command mktemp "$@"; }
+    _txn_restore_backup > "$HOME/out" 2>&1
+    local out; out="$(t_shown < "$HOME/out" | sed 's/│//g' | tr -s ' \n' ' ')"
+    t_contains "$out" "The line Wants=seerr.service could not be taken out of $T_PROXY_UNIT: with it, systemd can start Seerr together with the proxy while Seerr is stopped for the restore."
+    [[ "$out" != *"was taken out"* ]] || _t_die "the line was said to be out: $out"
+    _drop_transaction
+}
+test_a_change_takes_the_line_that_starts_seerr_out_of_an_old_unit_of_the_proxy() {
+    T_PROXY_UNIT="$HOME/.config/systemd/user/seerr-proxy.service"; _t_an_old_unit_of_the_proxy
+    t_begin restore 1 full 0 > "$HOME/out" 2>&1
+    t_eq "" "$(grep '^Wants=' "$T_PROXY_UNIT" || true)" "$(cat "$T_PROXY_UNIT")"
+    t_contains "$(cat "$T_PROXY_UNIT")" "After=seerr.service"; t_contains "$(cat "$T_PROXY_UNIT")" "Environment=PROXY_PORT=5054"
+    _t_systemd_read_the_units_before_seerr_was_stopped
+    t_not_called '^systemctl --user (restart|stop|start)( [^ ]+)* seerr-proxy'
+    t_eq "inactive active" "$(_states)"; t_eq 4300 "$(systemctl --user show --property=MainPID --value seerr-proxy)"
+    t_contains "$(t_shown < "$HOME/out")" "seerr-proxy.service no longer has systemd start Seerr together with the proxy"
+    # The backup holds the unit without the line, so an undo does not put it back
+    t_eq "" "$(grep -r '^Wants=' "$BACKUP_DIR" || true)"
+    _drop_transaction
+}
+test_a_change_leaves_a_unit_of_the_proxy_without_that_line_as_it_is() {
+    T_PROXY_UNIT="$HOME/.config/systemd/user/seerr-proxy.service"; _t_an_old_unit_of_the_proxy
+    sed -i '/^Wants=/d' "$T_PROXY_UNIT"
+    local before; before="$(cat "$T_PROXY_UNIT")"
+    t_begin restore 1 full 0 > "$HOME/out" 2>&1
+    t_eq "$before" "$(cat "$T_PROXY_UNIT")"; t_not_called '^systemctl --user daemon-reload'
+    t_eq "" "$(grep 'no longer has systemd start' "$HOME/out" || true)"
+    _drop_transaction
+}
+# Where systemd cannot read the unit again, it would still start Seerr with the proxy: the change
+# ends before Seerr is stopped
+test_a_change_ends_before_seerr_is_stopped_where_systemd_cannot_read_the_unit_again() {
+    T_PROXY_UNIT="$HOME/.config/systemd/user/seerr-proxy.service"; _t_an_old_unit_of_the_proxy
+    # shellcheck disable=SC2329 # called by seerr.sh
+    systemctl() { [[ "$*" != "--user daemon-reload" ]] || return 1; t_systemctl "$@"; }
+    ( t_begin restore 1 full 0 ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(t_shown < "$HOME/out")" "systemd could not be made to read seerr-proxy.service again"
+    t_eq "active active" "$(_states)"; t_not_called '^systemctl --user stop seerr$'
+    t_eq "" "$(_backup_list)"; t_nofile "$STOPPED_FILE"; t_nofile "$MARKER_FILE"
+}
+# A unit that cannot be written is left as it is, and nothing was changed
+test_a_change_ends_where_the_line_cannot_be_taken_out_of_the_unit_of_the_proxy() {
+    [[ "$(command id -u)" -ne 0 ]] || { echo "skip: root writes every file"; return 0; }
+    T_PROXY_UNIT="$HOME/.config/systemd/user/seerr-proxy.service"; _t_an_old_unit_of_the_proxy
+    chmod 500 "$HOME/.config/systemd/user"
+    ( t_begin restore 1 full 0 ) > "$HOME/out" 2>&1; local rc=$?
+    chmod 700 "$HOME/.config/systemd/user"
+    t_eq 1 "$rc"; t_contains "$(t_shown < "$HOME/out")" "Nothing was changed."
+    t_contains "$(cat "$T_PROXY_UNIT")" "Wants=seerr.service"
+    t_eq "active active" "$(_states)"; t_not_called '^systemctl --user stop seerr$'
+}
+
 # $1 = what is known of the listener: own (the lists name this account), unlisted (they do not hold
 # it) or unreadable (they cannot be read)
 _t_commit_keeps_a_change_with_a_listener_that_ss_names_no_process_for() {
@@ -1521,6 +1646,16 @@ test_the_units_are_written_down_before_they_are_stopped() {
     t_nofile "$STOPPED_FILE"; t_file "$MARKER_FILE"              # the marker has taken over
     _drop_transaction
 }
+# An uninstall stops the proxy as well for its backup, and writes both down: a run killed there has
+# both started again by the next one
+test_a_run_killed_with_seerr_and_the_proxy_stopped_gets_both_started_again() {
+    fx_ours proxy; fake_unit seerr.service inactive enabled; fake_unit seerr-proxy.service inactive enabled
+    _answering; mkdir -p "$BACKUP_ROOT"; printf 'seerr\nseerr-proxy\n' > "$STOPPED_FILE"; _killed
+    _recover_killed_run > "$HOME/out"
+    t_eq "active active" "$(_states)"; t_nofile "$STOPPED_FILE"
+    t_contains "$(cat "$HOME/out")" "killed while it had seerr seerr-proxy stopped"
+    t_called '^systemctl --user start seerr-proxy$'
+}
 test_an_interrupt_during_the_backup_leaves_no_record_of_stopped_units() {
     fx_ours standalone; fake_unit seerr.service active enabled 4242 0
     # shellcheck disable=SC2329 # a fake, called by seerr.sh
@@ -1538,6 +1673,8 @@ test_a_run_that_ends_by_itself_leaves_no_record_of_stopped_units() {
     _backup_create() { return 1; }
     ( trap _cleanup EXIT; _txn_prepare update 0; _txn_begin full 0 ) > /dev/null 2>&1; t_eq 1 "$?"
     t_eq "active" "$(systemctl --user is-active seerr)"; t_nofile "$STOPPED_FILE"
+    # systemd counts that start too: the count is put back first
+    _called_before '^systemctl --user reset-failed' '^systemctl --user start seerr'
 }
 test_a_marker_takes_over_from_the_record_of_stopped_units() {
     fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering; t_begin update 0 full 0
