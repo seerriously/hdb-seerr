@@ -4582,8 +4582,22 @@ function stripBase(rawUrl = '/') {
 // to Seerr. The kernel lists listeners before connections, and a listener that closes takes the
 // connections with it that it has not accepted. So where the port passes from another account to
 // Seerr while the list is read, a connection which that account accepted still shows as its own.
-// What is left open: where the list cannot be read, requests are forwarded without the check, and
-// that is logged; and the account of root is not told from "says nothing".
+//
+// A list that cannot be read never means "forward": another account can make a read fail, and
+// would then be sent what the check is there to keep from it. Requests are forwarded without the
+// check only on a host that gives no list at all, and that is decided once, as the proxy starts and
+// before it listens: a list that cannot be opened or read then because it is not there or may not
+// be read (NO_LIST) is one the host does not give. From then on, a list that was read at the start
+// and cannot be read, in whatever way, has every new connection closed with nothing sent on it:
+//   - each list is opened once, at the start, and read through that handle from its beginning, so
+//     a read needs no descriptor that another account could have used up by then;
+//   - the rows are taken one at a time as they are read, and only what the judgement needs is
+//     kept of them: for each address that a connection to Seerr reaches, whether a listener is
+//     there and whose, and the rows of the connections that are being judged. So a list of any
+//     length, as with a listener of another account at each of 100,000 other addresses, costs time
+//     and nothing else;
+//   - a listener that the list names no account for is a list that was not read.
+// What is left open: the account of root is not told from "says nothing".
 // Each address is written the way the kernel prints it, an IPv4 address as one number in this
 // machine's byte order.
 const SOCKET_TABLE = process.env.SOCKET_TABLE || '/proc/net/tcp';
@@ -4600,72 +4614,164 @@ const TARGET_HEX = asKernel(TARGET_HOST.split('.').map(Number));
 const PORT_HEX = portHex(TARGET_PORT);
 const EVERY_IPV6 = '0'.repeat(32); // every address through IPv6, which takes IPv4 connections unless told not to
 const NEAREST_FIRST = [TARGET_HEX, THROUGH_IPV6 + TARGET_HEX, '0'.repeat(8), EVERY_IPV6];
+const SEERRS_END = [TARGET_HEX, THROUGH_IPV6 + TARGET_HEX];
+// A row that has Seerr's port in it has this in it, in capitals or not. Nearly no row of a long list has.
+const PORT_IN_A_ROW = [...new Set([`:${PORT_HEX} `, `:${PORT_HEX.toLowerCase()} `])];
 
-// Every socket of a list whose local end is Seerr's port: where it is, whether it listens, its
-// remote end and its owner
-function socketsIn(list) {
-  const found = [];
-  for (const line of list.split('\n')) {
-    const fields = line.trim().split(/\s+/);
-    if (fields.length < 8) continue;
-    const [at, port = ''] = fields[1].toUpperCase().split(':');
-    if (port === PORT_HEX) found.push({ at, listens: fields[3] === '0A', from: fields[2].toUpperCase(), uid: fields[7] });
+// The two lists. `handle` is the open list, `none` says why the host gives no such list, which is
+// decided as the proxy starts and never after (`started`).
+const NO_LIST = ['ENOENT', 'EACCES', 'EPERM'];
+const lists = [SOCKET_TABLE, SOCKET_TABLE6].map((file) => ({ file, handle: null, none: '', code: '' }));
+let started = false;
+
+// Read a list from its beginning through its handle, and give each of its rows to `take`. The
+// kernel gives whole rows at a time, and a row that a read ends in is put together all the same.
+const LIST_CHUNK = 65536;
+const LONGEST_ROW = 4096;
+const rowsOf = (handle, take) =>
+  new Promise((done, fail) => {
+    const buffer = Buffer.allocUnsafe(LIST_CHUNK);
+    let position = 0;
+    let rest = '';
+    const more = () => {
+      fs.read(handle, buffer, 0, buffer.length, position, (err, length) => {
+        try {
+          if (err) throw err;
+          if (length === 0) {
+            if (rest) take(rest);
+            done();
+            return;
+          }
+          position += length;
+          const text = rest + buffer.toString('latin1', 0, length);
+          const last = text.lastIndexOf('\n');
+          rest = text.slice(last + 1);
+          if (rest.length > LONGEST_ROW) throw new Error('a row of the list is longer than any the kernel writes');
+          for (let from = 0; from <= last; ) {
+            const to = text.indexOf('\n', from);
+            take(text.slice(from, to));
+            from = to + 1;
+          }
+          more();
+        } catch (failure) {
+          fail(failure);
+        }
+      });
+    };
+    try {
+      more();
+    } catch (failure) {
+      fail(failure);
+    }
+  });
+
+// Take from a row what the judgement needs, and nothing of any other row: a listener on Seerr's
+// port at an address that a connection to Seerr reaches, and the other end of a connection that is
+// being judged (`wanted` holds this end of each, as thisEnd gives it).
+function takeRow(row, read) {
+  if (!PORT_IN_A_ROW.some((port) => row.includes(port))) return;
+  const fields = row.trim().split(/\s+/);
+  if (fields.length < 8) return;
+  const [at, port = ''] = fields[1].toUpperCase().split(':');
+  if (port !== PORT_HEX) return;
+  const uid = fields[7];
+  if (fields[3] === '0A') {
+    if (!NEAREST_FIRST.includes(at)) return;
+    const seen = read.listeners.get(at) || { named: true, other: undefined };
+    if (!/^\d+$/.test(uid)) seen.named = false;
+    else if (Number(uid) !== OWN_UID && seen.other === undefined) seen.other = uid;
+    read.listeners.set(at, seen);
+  } else if (SEERRS_END.includes(at)) {
+    let from = fields[2].toUpperCase();
+    if (from.startsWith(THROUGH_IPV6) && from.length > THROUGH_IPV6.length + 8) from = from.slice(THROUGH_IPV6.length);
+    if (read.wanted.has(from) && !read.ends.has(from)) read.ends.set(from, uid);
   }
-  return found;
 }
 
-// Read both lists. A host without IPv6 has no second one. Where one of them cannot be read, `why`
-// says so, and what the other holds is still given: a listener it names is no less there.
-async function readSockets() {
-  const sockets = [];
-  let why = '';
-  for (const file of [SOCKET_TABLE, SOCKET_TABLE6]) {
-    try {
-      sockets.push(...socketsIn(await fs.promises.readFile(file, 'latin1')));
-    } catch (err) {
-      if (file !== SOCKET_TABLE6 || err.code !== 'ENOENT') why = why || err.message;
+// Read both lists. Never fails: `failed` says that a list which the host gives could not be read,
+// and `why` that the host gives no such list. A host without IPv6 has no second list, and nothing
+// is said of that.
+async function readSockets(wanted) {
+  const read = { wanted, listeners: new Map(), ends: new Map(), why: null, failed: null };
+  for (const list of lists) {
+    if (!list.none) {
+      try {
+        if (list.handle === null) list.handle = fs.openSync(list.file, 'r');
+        await rowsOf(list.handle, (row) => takeRow(row, read));
+      } catch (err) {
+        if (!started && NO_LIST.includes(err.code)) {
+          list.none = err.message;
+          list.code = err.code;
+        } else {
+          read.failed = read.failed || String(err.message || err);
+        }
+      }
     }
+    if (list.none && (list.file !== SOCKET_TABLE6 || list.code !== 'ENOENT')) read.why = read.why || list.none;
   }
-  return { sockets, why };
+  return read;
 }
 
 // Whose the listener is that a connection to Seerr reaches: own, foreign, none (nothing is listed
-// there, as while Seerr is down) or unknown (the listener names no owner, or none was found and a
-// list could not be read). A listener that was found decides also where a list could not be read:
-// none that the other list could hold is reached before it, as two listeners of two accounts that
-// both take a connection to this address cannot be on one port. `takesIpv4` is false for a listener
-// of another account of which the list does not say that it takes a connection to this address.
-function listenerOwner({ sockets, why }) {
+// there, as while Seerr is down), unknown (none was found, and the host does not give one of the
+// lists) or unread (a list that the host gives could not be read, or names no account for the
+// listener). On a host that gives one of the two lists, a listener found in it decides: none that
+// the other list could hold is reached before it, as two listeners of two accounts that both take
+// a connection to this address cannot be on one port. `takesIpv4` is false for a listener of
+// another account of which the list does not say that it takes a connection to this address.
+function listenerOwner(read) {
+  if (read.failed) return { owner: 'unread', why: read.failed };
   for (const address of NEAREST_FIRST) {
-    const uids = sockets.filter((socket) => socket.listens && socket.at === address).map((socket) => socket.uid);
-    if (uids.length === 0) continue;
-    if (!uids.every((uid) => /^\d+$/.test(uid))) return { owner: 'unknown', why: 'it names no owner' };
-    const other = uids.find((uid) => Number(uid) !== OWN_UID);
-    return other === undefined ? { owner: 'own' } : { owner: 'foreign', uid: other, takesIpv4: address !== EVERY_IPV6 };
+    const seen = read.listeners.get(address);
+    if (!seen) continue;
+    if (!seen.named) return { owner: 'unread', why: 'the list names no account for the listener' };
+    return seen.other === undefined ? { owner: 'own' } : { owner: 'foreign', uid: seen.other, takesIpv4: address !== EVERY_IPV6 };
   }
-  return why ? { owner: 'unknown', why } : { owner: 'none' };
+  return read.why ? { owner: 'unknown', why: read.why } : { owner: 'none' };
 }
+
+const NOT_SEERR =
+  `Seerr is not running: the program that answers on ${TARGET_HOST}:${TARGET_PORT} belongs to another account of this host, ` +
+  'so nothing was sent to it.\n' +
+  'Check "systemctl --user status seerr" and ~/.logs/seerr-runtime.log';
+const NOT_CHECKED =
+  `Seerr was not reached: the proxy could not read the host's list of sockets, which says whose program answers on ` +
+  `${TARGET_HOST}:${TARGET_PORT}, so nothing was sent.\n` +
+  'If this does not clear, see ~/.logs/seerr-proxy.log and start the proxy again: systemctl --user restart seerr-proxy';
+const refusal = (page) => Object.assign(new Error('the connection was not made to Seerr'), { code: 'NOT_SEERR', page });
+// A connection that was taken though no listener is listed: a Seerr that stops at that moment
+// leaves one, so it is no more than a Seerr that does not answer. Nothing is sent on it either.
+const notListening = () => Object.assign(new Error('nothing listens there any more'), { code: 'NOT_LISTENING' });
 
 // A read of the lists takes time on a host with many connections: it is made beside the requests
 // that are under way, there is never more than one, and nothing asks for one but a new connection
 // to Seerr and, once a second at the most, the look before a connection. A request on a connection
 // that is kept needs none, nor does a connection that failed or a client that left. Whoever asks is
 // given a read that began after it asked, as only such a read holds all that was so by then: those
-// who ask while a read is under way share the one after it.
+// who ask while a read is under way share the one after it. A connection that asks says which one
+// it is, so that the read which is made for it keeps its row.
 const READ_AGAIN_MS = 1000;
 let reading = null;
 let readingNext = null;
-let judged = null; // when the lists were last read, and whether they named a listener to keep away from
+let wantedNext = new Set();
+let judged = null; // when the lists were last read, and the page for the browser where they say to keep away
 function beginRead() {
-  reading = readSockets().then((read) => {
+  const wanted = wantedNext;
+  wantedNext = new Set();
+  reading = readSockets(wanted).then((read) => {
     reading = null;
     read.listener = listenerOwner(read);
-    judged = { at: performance.now(), keepAway: read.listener.owner === 'foreign' && read.listener.takesIpv4 };
+    const { owner, takesIpv4 } = read.listener;
+    judged = {
+      at: performance.now(),
+      page: owner === 'unread' ? NOT_CHECKED : owner === 'foreign' && takesIpv4 ? NOT_SEERR : null,
+    };
     return read;
   });
   return reading;
 }
-function socketsNow() {
+function socketsNow(mine) {
+  if (mine) wantedNext.add(mine);
   if (!reading) return beginRead();
   readingNext =
     readingNext ||
@@ -4684,15 +4790,9 @@ function thisEnd(socket) {
 
 // The account that the list names for the other end of a connection this proxy made, or null where
 // it names none: no such row, or one without a number.  mine = what thisEnd gave for the connection
-function otherEndUid(sockets, mine) {
-  if (!mine) return null;
-  const row = sockets.find(
-    (end) =>
-      !end.listens &&
-      (end.at === TARGET_HEX || end.at === THROUGH_IPV6 + TARGET_HEX) &&
-      (end.from === mine || end.from === THROUGH_IPV6 + mine)
-  );
-  return row && /^\d+$/.test(row.uid) ? Number(row.uid) : null;
+function otherEndUid(read, mine) {
+  const uid = mine ? read.ends.get(mine) : undefined;
+  return uid !== undefined && /^\d+$/.test(uid) ? Number(uid) : null;
 }
 
 // What is wrong is logged when it is found, and again only after a listener or a connection of this
@@ -4712,54 +4812,52 @@ const reportOwner = ({ owner, uid, why }) => {
         'Nothing is forwarded to it. Check: systemctl --user status seerr'
     );
   } else if (owner === 'unknown') {
-    report(`Could not read who listens on ${TARGET_HOST}:${TARGET_PORT} (${why}): requests are forwarded without that check.`);
+    report(
+      `Could not read who listens on ${TARGET_HOST}:${TARGET_PORT}: this host gives no list of its sockets (${why}), ` +
+        'so requests are forwarded without that check.'
+    );
+  } else if (owner === 'unread') {
+    report(
+      `Could not read who listens on ${TARGET_HOST}:${TARGET_PORT} (${why}): nothing is forwarded to Seerr ` +
+        "until the host's list of sockets can be read again."
+    );
   }
 };
 
-const NOT_SEERR =
-  `Seerr is not running: the program that answers on ${TARGET_HOST}:${TARGET_PORT} belongs to another account of this host, ` +
-  'so nothing was sent to it.\n' +
-  'Check "systemctl --user status seerr" and ~/.logs/seerr-runtime.log';
-const NOT_LISTED =
-  `Seerr was not reached: the host lists no program that listens on ${TARGET_HOST}:${TARGET_PORT}, yet a connection there ` +
-  'was taken, so nothing was sent on it.\n' +
-  'Check "systemctl --user status seerr" and ~/.logs/seerr-runtime.log';
-const refusal = (page) => Object.assign(new Error('the connection was not made to Seerr'), { code: 'NOT_SEERR', page });
-
 // Judge a connection that was just made, before anything is written on it: nothing when it may be
-// used, else the error to end it with, which holds the page for the browser
+// used, else the error to end it with, which holds the page for the browser where it is one of its own
 async function notSeerr(socket) {
   const mine = thisEnd(socket);
-  const { sockets, listener } = await socketsNow();
-  const end = otherEndUid(sockets, mine);
+  const read = await socketsNow(mine);
+  const { listener } = read;
+  if (listener.owner === 'unread') {
+    reportOwner(listener);
+    return refusal(NOT_CHECKED);
+  }
+  const end = otherEndUid(read, mine);
   if (end !== null && end !== 0 && end !== OWN_UID) {
     reportOwner({ owner: 'foreign', uid: end });
     return refusal(NOT_SEERR);
   }
-  if (listener.owner === 'none' && end !== OWN_UID) {
-    report(
-      `A connection to ${TARGET_HOST}:${TARGET_PORT} was made though no listener is listed there. ` +
-        'Nothing was sent on it. Check: systemctl --user status seerr'
-    );
-    return refusal(NOT_LISTED);
-  }
+  if (listener.owner === 'none' && end !== OWN_UID) return notListening();
   reportOwner(listener);
   return listener.owner === 'foreign' ? refusal(NOT_SEERR) : null;
 }
 
 // A look at the listeners before a connection is made, so that a program of another account that
-// is listed there is not even connected to. It decides nothing else: it goes by the last read where
-// that is less than a second old, and whatever it says, each new connection is judged when it is
-// made. A listener of another account that may take no connection here is left to that: where it
-// takes none, nothing answers, and that is what the browser is told. The second is counted on a
-// clock that only runs forward: the clock of the day can be set back, and what was read would then
-// be kept for longer.
-async function listedAsForeign() {
+// is listed there is not even connected to, and nothing is while the lists cannot be read. Gives
+// the page for the browser where no connection is to be made, else nothing. It decides nothing
+// else: it goes by the last read where that is less than a second old, and whatever it says, each
+// new connection is judged when it is made. A listener of another account that may take no
+// connection here is left to that: where it takes none, nothing answers, and that is what the
+// browser is told. The second is counted on a clock that only runs forward: the clock of the day
+// can be set back, and what was read would then be kept for longer.
+async function keepAway() {
   if (!judged || performance.now() - judged.at >= READ_AGAIN_MS) {
     const { listener } = await socketsNow();
     if (listener.owner !== 'foreign' || listener.takesIpv4) reportOwner(listener);
   }
-  return judged.keepAway;
+  return judged.page;
 }
 
 // While the script changes the install, as through an update, Seerr is stopped and the proxy stays
@@ -4777,9 +4875,15 @@ const TRY_AGAIN_SECONDS = 30;
 // Every new connection to Seerr is judged as soon as it is made, and is handed to the agent, and so
 // to a request, only once it was judged: until then nothing can be written on it. A connection that
 // was judged stays with the program it was judged for, so one that is kept open and used again
-// needs no second look. One that was refused is destroyed and never reaches the agent's pool. While
-// connections are judged they do not count for the agent's limit.
-const agent = new http.Agent({ keepAlive: true, maxSockets: 64 });
+// needs no second look. One that was refused is destroyed and never reaches the agent's pool.
+//
+// `timeout` is for how long a connection may be idle before the agent lets go of it. Seerr is a
+// Node server, which closes an idle one 5 seconds after its last answer or a little later, and a
+// request that is sent on it at that moment is lost. Without a limit here the agent keeps one until
+// Seerr closes it, as it goes by the time that Seerr announces only where that is shorter than its
+// own limit. It ends no request that is under way, however long the answer takes.
+const IDLE_MS = 4000;
+const agent = new http.Agent({ keepAlive: true, timeout: IDLE_MS });
 const plainConnection = agent.createConnection.bind(agent);
 agent.createConnection = (options, hand) => {
   const socket = plainConnection(options);
@@ -4805,34 +4909,71 @@ agent.createConnection = (options, hand) => {
   });
 };
 
+// How many requests are under way at Seerr at once, at the most, and so how many connections to it.
+// The others wait here, in the order they came. The agent's own limit would not do: it does not
+// count the connections that are being judged. A request has its turn until it is closed, however
+// it ended.
+const AT_ONCE = 64;
+const waiting = [];
+let underWay = 0;
+const takeTurns = () => {
+  while (underWay < AT_ONCE && waiting.length > 0) {
+    const proxyReq = waiting.shift()();
+    if (!proxyReq) continue; // the client left while it waited
+    underWay += 1;
+    proxyReq.once('close', () => {
+      underWay -= 1;
+      // Not at once: the agent has the connection back only when this event is through, and the
+      // next request is to use it
+      process.nextTick(takeTurns);
+    });
+  }
+};
+
 const onRequest = (req, res) => {
   let proxyReq = null;
   req.on('error', () => proxyReq?.destroy());
   res.on('close', () => {
     if (!res.writableEnded) proxyReq?.destroy();
   });
-  listedAsForeign().then((foreign) => {
+  keepAway().then((page) => {
     if (res.destroyed) return; // the client left meanwhile
-    if (foreign) {
+    if (page) {
       req.resume();
       res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' });
-      res.end(NOT_SEERR);
+      res.end(page);
       return;
     }
-    proxyReq = forward(req, res);
+    waiting.push(() => {
+      if (!res.destroyed) proxyReq = forward(req, res);
+      return proxyReq;
+    });
+    takeTurns();
   });
 };
+
+// What a client says of its connection is said to the proxy, and what Seerr says of its connection
+// likewise: neither is passed on. The host's web server says "Connection: close" with every
+// request. Passed on, that had Seerr close the proxy's connection after each answer, so that every
+// request needed a new connection, and with it a read of the lists of sockets. And what Seerr says
+// of its connection would decide whether the client's is kept. So the proxy keeps its connections
+// to Seerr whatever a client says, and closes or keeps a client's as that client asked.
+// "Trailer" announces headers after a body, which the proxy does not pass on. It must not be passed on
+// either: Node throws where a message that is not sent in chunks has it, and that ended the proxy.
+const OF_ONE_CONNECTION = ['connection', 'keep-alive', 'trailer'];
 
 // Send a request on to Seerr and its answer back. Gives the request to Seerr.
 const forward = (req, res) => {
   const url = seerrPath(stripBase(req.url || '/'));
   const headers = { ...req.headers };
   delete headers['accept-encoding']; // prevent upstream compression so text paths can be rewritten
+  for (const name of OF_ONE_CONNECTION) delete headers[name];
 
   const proxyReq = http.request(
     { hostname: TARGET_HOST, port: TARGET_PORT, path: url, method: req.method, headers, agent },
     (proxyRes) => {
       const outHeaders = { ...proxyRes.headers };
+      for (const name of OF_ONE_CONNECTION) delete outHeaders[name];
 
       // Rewrite Location redirects (/setup -> <BASE_PATH>/setup, etc.)
       if (
@@ -4914,7 +5055,7 @@ const forward = (req, res) => {
     }
     // Seerr listens only once it has finished starting, so a refused connection usually means "not yet"
     res.end(
-      err.code === 'ECONNREFUSED'
+      err.code === 'ECONNREFUSED' || err.code === 'NOT_LISTENING'
         ? `Seerr is not answering on ${TARGET_HOST}:${TARGET_PORT} yet. A start takes up to a minute: reload this page shortly.\n` +
           `If this does not clear, check "systemctl --user status seerr" and ~/.logs/seerr-runtime.log (${err.message})`
         : `Proxy error: ${err.message}`
@@ -4937,11 +5078,13 @@ const onUpgrade = (req, clientSocket, head) => {
     clientSocket.end(text, () => clientSocket.destroy());
   };
   const notToSeerr = () => answer('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+  const beingChanged = () =>
+    answer(`HTTP/1.1 503 Service Unavailable\r\nRetry-After: ${TRY_AGAIN_SECONDS}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
   let upstream = null;
   clientSocket.on('close', () => upstream?.destroy());
-  listedAsForeign().then((foreign) => {
+  keepAway().then((page) => {
     if (clientSocket.destroyed) return; // the client left meanwhile
-    if (foreign) {
+    if (page) {
       notToSeerr();
       return;
     }
@@ -4950,7 +5093,8 @@ const onUpgrade = (req, clientSocket, head) => {
       notSeerr(upstream).then((not) => {
         if (not) {
           upstream.destroy();
-          notToSeerr();
+          if (not.code === 'NOT_LISTENING' && changing()) beingChanged();
+          else notToSeerr();
           return;
         }
         if (upstream.destroyed) return; // it ended while it was judged, which ends the client's too
@@ -4967,7 +5111,7 @@ const onUpgrade = (req, clientSocket, head) => {
     });
     upstream.on('error', () => {
       if (!answered && changing()) {
-        answer(`HTTP/1.1 503 Service Unavailable\r\nRetry-After: ${TRY_AGAIN_SECONDS}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+        beingChanged();
         return;
       }
       clientSocket.destroy();
@@ -5029,6 +5173,7 @@ for (const sig of ['SIGTERM', 'SIGINT']) {
   process.on(sig, () => {
     stopping = true;
     let open = servers.length;
+    if (open === 0) process.exit(0); // told to end before it listened
     // A server that never listened is closed already, and says so to the same function
     for (const server of servers) {
       server.close(() => {
@@ -5038,6 +5183,16 @@ for (const sig of ['SIGTERM', 'SIGINT']) {
     }
   });
 }
+
+// Before the proxy listens, and so before any other account can ask anything of it: the lists of
+// sockets are opened and read once. Whether this host gives them is decided by this read, and by
+// no later one (NO_LIST). What it found of the listener is not kept.
+const atStart = (await beginRead()).listener;
+started = true;
+judged = null; // the first look is one of its own
+// Said at once: that this host gives no list at all, so that nothing is checked, and a list that
+// fails. Whose the listener is, where there is one by now, is said when a request needs it.
+if (atStart.owner === 'unread' || lists.every((list) => list.none)) reportOwner(atStart);
 
 // The address the proxy is for. Any error but a port that is held ends the proxy with that error,
 // as before, and systemd starts it again.
@@ -7300,8 +7455,9 @@ _chk_proxy_subnet() {
 
 # Print which of the proxy's own answers a text is, and nothing for any other text: changing (a
 # change of Seerr is in progress), foreign (another account's program is on Seerr's port) or down
-# (Seerr gave the proxy no answer, also where a program that is not listed took the connection).
-# The words are those proxy.mjs sends with its 502 and 503 (BEING_CHANGED, NOT_SEERR, NOT_LISTED
+# (Seerr gave the proxy no answer, also where a program that is not listed took the connection, or
+# the proxy could not read the host's list of sockets).
+# The words are those proxy.mjs sends with its 502 and 503 (BEING_CHANGED, NOT_SEERR, NOT_CHECKED
 # and the answers to an error of the request to Seerr).  $1 = the text
 _proxy_own_answer() {
 	case "$1" in
