@@ -47,9 +47,9 @@ Options are switched with their key. Actions are chosen with the arrow keys or t
 
 | Key | Option | What it does |
 | :--- | :--- | :--- |
-| `o` | **Use Ombi Subpath Proxy** | **OFF:** Seerr runs standalone at `http://<ip>:<port>`. **ON:** Seerr is served at `/<user>/ombi`. See [Subpath Proxy](#subpath-proxy-userombi). |
+| `o` | **Use Ombi Subpath Proxy** | **OFF:** Seerr runs standalone at `http://<hostname>:<port>`, open to the web. **ON:** Seerr is served at `/<user>/ombi`. See [Subpath Proxy](#subpath-proxy-userombi). |
 | `a` | **Auto-Configure Apps** | Shown when Radarr, Sonarr or Tautulli is detected, and Seerr is set up or the script can set it up. Links them into Seerr's settings. See [Auto-Configure Apps](#auto-configure-apps). |
-| `s` | **Subnet Everywhere** | Shown while `o` is **ON**, and **OFF** unless you turn it on. Puts Seerr and the proxy on your subnet IP. See [Subnet Everywhere](#subnet-everywhere). |
+| `s` | **Subnet Everywhere** | **OFF** unless you turn it on. While `o` is **OFF** it decides who can reach Seerr: **OFF** is anyone on the web, **ON** is your subnet only. While `o` is **ON** it puts Seerr and the proxy on your subnet IP. See [Subnet Everywhere](#subnet-everywhere). |
 | `m` | **Media Server** | Always shown. Names the media server Seerr is signed in with, and opens a screen to choose it. See [Media Server](#media-server). |
 
 ### Actions
@@ -78,7 +78,9 @@ Messages that need your attention are drawn in a box with a title: **INFO**, **T
 
 ## Subpath Proxy (`/<user>/ombi`)
 
-**OFF:** Seerr runs standalone at `http://<ip>:<port>`, bound to your subnet IP. The IP is read from `~/.install/subnet.lock`, cross-checked against a user-id lookup, your apps' listening sockets and the Radarr/Sonarr bind address, and saved in `install.conf` in case `subnet.lock` goes missing. Seerr listens on all interfaces only if no subnet IP is found.
+**OFF:** Seerr runs standalone. It listens on all interfaces, so you open it from anywhere at `http://<hostname>:<port>`, unless **Subnet Everywhere** is on: it then listens on your subnet IP alone.
+
+Your subnet IP is read from `~/.install/subnet.lock`, cross-checked against a user-id lookup, your apps' listening sockets and the Radarr/Sonarr bind address, and saved in `install.conf` in case `subnet.lock` goes missing.
 
 **ON:** the script provisions or reads Ombi's port (`~/.install/.ombi.lock`), stops and disables Ombi (`sudo box stop ombi`, `sudo box disable ombi`), and runs a local Node.js subpath proxy (`proxy.mjs`) on that port. Seerr and the proxy then listen on `127.0.0.1` alone, unless **Subnet Everywhere** is on. Ombi is turned off only after you say yes at the terminal.
 
@@ -89,7 +91,22 @@ On some hosts the web server keeps every address that holds `/jellyfin/` or `/em
 
 ## Subnet Everywhere
 
-**OFF** is the default and right for most hosts: behind the subpath proxy, Seerr and the proxy listen on `127.0.0.1` alone.
+The option is always on the menu, and means something else with the proxy than without it. Each has its own tick.
+
+### Without the proxy
+
+**OFF** is the default: Seerr listens on all interfaces, and anyone can open `http://<hostname>:<port>`.
+
+**ON** keeps Seerr on your subnet IP. The web does not reach it there. From your own computer you open it through an SSH tunnel: run `ssh -L <port>:<ip>:<port> <user>@<hostname>`, leave it running and open `http://localhost:<port>`. The script prints the command with your values when it is done. When no subnet IP is found, Seerr stays on `127.0.0.1` and the script says that the option could not be applied.
+
+The menu opens with the option as your install has it, so an update does not open a Seerr that was on your subnet IP alone. To open one, turn the option **OFF** and run **Reinstall / Update**.
+
+> [!CAUTION]
+> Open to the web means plain HTTP: a password typed at `http://<hostname>:<port>` crosses the network unencrypted. And whoever signs in to a new Seerr first becomes its administrator. The script makes that sign-in itself when it can (see [Media Server](#media-server)). When it cannot, it says so in red: sign in at once. The subpath proxy gives you HTTPS instead.
+
+### Behind the proxy
+
+**OFF** is the default and right for most hosts: Seerr and the proxy listen on `127.0.0.1` alone.
 
 **ON** is for a host whose route for Ombi leads to your subnet IP:
 
@@ -98,10 +115,10 @@ On some hosts the web server keeps every address that holds `/jellyfin/` or `/em
 - Behind the proxy Seerr never listens on all interfaces. When no subnet IP is found, both stay on `127.0.0.1` and the script says that the option could not be applied.
 - If the proxy cannot listen on the subnet IP, it says so in `~/.logs/seerr-proxy.log` and goes on serving on `127.0.0.1`.
 
-The option takes effect when you run **Install Seerr**, **Reinstall / Update** or **Configure Subpath Proxy** (the last without a rebuild). It is saved in `install.conf`, and changes nothing without the proxy.
+The option takes effect when you run **Install Seerr**, **Reinstall / Update** or **Configure Subpath Proxy** (the last without a rebuild). It is saved in `install.conf`.
 
 > [!CAUTION]
-> With the option on, Seerr and the proxy can also be reached directly on your subnet IP over plain HTTP, at `http://<ip>:<port>` and `http://<ip>:<proxy port>/<user>/ombi`, without going through the host's web server. Seerr trusts forwarding headers behind the proxy, so someone who reaches it directly can claim any client address. Leave the option off unless your host needs it.
+> With the option on behind the proxy, Seerr and the proxy can also be reached directly on your subnet IP over plain HTTP, at `http://<ip>:<port>` and `http://<ip>:<proxy port>/<user>/ombi`, without going through the host's web server. Seerr trusts forwarding headers behind the proxy, so someone who reaches it directly can claim any client address. Leave the option off unless your host needs it.
 
 ## Media Server
 

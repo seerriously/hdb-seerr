@@ -172,9 +172,10 @@ test_ready_says_once_that_a_standalone_address_is_not_encrypted() {
     # Under the address, not above it
     [[ "${out%%NOTICE*}" == *"Ready:"* ]] || _t_die "the notice came before the address: $out"
     t_boxes_stand_alone "$(_print_ready 0)"
-    # Every interface: the address named is the host's
+    # Only the subnet reaches it, so the way in from elsewhere is said
+    t_contains "$out" "ssh -L 12345:10.0.0.5:12345 $(whoami)@host.test"
+    t_contains "$out" "http://localhost:12345"
     sed -i '/^HOST=/d' "$HOME/seerr/env.conf"
-    t_contains "$(_print_ready 0 | t_shown)" "http://host.test:12345 is plain HTTP, which is not encrypted"
     local host
     for host in 127.0.0.1 localhost ::1; do
         echo "HOST=$host" >> "$HOME/seerr/env.conf"
@@ -186,4 +187,25 @@ test_ready_says_once_that_a_standalone_address_is_not_encrypted() {
     out="$(_print_ready 1)"
     t_contains "$out" "https://host.test$OMBI_BASE_PATH"
     [[ "$out" != *"NOTICE"* && "$out" != *"encrypted"* ]] || _t_die "said of an HTTPS address"
+}
+
+# On every interface Seerr is open to the web: a WARNING at "Ready", and a DANGER box while nobody
+# has signed in, as the first who does becomes its administrator
+test_ready_warns_of_a_seerr_that_is_open_to_the_web() {
+    fx_ours standalone; sed -i '/^HOST=/d' "$HOME/seerr/env.conf"
+    local out state
+    for state in 1 unknown; do
+        MEDIA_SEERR_SET_UP="$state"
+        out="$(_print_ready 0 | t_shown)"
+        t_contains "$out" "Seerr is open to the web: anyone can reach http://host.test:12345"
+        t_contains "$out" "not encrypted"; t_contains "$out" "Subnet Everywhere"
+        t_eq "1 0 0" "$(grep -c WARNING <<< "$out") $(grep -c DANGER <<< "$out") $(grep -c NOTICE <<< "$out")" "$out"
+        t_boxes_stand_alone "$(_print_ready 0)"
+    done
+    # shellcheck disable=SC2034 # read by seerr.sh
+    MEDIA_SEERR_SET_UP=0
+    out="$(_print_ready 0 | t_shown)"
+    t_contains "$out" "Seerr is open to the web and nobody has signed in to it yet: the first who does becomes its administrator."
+    t_contains "$out" "Sign in now at http://host.test:12345"; t_contains "$out" "not encrypted"
+    t_eq "0 1 0" "$(grep -c WARNING <<< "$out") $(grep -c DANGER <<< "$out") $(grep -c NOTICE <<< "$out")" "$out"
 }

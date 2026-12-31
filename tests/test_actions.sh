@@ -304,7 +304,7 @@ test_proxy_target_host_is_loopback_unless_the_unit_names_one_address() {
 # --- Update -----------------------------------------------------------------
 
 test_update_keeps_data_port_and_removes_previous() {
-    s_actions; _t_running_ours; echo 'LOG_LEVEL=debug' >> "$HOME/seerr/env.conf"
+    s_actions; USE_SUBNET_ALL=1; _t_running_ours; echo 'LOG_LEVEL=debug' >> "$HOME/seerr/env.conf"
     local db; db="$(_t_sum "$HOME/.config/seerr/db/db.sqlite3")"
     _action_update 0 0 1 > "$HOME/out" 2>&1; t_eq 0 "$?"
     t_eq "$db" "$(_t_sum "$HOME/.config/seerr/db/db.sqlite3")"; t_eq "12345" "$(_env_conf_get PORT)"
@@ -391,7 +391,9 @@ test_listen_all_install_moved_behind_the_proxy_uses_the_proxy_address() {
     t_eq "true" "$(jq -r .network.trustProxy "$HOME/.config/seerr/settings.json")"
     _called_in_order '^confirm ombi' '^systemctl --user stop seerr'
     _called_in_order '^systemctl --user stop seerr' '^ombi route'
-    _action_update 0 0 1 >/dev/null 2>&1; t_eq "10.0.0.5" "$(_env_conf_get HOST)"   # back to standalone: the subnet IP
+    # shellcheck disable=SC2034 # read by seerr.sh
+    USE_SUBNET_ALL=1
+    _action_update 0 0 1 >/dev/null 2>&1; t_eq "10.0.0.5" "$(_env_conf_get HOST)"   # back to standalone, with the option: the subnet IP
     t_nofile "$HOME/.config/systemd/user/seerr-proxy.service"; t_eq "1" "$(_t_ledger USE_OMBI_PROXY=0)"
     t_eq "false" "$(jq -r .network.trustProxy "$HOME/.config/seerr/settings.json")"
 }
@@ -1916,7 +1918,7 @@ test_a_refused_env_conf_stops_a_first_install_before_ombi_is_touched() {
 # --- A first install --------------------------------------------------------
 
 test_first_install_takes_no_backup() {
-    s_actions; fx_none; _action_install 0 0 > "$HOME/out" 2>&1; t_eq 0 "$?"; t_eq "" "$(_backup_list)"
+    s_actions; USE_SUBNET_ALL=1; fx_none; _action_install 0 0 > "$HOME/out" 2>&1; t_eq 0 "$?"; t_eq "" "$(_backup_list)"
     t_eq "active enabled" "$(systemctl --user is-active seerr) $(systemctl --user is-enabled seerr)"
     t_eq "10.0.0.5" "$(_env_conf_get HOST)"; t_eq "1" "$(_t_ledger USE_OMBI_PROXY=0)"; t_eq "1" "$(_t_ledger LISTEN_ALL=0)"
     t_eq "1" "$(_t_ledger "SEERR_PORT=$(_env_conf_get PORT)")"
@@ -2116,7 +2118,7 @@ test_first_install_behind_the_proxy_starts_seerr_without_the_keys_of_the_apps() 
 
 # The whole of it with the sign-in itself, against a Seerr that answers as the real one does
 test_first_install_with_the_sign_in_itself() {
-    s_actions; fx_none; _t_radarr; fake_seerr_first_signin; fake_seerr_listens; _t_plex_ready
+    s_actions; USE_SUBNET_ALL=1; fx_none; _t_radarr; fake_seerr_first_signin; fake_seerr_listens; _t_plex_ready
     _action_install 0 1 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 20 "$HOME/out")"
     local api; api="http://10.0.0.5:$(_env_conf_get PORT)/api/v1"
     t_eq "GET /settings/public,POST /auth/plex,POST /settings/plex,POST /settings/plex/library/sync,PUT /settings/plex/library/1,PUT /settings/plex/library/2,POST /settings/plex/sync,POST /settings/initialize,GET /settings/public,POST /auth/logout" \
@@ -2132,8 +2134,25 @@ test_first_install_with_the_sign_in_itself() {
     t_eq "" "$(find "$HOME/.config/seerr" -name '.seerr-work.*')"; t_nofile "$LOCK_FILE"
 }
 
+# Open to the web, a new Seerr that is signed in to at once gets the WARNING, and one that is not the
+# DANGER box: the first who signs in to it becomes its administrator
+test_first_install_that_is_open_to_the_web_is_signed_in_to_at_once() {
+    s_actions; fx_none; fake_seerr_first_signin; fake_seerr_listens; _t_plex_ready
+    _action_install 0 0 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 20 "$HOME/out")"
+    t_eq "1" "$(_env_conf_get HOST > /dev/null; echo $?)"; t_eq "1" "$(_t_ledger LISTEN_ALL=1)"
+    t_contains "$(cat "$HOME/out")" "Seerr is set up with Plex"
+    t_contains "$(t_shown < "$HOME/out")" "Seerr is open to the web: anyone can reach http://host.test:$(_env_conf_get PORT)"
+    t_eq 0 "$(t_shown < "$HOME/out" | grep -c DANGER)"
+}
+
+test_first_install_that_is_open_to_the_web_without_a_sign_in_is_said_to_be_in_danger() {
+    s_actions; fx_none; _t_not_set_up
+    _action_install 0 0 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 20 "$HOME/out")"
+    t_eq 1 "$(t_shown < "$HOME/out" | grep -c DANGER)"
+    t_contains "$(t_shown < "$HOME/out")" "nobody has signed in to it yet"
+}
 test_first_install_without_a_sign_in_links_nothing_and_says_what_to_do() {
-    s_actions; fx_none; _t_radarr; _t_not_set_up
+    s_actions; USE_SUBNET_ALL=1; fx_none; _t_radarr; _t_not_set_up
     _action_install 0 1 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 20 "$HOME/out")"
     local out; out="$(t_shown < "$HOME/out")"
     # Two notices: this one, and that the standalone address is plain HTTP
@@ -2188,7 +2207,7 @@ test_first_install_signs_in_when_the_apps_are_not_to_be_linked() {
 
 # Seerr gives no usable answer and its settings cannot be read: nothing says whether it is set up
 test_first_install_whose_seerr_does_not_say_whether_it_is_set_up() {
-    s_actions; fx_none; _t_radarr; _t_plex_ready; _t_signin_works
+    s_actions; USE_SUBNET_ALL=1; fx_none; _t_radarr; _t_plex_ready; _t_signin_works
     fake_http /api/v1/settings/public 500 '{"message":"boom"}'
     _wait_for_seerr() { echo '{broken' > "$(_t_settings)"; }
     _action_install 0 1 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 20 "$HOME/out")"
@@ -2203,7 +2222,7 @@ test_first_install_whose_seerr_does_not_say_whether_it_is_set_up() {
 # Whoever signs in first is the administrator. A Seerr that somebody else set up while the install
 # ran is not given the keys of the apps.
 test_first_install_does_not_link_the_apps_to_a_seerr_that_somebody_else_set_up() {
-    s_actions; fx_none; _t_radarr
+    s_actions; USE_SUBNET_ALL=1; fx_none; _t_radarr
     # Not set up when it is asked first, and set up when it is asked again: no sign-in lay between
     fake_http 'GET /api/v1/settings/public$' 200 '{"initialized":false,"mediaServerType":4}'
     fake_http_then 200 '{"initialized":true,"mediaServerType":1}'
@@ -2229,7 +2248,7 @@ test_first_install_does_not_link_the_apps_when_its_sign_in_found_seerr_set_up() 
 # says it is set up when it is first asked was set up by somebody else in the seconds since its
 # start, and is not given the keys of the apps.
 test_first_install_does_not_link_the_apps_to_a_seerr_that_is_set_up_when_it_is_first_asked() {
-    s_actions; fx_none; _t_radarr; _t_plex_ready; _t_signin_works
+    s_actions; USE_SUBNET_ALL=1; fx_none; _t_radarr; _t_plex_ready; _t_signin_works
     # Seerr writes its settings as it starts, and answers that it is set up (s_actions)
     _wait_for_seerr() { [[ -e "$(_t_settings)" ]] || _t_fx_data "$HOME/.config/seerr" made-by-seerr; }
     _action_install 0 1 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 20 "$HOME/out")"
@@ -2323,7 +2342,7 @@ _t_running_base_over_unused_data() {
 }
 
 test_update_of_a_seerr_that_is_set_up_links_the_apps_inside_its_change() {
-    s_actions; _t_running_ours; _t_radarr; _t_plex_ready; _t_signin_works; _t_seerr_starts; _t_note_auto_config
+    s_actions; USE_SUBNET_ALL=1; _t_running_ours; _t_radarr; _t_plex_ready; _t_signin_works; _t_seerr_starts; _t_note_auto_config
     _action_update 0 1 1 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 20 "$HOME/out")"
     # The keys were there as the new version started, and nothing came after the change
     t_eq "KEY1" "$(_t_app_keys "$HOME/settings-at-start.json")"; t_eq "KEY1" "$(_t_app_keys)"
@@ -2354,7 +2373,7 @@ test_update_of_a_seerr_that_is_not_set_up_signs_in_and_only_then_links_the_apps(
 }
 
 test_update_of_a_seerr_that_is_not_set_up_links_nothing_without_a_sign_in() {
-    s_actions; _t_running_ours; _t_never_finished; _t_radarr; _t_seerr_starts; _t_note_auto_config
+    s_actions; USE_SUBNET_ALL=1; _t_running_ours; _t_never_finished; _t_radarr; _t_seerr_starts; _t_note_auto_config
     _action_update 0 1 1 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 20 "$HOME/out")"
     local out; out="$(t_shown < "$HOME/out")"
     # Two notices: this one, and that the standalone address is plain HTTP
@@ -2397,7 +2416,7 @@ test_update_carries_the_existing_setup_over_while_it_is_ticked() {
 # Not ticked: the setup is in the backup, Seerr starts empty in ~/.config/seerr, and the update is
 # kept although a Seerr that was set up no longer is, as that is what was asked for
 test_update_sets_the_existing_setup_aside_when_it_is_not_ticked() {
-    s_actions; _t_running_base; _t_seerr_starts; MEDIA_USE_EXISTING=0
+    s_actions; USE_SUBNET_ALL=1; _t_running_base; _t_seerr_starts; MEDIA_USE_EXISTING=0
     local before; before="$(_t_data_of "$HOME/seerr/config")"
     _action_update 0 0 1 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
     local b out; b="$(_t_backup_of update)"; out="$(t_shown < "$HOME/out")"
@@ -2412,7 +2431,7 @@ test_update_sets_the_existing_setup_aside_when_it_is_not_ticked() {
     t_eq "1|0" "$(_t_app_count 'config.unused-*')|$(_t_app_count 'config.adopted-*')" "folders unused and adopted"
     t_eq "$before" "$(_t_data_of "${unused[0]}")" "the folder that was set aside"
     t_eq "db logs " "$(cd "$HOME/seerr/config" && find . -mindepth 1 | sort | sed 's|^\./||' | tr '\n' ' ')"
-    # Seerr reads ~/.config/seerr, and listens as a first install does: not on every interface
+    # Seerr reads ~/.config/seerr, and listens as a first install with the option does
     t_eq "$HOME/.config/seerr" "$(_env_conf_get CONFIG_DIRECTORY)"
     t_eq "2725 10.0.0.5" "$(_env_conf_get PORT) $(_env_conf_get HOST)"; t_eq "1" "$(_t_ledger LISTEN_ALL=0)"
     t_eq '{"commitTag":"v9.9.9"}' "$(cat "$HOME/seerr/committag.json")"; t_eq "active" "$(systemctl --user is-active seerr)"
@@ -2564,9 +2583,10 @@ test_update_that_sets_the_existing_setup_aside_does_not_stop_at_its_broken_setti
     t_eq "" "$(grep -F 'is not valid' "$HOME/out" || true)"; t_eq "NEW" "$(cat "$HOME/.config/seerr/db/db.sqlite3")"
 }
 
-# A record that the setup listened on every interface is not kept for the empty Seerr that follows it
+# With the option on, a record that the setup listened on every interface is not kept for the empty
+# Seerr that follows it
 test_update_that_sets_the_existing_setup_aside_does_not_keep_every_interface() {
-    s_actions; _t_running_base; _t_seerr_starts; MEDIA_USE_EXISTING=0
+    s_actions; USE_SUBNET_ALL=1; _t_running_base; _t_seerr_starts; MEDIA_USE_EXISTING=0
     printf '%s\n' USE_OMBI_PROXY=0 AUTO_CONFIG_APPS=0 SEERR_PORT=2725 SEERR_HOST= LISTEN_ALL=1 > "$HOME/.config/seerr/install.conf"
     _action_update 0 0 1 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
     t_eq "10.0.0.5" "$(_env_conf_get HOST)"; t_eq "1" "$(_t_ledger LISTEN_ALL=0)"
@@ -2679,7 +2699,7 @@ _t_set_up_as_it_starts() {
 }
 
 test_update_of_a_seerr_that_was_not_set_up_does_not_link_one_that_is_set_up_as_it_starts() {
-    s_actions; _t_running_ours; _t_never_finished; _t_radarr; _t_seerr_starts; _t_note_auto_config; _t_set_up_as_it_starts
+    s_actions; USE_SUBNET_ALL=1; _t_running_ours; _t_never_finished; _t_radarr; _t_seerr_starts; _t_note_auto_config; _t_set_up_as_it_starts
     _action_update 0 1 1 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
     local out; out="$(t_shown < "$HOME/out")"
     t_eq "" "$(_t_app_keys "$HOME/settings-at-start.json")"; t_not_called '^auto config$'; t_eq "" "$(_t_app_keys)"

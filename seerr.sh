@@ -164,9 +164,10 @@ readonly G_UD=$'\xe2\x86\x95'      # ↕
 
 TMP_TARBALL=""
 SUBNET_IP=""
-# The menu's option "Subnet Everywhere": 1 puts Seerr behind the proxy, and the proxy, on this user's
-# subnet address as well. 0 is the default, with both on 127.0.0.1. Without the proxy it changes
-# nothing. Set by the menu, applied by the actions that write env.conf and the proxy's unit.
+# The menu's option "Subnet Everywhere", 0 by default. Behind the proxy 1 puts Seerr, and the proxy, on
+# this user's subnet address as well, and 0 has both on 127.0.0.1. Without the proxy 1 has Seerr on the
+# subnet address alone, and 0 on every interface, where it is open to the web. Set by the menu,
+# applied by the actions that write env.conf and the proxy's unit.
 USE_SUBNET_ALL=0
 LATEST_RELEASE_TAG=""
 LOG_STARTED=0
@@ -1044,7 +1045,7 @@ _load_ledger() {
 		LEDGER_SEERR_PORT="$(grep -E '^SEERR_PORT=' "$LEDGER_FILE" | head -n1 | cut -d'=' -f2 | tr -d '[:space:]')"
 		LEDGER_SEERR_HOST="$(grep -E '^SEERR_HOST=' "$LEDGER_FILE" | head -n1 | cut -d'=' -f2 | tr -d '[:space:]')"
 		LEDGER_SUBNET_IP="$(grep -E '^SUBNET_IP=' "$LEDGER_FILE" | head -n1 | cut -d'=' -f2 | tr -d '[:space:]')"
-		# shellcheck disable=SC2034 # read by the actions
+		# shellcheck disable=SC2034 # a record: what Seerr does is read from HOST in env.conf
 		LEDGER_LISTEN_ALL="$(grep -E '^LISTEN_ALL=' "$LEDGER_FILE" | head -n1 | cut -d'=' -f2 | tr -d '[:space:]')"
 		LEDGER_SUBNET_ALL="$(grep -E '^SUBNET_ALL=' "$LEDGER_FILE" | head -n1 | cut -d'=' -f2 | tr -d '[:space:]')"
 	fi
@@ -7826,9 +7827,13 @@ _service() {
 
 # Print where Seerr is reached. A standalone address is plain HTTP, and that is said under it: what
 # is typed there, the password of the first sign-in among it, is not encrypted on its way. Not of an
-# address of this machine alone, which no network is crossed to reach.  $1 = proxy mode (0|1)
+# address of this machine alone, which no network is crossed to reach. A Seerr on every interface is
+# open to the web, which is a warning of its own, and a danger while nobody has signed in to it, as
+# _media_finish has last read it. One on a single address is not reached from the web: how it is
+# reached from elsewhere is said.  $1 = proxy mode (0|1)
 _print_ready() {
-	local use_proxy="${1:-0}" address host="" plain=0
+	local use_proxy="${1:-0}" address host="" plain=0 name port
+	local close='To close it, turn on "Subnet Everywhere" in the menu and run "Reinstall / Update". Behind the subpath proxy ("Use Ombi Subpath Proxy") Seerr is reached over HTTPS instead.'
 	if [[ $use_proxy -eq 1 ]]; then
 		address="https://$(hostname -f)${OMBI_BASE_PATH}"
 	else
@@ -7842,8 +7847,22 @@ _print_ready() {
 	_gap
 	_step_head ok "Ready:" " ${C_URL}${address}${C_RESET}"
 	_gap
-	[[ $plain -ne 1 ]] \
-		|| _notice "$address is plain HTTP, which is not encrypted: a password typed there crosses the network in the clear, as does everything else. Behind the subpath proxy (\"Use Ombi Subpath Proxy\" in the menu) Seerr is reached over HTTPS instead."
+	[[ $plain -eq 1 ]] || return 0
+	if [[ -z $host && $MEDIA_SEERR_SET_UP == "0" ]]; then
+		_danger "Seerr is open to the web and nobody has signed in to it yet: the first who does becomes its administrator." \
+			"Sign in now at $address" \
+			"That address is plain HTTP, which is not encrypted: a password typed there crosses the network in the clear." \
+			"$close"
+	elif [[ -z $host ]]; then
+		_warn "Seerr is open to the web: anyone can reach $address" \
+			"It is plain HTTP, which is not encrypted: a password typed there crosses the network in the clear, as does everything else." \
+			"$close"
+	else
+		name="$(hostname -f)" port="$(_env_conf_get PORT)"
+		_notice "$address is plain HTTP, which is not encrypted: a password typed there crosses the network in the clear, as does everything else. Behind the subpath proxy (\"Use Ombi Subpath Proxy\" in the menu) Seerr is reached over HTTPS instead." \
+			"It cannot be opened from the web, only from the host's own network. To open it from your computer, run this there and leave it running: ssh -L ${port}:${host}:${port} $(whoami)@${name}" \
+			"Then open http://localhost:${port}"
+	fi
 }
 
 # Write proxy.mjs and seerr-proxy.service and have systemd read them. Nothing is asked and nothing
@@ -8282,8 +8301,8 @@ _action_carry_env_conf() {
 # for the apps, which the menu shows again, whether or not the links are written here: a Seerr that
 # is not set up yet is started without them.
 # $1 = proxy mode (0|1)  $2 = link the apps (0|1), the user's tick  $3 = Seerr's port  $4 = HOST
-# address, "" for every interface  $5 = the proxy's port  $6 = 1 when every interface was chosen, not
-# fallen back to  $7 = write the app links now (0|1), which is $2 when left out
+# address, "" for every interface  $5 = the proxy's port  $6 = 1 when that is every interface
+# $7 = write the app links now (0|1), which is $2 when left out
 _action_configure() {
 	local use_proxy="$1" auto_apps="$2" port="$3" host="$4" proxy_port="$5" listen_all="$6" base_path=""
 	local links="${7:-$2}" links_decided="${7:+1}"
@@ -8331,6 +8350,31 @@ _action_proxy_host() {
 		ACTION_PROXY_HOST="$SUBNET_IP"
 	else
 		_warn 'The option "Subnet Everywhere" could not be applied, as no subnet address was found for this account: Seerr and the subpath proxy stay on 127.0.0.1'
+	fi
+}
+
+# Set by _action_standalone_host
+ACTION_STANDALONE_HOST=""
+
+# Set ACTION_STANDALONE_HOST to the address Seerr listens on without the proxy: "" for every
+# interface, where the host's own name reaches it from the web, and with the option "Subnet
+# Everywhere" this user's subnet address. Where none is found the option is not applied, which is
+# said, and Seerr is on 127.0.0.1: the option asks that Seerr is not open to everybody, so it is not
+# opened for want of an address. Called before anything is changed.
+_action_standalone_host() {
+	ACTION_STANDALONE_HOST=""
+	if [[ ${USE_SUBNET_ALL:-0} != "1" ]]; then
+		# Looked up all the same, for the ledger and for the links to the apps
+		_quietly _resolve_subnet_ip
+		_info 'Seerr will listen on every interface, open to the web ("Subnet Everywhere" is off)'
+		return 0
+	fi
+	_resolve_subnet_ip
+	if _is_one_ipv4 "$SUBNET_IP"; then
+		ACTION_STANDALONE_HOST="$SUBNET_IP"
+	else
+		ACTION_STANDALONE_HOST="127.0.0.1"
+		_warn 'The option "Subnet Everywhere" could not be applied, as no subnet address was found for this account: Seerr listens on 127.0.0.1 alone'
 	fi
 }
 
@@ -8448,7 +8492,7 @@ _install_clear_previous() {
 # sign-in and the links come last, by _media_finish. Needs _txn_prepare, which takes the lock.
 # $1 = proxy mode (0|1)  $2 = link the apps (0|1)
 _install_first() {
-	local use_proxy="$1" auto_apps="$2" host="" proxy_port="" early_port=""
+	local use_proxy="$1" auto_apps="$2" host="" proxy_port="" early_port="" listen_all=0
 	INSTALL_PROXY_EARLY=0
 	ACTION_ROUTE_MAKING=0
 	ACTION_OMBI_ACCEPTED=0 ACTION_OMBI_INSTALL_ACCEPTED=0
@@ -8476,9 +8520,9 @@ _install_first() {
 		_action_proxy_host
 		host="$ACTION_PROXY_HOST"
 	else
-		_resolve_subnet_ip
-		[[ -n $SUBNET_IP ]] || _warn "Seerr will listen on all interfaces"
-		host="$SUBNET_IP"
+		_action_standalone_host
+		host="$ACTION_STANDALONE_HOST"
+		[[ -n $host ]] || listen_all=1
 	fi
 
 	# Only now, with everything downloaded, is Ombi turned off: when it is still as it was accepted.
@@ -8514,7 +8558,7 @@ _install_first() {
 	_action_carry_env_conf || _fail "Could not copy env.conf into the new build"
 	_action_pick_port "$proxy_port" "$early_port" || _fail "Could not find an available port in 10000-18000"
 	# The tick is recorded, and the links are left out until Seerr is set up
-	_action_configure "$use_proxy" "$auto_apps" "$ACTION_PORT" "$host" "$proxy_port" 0 0
+	_action_configure "$use_proxy" "$auto_apps" "$ACTION_PORT" "$host" "$proxy_port" "$listen_all" 0
 	# The install is in place, and its proxy with it
 	INSTALL_PROXY_EARLY=0
 	_txn_remove_previous
@@ -8631,11 +8675,16 @@ _action_update() {
 			if [[ $DET_VERSION == "$LATEST_RELEASE_TAG" ]] \
 				&& ! _confirm "Already on latest release (${LATEST_RELEASE_TAG}). Reinstall anyway?"; then
 				_info "Skipping reinstall."
-				# The option on the menu is applied by a rebuild or by Configure Subpath Proxy. The
-				# menu comes back with what is recorded, so that it was not applied is said here.
-				_load_ledger
-				[[ $use_proxy -ne 1 || ${USE_SUBNET_ALL:-0} == "${LEDGER_SUBNET_ALL:-0}" ]] \
-					|| _tip "Subnet Everywhere was not changed, as nothing was reinstalled. Configure Subpath Proxy applies it without a rebuild."
+				# The option on the menu is applied by a rebuild and, behind the proxy, by Configure
+				# Subpath Proxy. The menu comes back with what is in use, so that it was not applied is
+				# said here.
+				if [[ ${USE_SUBNET_ALL:-0} != "$(_subnet_option_in_use "$use_proxy")" ]]; then
+					if [[ $use_proxy -eq 1 ]]; then
+						_tip "Subnet Everywhere was not changed, as nothing was reinstalled. Configure Subpath Proxy applies it without a rebuild."
+					else
+						_tip "Subnet Everywhere was not changed, as nothing was reinstalled. Run \"Reinstall / Update\" again and answer yes to apply it."
+					fi
+				fi
 				# Nothing is built, so no change of this action takes the links out of a Seerr that
 				# is not set up. They are taken out here, as a change of their own, where Seerr or
 				# its settings say so. Seerr is asked only where its settings hold a link. One that
@@ -8697,7 +8746,7 @@ _action_update() {
 		[[ ${USE_SUBNET_ALL:-0} == "1" ]] || _quietly _resolve_subnet_ip
 		_action_proxy_host
 	else
-		_resolve_subnet_ip
+		_action_standalone_host
 	fi
 
 	# Stop and back up. From here a failure or an interrupt undoes everything. Undoing a build has to
@@ -8732,15 +8781,10 @@ _action_update() {
 		# Also for an install that listened on every interface: the proxy connects to this address
 		host="$ACTION_PROXY_HOST"
 	else
-		_load_ledger
-		# An install that listened on every interface keeps doing so. A Seerr that starts empty in
-		# place of one is new, and listens as a first install does.
-		if [[ $replaces -ne 1 && ($LEDGER_LISTEN_ALL == "1" || $ADOPT_LISTEN_ALL == "1") ]]; then
-			listen_all=1
-		else
-			host="$SUBNET_IP"
-			[[ -n $host ]] || _warn "Seerr will listen on all interfaces"
-		fi
+		# As the option has it, whatever it listened on before: the menu opens with the option as the
+		# install in use has it (_subnet_option_in_use), so an update nobody changed it for keeps it
+		host="$ACTION_STANDALONE_HOST"
+		[[ -n $host ]] || listen_all=1
 	fi
 
 	if [[ $use_proxy -eq 1 ]]; then
@@ -12429,14 +12473,26 @@ _menu_auto_option() {
 	fi
 }
 
-# Print whether the option "Subnet Everywhere" is on when the menu opens (1) or off (0): on only when
-# it was recorded as on. Needs _load_ledger.
-_menu_subnet_option() {
-	if [[ $LEDGER_SUBNET_ALL == "1" ]]; then
-		printf '1\n'
-	else
-		printf '0\n'
+# Print whether the option "Subnet Everywhere" is on in the install in use (1) or off (0), for the mode
+# given. Behind the proxy that is what was recorded. Without it, it is what Seerr does: an install that
+# listens on one address has it on, whatever an earlier version recorded, so that an update opens
+# nothing to the web that was not open. env.conf is what Seerr goes by, and one without HOST means
+# every interface, whatever address the ledger still holds. An install in the other mode says nothing
+# of this one: off. Needs _detect.  $1 = proxy mode (0|1)
+_subnet_option_in_use() {
+	local on=0 host="$DET_HOST"
+	[[ ! -f "$SEERR_DIR/env.conf" ]] || host="$(_env_conf_get HOST)"
+	if [[ $DET_INSTALLED -eq 1 && $DET_MODE == "$1" ]]; then
+		if [[ $1 -eq 1 ]]; then
+			[[ $LEDGER_SUBNET_ALL != "1" ]] || on=1
+		else
+			case "$host" in
+				"" | "*" | 0.0.0.0 | :: | "[::]") ;;
+				*) on=1 ;;
+			esac
+		fi
 	fi
+	printf '%s\n' "$on"
 }
 
 # What the menu learns about the media server and Seerr's setup each time it opens, and never for a
@@ -12518,27 +12574,26 @@ _menu_wrapped_rows() {
 
 # Print the rows a drawing of the menu takes. Its last row is the key bar, which ends without a
 # newline, so the terminal needs no row below it.
-# $1 = full or compact  $2 = how many actions are listed  $3 = 1 with the proxy option on
-# $4 = 1 when the option for the apps is drawn  $5 = 1 with the line "Problems found"
-# $6 = what _menu_wrapped_rows printed, which only the full drawing takes
+# $1 = full or compact  $2 = how many actions are listed  $3 = 1 when the option for the apps is drawn
+# $4 = 1 with the line "Problems found"  $5 = what _menu_wrapped_rows printed, which only the full
+# drawing takes
 _menu_rows() {
 	if [[ $1 == "compact" ]]; then
-		# Header card 3, disclaimer 1, blank, OPTIONS, the proxy option and the row "Media Server",
-		# blank, ACTIONS, key bar; with the proxy on, the Ombi notice is one row more, and the option
-		# "Subnet Everywhere" another. An action that is too wide is cut short.
-		printf '%s\n' "$((11 + $2 + 2 * $3 + $4 + $5))"
+		# Header card 3, disclaimer 1, the row on the mode 1, blank, OPTIONS, the proxy option, the
+		# option "Subnet Everywhere" and the row "Media Server", blank, ACTIONS, key bar. An action
+		# that is too wide is cut short.
+		printf '%s\n' "$((13 + $2 + $3 + $4))"
 	else
-		# Blank, header card 3, blank, disclaimer card 5, blank, OPTIONS, the proxy option and the
-		# row "Media Server", blank, ACTIONS, blank, rule, key bar; with the proxy on, the option
-		# "Subnet Everywhere" is one row more
-		printf '%s\n' "$((19 + $2 + $3 + $4 + $5 + $6))"
+		# Blank, header card 3, blank, disclaimer card 5, blank, OPTIONS, the proxy option, the option
+		# "Subnet Everywhere" and the row "Media Server", blank, ACTIONS, blank, rule, key bar
+		printf '%s\n' "$((20 + $2 + $3 + $4 + $5))"
 	fi
 }
 
 # Print the drawing the menu uses: full where the terminal has the rows for it, else compact
-# $1 = the rows of the terminal  $2 to $6 = as $2 to $6 of _menu_rows
+# $1 = the rows of the terminal  $2 to $5 = as $2 to $5 of _menu_rows
 _menu_layout() {
-	if (($(_menu_rows full "$2" "$3" "$4" "$5" "$6") <= $1)); then
+	if (($(_menu_rows full "$2" "$3" "$4" "$5") <= $1)); then
 		printf 'full\n'
 	else
 		printf 'compact\n'
@@ -12546,16 +12601,14 @@ _menu_layout() {
 }
 
 # Print the key bar of the menu, without a newline: the keys of the options that are drawn, each
-# with its name, two spaces apart. It stays on one row of 80 columns: with the keys for the apps and
-# for the subnet both in it there is no room to say that a number jumps, which it still does.
-# $1 = 1 with the proxy option on  $2 = 1 when the option for the apps is drawn
-# $3 = how many actions are listed
+# with its name, two spaces apart. It stays on one row of 80 columns: with the key for the apps in
+# it there is no room to say that a number jumps, which it still does.
+# $1 = 1 when the option for the apps is drawn  $2 = how many actions are listed
 _menu_key_bar() {
 	local entries=("$G_UD" "Move" "o" "Proxy") i
-	[[ $2 -eq 0 ]] || entries+=("a" "Apps")
-	[[ $1 -eq 0 ]] || entries+=("s" "Subnet")
-	entries+=("m" "Media" "Enter" "Run")
-	[[ $1 -eq 1 && $2 -eq 1 ]] || entries+=("1-$3" "Jump")
+	[[ $1 -eq 0 ]] || entries+=("a" "Apps")
+	entries+=("s" "Subnet" "m" "Media" "Enter" "Run")
+	[[ $1 -eq 1 ]] || entries+=("1-$2" "Jump")
 	entries+=("q" "Quit")
 	for ((i = 0; i < ${#entries[@]}; i += 2)); do
 		printf '  %b %s %b %b%s%b' "$C_KEY" "${entries[i]}" "$C_RESET" "$C_MUTED" "${entries[i + 1]}" "$C_RESET"
@@ -12594,12 +12647,6 @@ _menu() {
 	auto_checked="$(_menu_auto_option "$apps_label")"
 	[[ -z ${2:-} ]] || auto_checked="$2"
 
-	# The option "Subnet Everywhere" belongs to the proxy: its row is drawn, and its key is one, only
-	# while the proxy option is on. Turned on, it stays so while the proxy option is off.
-	local subnet_checked
-	subnet_checked="$(_menu_subnet_option)"
-	[[ -z ${4:-} ]] || subnet_checked="$4"
-
 	_status_summary
 	local problems=0
 	# Without an install there is nothing to check, so no problem to point to: but for the proxy
@@ -12611,6 +12658,12 @@ _menu() {
 	[[ -z "$(_backup_list)" ]] || has_backups=1
 	# After _status_quick_problem, which has read the facts of _detect
 	_menu_media_facts
+
+	# The option "Subnet Everywhere" has a tick for each mode, by the value of the proxy option: off is
+	# open to the web without the proxy and 127.0.0.1 behind it, so neither is taken for the other
+	local -a subnet_on=("$(_subnet_option_in_use 0)" "$(_subnet_option_in_use 1)")
+	[[ -z ${4:-} ]] || subnet_on[checked]="$4"
+	local subnet_note
 
 	_screen_enter
 	_discard_typed
@@ -12686,7 +12739,7 @@ _menu() {
 		# holds the line "Problems found", does not scroll off: the largest menu then takes 23 rows
 		local cols layout
 		cols="$(_term_size cols)"
-		layout="$(_menu_layout "$(_term_size lines)" "$count" "$checked" "$apps_option" "$problems" \
+		layout="$(_menu_layout "$(_term_size lines)" "$count" "$apps_option" "$problems" \
 			"$(_menu_wrapped_rows "$cols" "${descs[@]}")")"
 
 		# Move cursor home without screen-flash clear (every newline clears to EOL with \033[K)
@@ -12707,19 +12760,32 @@ _menu() {
 		if [[ $layout == "compact" ]]; then
 			printf '  %b%s%b  %bCommunity script — unsupported by official Seerr / Swizzin teams.%b\033[K\n' \
 				"$C_AMBER" "$G_WARN" "$C_RESET" "$C_TEXT" "$C_RESET"
-			[[ $checked -eq 0 ]] || printf '     %bProxy: installs Ombi if missing, then disables it: Seerr takes its port.%b\033[K\n' \
-				"$C_TEXT" "$C_RESET"
+			if [[ $checked -eq 1 ]]; then
+				printf '     %bProxy: installs Ombi if missing, then disables it: Seerr takes its port.%b\033[K\n' \
+					"$C_TEXT" "$C_RESET"
+			elif [[ ${subnet_on[0]} -eq 1 ]]; then
+				printf '     %bSubnet only: from elsewhere Seerr is reached through an SSH tunnel.%b\033[K\n' \
+					"$C_TEXT" "$C_RESET"
+			else
+				printf '     %bOpen to the web: anyone can reach Seerr, over plain HTTP.%b\033[K\n' \
+					"$C_RED" "$C_RESET"
+			fi
 			printf '\033[K\n'
 		elif [[ $checked -eq 1 ]]; then
 			_admonition warning -r -t "DISCLAIMER & OMBI NOTICE" -- \
 				"${C_TEXT}${G_BULLET} Community script — unsupported by official Seerr / Swizzin teams.${C_RESET}" \
 				"${C_TEXT}${G_BULLET} Ombi proxy will auto-install Ombi (if missing) and stop/disable${C_RESET}" \
 				"${C_TEXT}  it so Seerr takes Ombi's port (shows disabled in Swizzin panel).${C_RESET}"
+		elif [[ ${subnet_on[0]} -eq 1 ]]; then
+			_admonition warning -r -t "DISCLAIMER" -- \
+				"${C_TEXT}${G_BULLET} Community script — unsupported by official Seerr / Swizzin teams.${C_RESET}" \
+				"${C_TEXT}${G_BULLET} Subnet only: from elsewhere it is reached through an SSH tunnel.${C_RESET}" \
+				"${C_MUTED}${G_BULLET} Press [o] below to enable the ${OMBI_BASE_PATH} subpath proxy.${C_RESET}"
 		else
 			_admonition warning -r -t "DISCLAIMER" -- \
 				"${C_TEXT}${G_BULLET} Community script — unsupported by official Seerr / Swizzin teams.${C_RESET}" \
-				"${C_MUTED}${G_BULLET} Standalone mode active: no Ombi or reverse-proxy changes occur.${C_RESET}" \
-				"${C_MUTED}${G_BULLET} Press [o] below to enable the ${OMBI_BASE_PATH} subpath proxy.${C_RESET}"
+				"${C_RED}${G_BULLET} Open to the web: anyone can reach Seerr, over plain HTTP.${C_RESET}" \
+				"${C_TEXT}${G_BULLET} Press [s] for your subnet only, or [o] for HTTPS at ${OMBI_BASE_PATH}.${C_RESET}"
 		fi
 
 		# 3. Interactive Checkboxes (Ombi Proxy + Installed Apps Auto-Config while the apps may be
@@ -12745,16 +12811,19 @@ _menu() {
 					"$C_MUTED" "$apps_label" "$C_RESET" "$C_BADGE_OFF" "$C_RESET" "$C_KEY" "$C_RESET"
 			fi
 		fi
-		if [[ $checked -eq 1 ]]; then
-			if [[ $subnet_checked -eq 1 ]]; then
-				printf '    %b[x]%b %b%bSubnet Everywhere%b            %b(%s)%b   %b ON %b  %b s %b\033[K\n' \
-					"$C_GREEN" "$C_RESET" "$C_BOLD" "$C_TEXT" "$C_RESET" \
-					"$C_CYAN" "behind the proxy too" "$C_RESET" "$C_BADGE_ON" "$C_RESET" "$C_KEY" "$C_RESET"
-			else
-				printf '    %b[ ]%b %bSubnet Everywhere%b            %b(%s)%b   %b OFF %b %b s %b\033[K\n' \
-					"$C_MUTED" "$C_RESET" "$C_TEXT" "$C_RESET" \
-					"$C_MUTED" "behind the proxy too" "$C_RESET" "$C_BADGE_OFF" "$C_RESET" "$C_KEY" "$C_RESET"
-			fi
+		subnet_note="behind the proxy too"
+		if [[ $checked -eq 0 ]]; then
+			subnet_note="open to the web"
+			[[ ${subnet_on[0]} -eq 0 ]] || subnet_note="subnet only"
+		fi
+		if [[ ${subnet_on[checked]} -eq 1 ]]; then
+			printf '    %b[x]%b %b%bSubnet Everywhere%b            %b(%s)%b   %b ON %b  %b s %b\033[K\n' \
+				"$C_GREEN" "$C_RESET" "$C_BOLD" "$C_TEXT" "$C_RESET" \
+				"$C_CYAN" "$subnet_note" "$C_RESET" "$C_BADGE_ON" "$C_RESET" "$C_KEY" "$C_RESET"
+		else
+			printf '    %b[ ]%b %bSubnet Everywhere%b            %b(%s)%b   %b OFF %b %b s %b\033[K\n' \
+				"$C_MUTED" "$C_RESET" "$C_TEXT" "$C_RESET" \
+				"$C_MUTED" "$subnet_note" "$C_RESET" "$C_BADGE_OFF" "$C_RESET" "$C_KEY" "$C_RESET"
 		fi
 		# The media server Seerr is signed in with, and what will happen: a mark where the options
 		# have their tick, green when it is good and amber where the apps wait
@@ -12796,7 +12865,7 @@ _menu() {
 
 		# 5. Footer Keycap Bar: the last row, left without a newline (see _menu_rows)
 		[[ $layout == "compact" ]] || printf '\033[K\n  %b%s%b\033[K\n' "$C_BORDER" "$(_repeat_char "$G_HZ" 72)" "$C_RESET"
-		_menu_key_bar "$checked" "$apps_option" "$count"
+		_menu_key_bar "$apps_option" "$count"
 		printf '\033[J'
 
 		# Keys are read until one changes what is drawn. A key that does nothing here draws
@@ -12836,11 +12905,9 @@ _menu() {
 					fi
 					;;
 				s | S)
-					if [[ $checked -eq 1 ]]; then
-						subnet_checked=$((1 - subnet_checked))
-						keep="${actions[$selected]}"
-						changed=1
-					fi
+					subnet_on[checked]=$((1 - subnet_on[checked]))
+					keep="${actions[$selected]}"
+					changed=1
 					;;
 				m | M)
 					# A screen inside this one, drawn where the menu is drawn. Kept or cancelled,
@@ -12868,7 +12935,7 @@ _menu() {
 	_screen_leave
 	USE_OMBI_PROXY=$checked
 	AUTO_CONFIG_APPS=$auto_checked
-	USE_SUBNET_ALL=$subnet_checked
+	USE_SUBNET_ALL=${subnet_on[checked]}
 	MENU_ACTION="${actions[$selected]}"
 }
 

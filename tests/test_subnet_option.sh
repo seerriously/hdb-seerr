@@ -3,7 +3,8 @@
 # With it, Seerr behind the proxy listens on this user's subnet address, where the proxy connects to
 # it, and the proxy listens there beside 127.0.0.1. Without it both are on 127.0.0.1, as they always
 # were. Behind the proxy Seerr never listens on every interface, whatever was installed before and
-# whether or not a subnet address is found. Without the proxy the option changes nothing.
+# whether or not a subnet address is found. Without the proxy the option decides who can reach Seerr:
+# with it Seerr is on the subnet address alone, without it on every interface, open to the web.
 # shellcheck source=tests/lib.sh
 # shellcheck disable=SC2317,SC2329 # tests and their stubs are called by tests/run.sh and seerr.sh
 # shellcheck disable=SC2034 # the variables the stubs set are read by seerr.sh
@@ -392,42 +393,47 @@ test_an_address_that_is_not_one_is_never_written_behind_the_proxy() {
     done
 }
 
-# --- Without the proxy the option changes nothing ---------------------------------
+# --- Without the proxy -------------------------------------------------------------
 
-# Print every file an install without the proxy writes that holds an address or an option, the
-# ledger without the line of the option itself
-n_standalone_files() {
-    (cd "$HOME" && cksum seerr/env.conf .config/systemd/user/seerr.service)
-    grep -v '^SUBNET_ALL=' "$HOME/.config/seerr/install.conf"
-    [[ ! -e "$HOME/.config/systemd/user/seerr-proxy.service" && ! -e "$HOME/seerr/proxy.mjs" ]] || echo "the proxy's files are there"
-}
-
-test_without_the_proxy_the_option_changes_no_file() {
+# Whatever is installed: without the option Seerr listens on every interface, so that it can be
+# reached at the host's name, and with it on the subnet address alone
+test_without_the_proxy_the_option_decides_who_can_reach_seerr() {
     n_setup
-    local from subnet option files
-    for from in none ours base; do
+    local from subnet what out
+    for from in none ours base proxy carried; do
         for subnet in 10.0.0.5 ""; do
-            files=""
-            for option in 0 1; do
-                n_start_over; N_SUBNET=10.0.0.5
-                n_install "$from"
-                N_SUBNET="$subnet"; USE_SUBNET_ALL="$option"
-                _action_install 0 0 > "$HOME/out" 2>&1; t_eq 0 "$?" "[$from] [$subnet] option $option"
-                t_eq 1 "$(grep -c "^SUBNET_ALL=$option\$" "$HOME/.config/seerr/install.conf")" "the option is recorded all the same"
-                t_eq "" "$(grep 'could not be applied' "$HOME/out" || true)"
-                [[ "$option" -eq 1 ]] || files="$(n_standalone_files)"
-            done
-            t_eq "$files" "$(n_standalone_files)" "[$from] with the subnet address [$subnet]"
-            # What it listens on is what it always was: every interface for the original script's
-            # install, else the subnet address, else every interface with a warning
-            if [[ "$from" == "base" ]]; then
-                t_eq 1 "$(_env_conf_get HOST > /dev/null; echo $?)"; t_eq 1 "$(grep -c '^LISTEN_ALL=1$' "$HOME/.config/seerr/install.conf")"
-            elif [[ -n "$subnet" ]]; then
-                t_eq "10.0.0.5" "$(_env_conf_get HOST)"
-            else
-                t_eq 1 "$(_env_conf_get HOST > /dev/null; echo $?)"
-                t_contains "$(cat "$HOME/out")" "Seerr will listen on all interfaces"
-            fi
+            what="[$from] with the subnet address [$subnet]"
+            n_start_over; N_SUBNET=10.0.0.5; n_install "$from"
+            N_SUBNET="$subnet"; USE_SUBNET_ALL=0
+            _action_install 0 0 > "$HOME/out" 2>&1; t_eq 0 "$?" "$what: $(tail -n 5 "$HOME/out")"
+            t_eq "HOST=(none) target=- also=- SEERR_HOST= LISTEN_ALL=1 SUBNET_ALL=0" "$(n_addresses)" "$what"
+            out="$(t_shown < "$HOME/out")"
+            t_contains "$out" "http://host.test:$(_env_conf_get PORT)"; t_contains "$out" "is open to the web"
+            [[ "$out" != *"Could not determine your subnet IP"* ]] || _t_die "$what: an address that is not used is said to be missing"
+
+            n_start_over; N_SUBNET=10.0.0.5; n_install "$from"
+            N_SUBNET="$subnet"; USE_SUBNET_ALL=1
+            _action_install 0 0 > "$HOME/out" 2>&1; t_eq 0 "$?" "$what: $(tail -n 5 "$HOME/out")"
+            # Without a subnet address it is not opened to everybody: that is the one thing not asked for
+            t_eq "HOST=${subnet:-127.0.0.1} target=- also=- SEERR_HOST=${subnet:-127.0.0.1} LISTEN_ALL=0 SUBNET_ALL=1" \
+                "$(n_addresses)" "$what, option on"
+            out="$(t_shown < "$HOME/out")"
+            [[ "$out" != *"open to the web"* ]] || _t_die "$what: said to be open with the option on"
+            [[ -n "$subnet" ]] || t_contains "$out" 'The option "Subnet Everywhere" could not be applied'
         done
     done
+}
+
+# An update that is declined says so of the option without the proxy too, and how it is applied there
+test_declined_update_without_the_proxy_says_that_the_option_was_not_applied() {
+    n_setup; n_install ours
+    local files; files="$(n_files)"
+    _resolve_latest_tag() { LATEST_RELEASE_TAG="$DET_VERSION"; }
+    USE_SUBNET_ALL=0
+    _action_update 0 0 0 < <(printf 'n\n') > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_contains "$(t_shown < "$HOME/out")" "Subnet Everywhere was not changed, as nothing was reinstalled. Run \"Reinstall / Update\" again and answer yes to apply it."
+    t_eq "$files" "$(n_files)"
+    USE_SUBNET_ALL=1
+    _action_update 0 0 0 < <(printf 'n\n') > "$HOME/out" 2>&1; t_eq 0 "$?"
+    [[ "$(cat "$HOME/out")" != *"Subnet Everywhere"* ]] || _t_die "said of an option that is as it is in use"
 }

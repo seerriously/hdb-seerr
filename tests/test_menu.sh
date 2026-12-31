@@ -52,7 +52,7 @@ test_menu_names_o_as_the_proxy_key() {
     _menu < <(printf 'q') > "$HOME/out"
     local out
     out="$(cat "$HOME/out")"
-    t_contains "$out" "Press [o] below"
+    t_contains "$out" "or [o] for HTTPS"
     [[ "$out" != *Space* ]] || _t_die "the menu still mentions Space"
 }
 
@@ -166,31 +166,25 @@ s_widest_row() {
 
 test_menu_rows_are_counted_for_both_drawings() {
     # The smallest menu lists 5 actions; the largest 8, with the proxy, an app to link and a problem.
-    # The proxy option brings a row of its own with it, the option "Subnet Everywhere": full, 19 rows
-    # of frame, of which one is the row "Media Server", the 8 actions, and one row each for that
-    # option, the apps option and the problem
-    t_eq 24 "$(_menu_rows full 5 0 0 0 0)"
-    t_eq 30 "$(_menu_rows full 8 1 1 1 0)"
-    t_eq 32 "$(_menu_rows full 8 1 1 1 2)" "two actions that run on into a second row"
-    t_eq 26 "$(_menu_rows full 6 1 0 0 0)" "the smallest with the proxy: 6 actions and the row of its option"
-    # Compact, 11 rows of frame, the actions, the apps option and the problem, and with the proxy
-    # two rows: the Ombi notice and the option "Subnet Everywhere"
-    t_eq 16 "$(_menu_rows compact 5 0 0 0 0)"
-    t_eq 23 "$(_menu_rows compact 8 1 1 1 0)" "the largest fits 24 rows"
-    t_eq 23 "$(_menu_rows compact 8 1 1 1 2)" "the compact drawing lets no action run on"
-    t_eq 19 "$(_menu_rows compact 6 1 0 0 0)"
-    t_eq 17 "$(_menu_rows compact 5 0 1 0 0)" "the apps option alone is one row"
-    t_eq full "$(_menu_layout 24 5 0 0 0 0)" "the smallest fits 24 rows as it is"
-    t_eq compact "$(_menu_layout 24 5 0 0 0 1)" "but not with an action that runs on"
-    t_eq full "$(_menu_layout 25 5 0 0 0 1)"
-    t_eq compact "$(_menu_layout 24 6 0 0 0 0)" "nor with one action more"
-    t_eq compact "$(_menu_layout 24 8 1 1 1 0)"
-    t_eq full "$(_menu_layout 50 5 0 0 0 2)"
-    t_eq full "$(_menu_layout 50 8 1 1 1 3)"
-    t_eq full "$(_menu_layout 30 8 1 1 1 0)" "the largest fits 30 rows as it is"
-    t_eq compact "$(_menu_layout 29 8 1 1 1 0)"
-    t_eq compact "$(_menu_layout 25 6 1 0 0 0)" "with the proxy on, 25 rows take the compact drawing"
-    t_eq full "$(_menu_layout 26 6 1 0 0 0)"
+    # Full, 20 rows of frame, of which one is the row "Media Server" and one the option "Subnet
+    # Everywhere", the actions, and one row each for the apps option and the problem
+    t_eq 25 "$(_menu_rows full 5 0 0 0)"
+    t_eq 30 "$(_menu_rows full 8 1 1 0)"
+    t_eq 32 "$(_menu_rows full 8 1 1 2)" "two actions that run on into a second row"
+    # Compact, 13 rows of frame, the actions, the apps option and the problem
+    t_eq 18 "$(_menu_rows compact 5 0 0 0)"
+    t_eq 23 "$(_menu_rows compact 8 1 1 0)" "the largest fits 24 rows"
+    t_eq 23 "$(_menu_rows compact 8 1 1 2)" "the compact drawing lets no action run on"
+    t_eq 19 "$(_menu_rows compact 5 1 0 0)" "the apps option alone is one row"
+    t_eq full "$(_menu_layout 25 5 0 0 0)" "the smallest fits 25 rows as it is"
+    t_eq compact "$(_menu_layout 25 5 0 0 1)" "but not with an action that runs on"
+    t_eq full "$(_menu_layout 26 5 0 0 1)"
+    t_eq compact "$(_menu_layout 25 6 0 0 0)" "nor with one action more"
+    t_eq compact "$(_menu_layout 24 8 1 1 0)"
+    t_eq full "$(_menu_layout 50 5 0 0 2)"
+    t_eq full "$(_menu_layout 50 8 1 1 3)"
+    t_eq full "$(_menu_layout 30 8 1 1 0)" "the largest fits 30 rows as it is"
+    t_eq compact "$(_menu_layout 29 8 1 1 0)"
 }
 
 test_actions_too_wide_for_the_terminal_are_counted_as_two_rows() {
@@ -238,16 +232,16 @@ test_the_disclaimer_of_the_menu_is_the_box_of_a_warning() {
     s_term 40 50
     _menu < <(printf 'q') > "$HOME/out"
     t_contains "$(s_drawing | sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g')" "  ${G_VT}  ${G_BULLET} Community script — unsupported by official Seerr / Swizzin teams."
-    t_eq 24 "$(($(s_drawing | wc -l) + 1))"
+    t_eq 25 "$(($(s_drawing | wc -l) + 1))"
 }
 
-# The smallest menu fits 25 rows of 80 columns as it is: 24 rows, and one more for the one action
+# The smallest menu fits 26 rows of 80 columns as it is: 25 rows, and one more for the one action
 # that is too wide for 80 columns
-test_smallest_menu_fits_25_rows_of_80_columns() {
+test_smallest_menu_fits_26_rows_of_80_columns() {
     fx_none
-    s_term 25 80
-    t_eq 24 "$(s_drawn_rows)"
-    t_eq "$(_menu_rows full 5 0 0 0 0)" "$(s_drawn_rows)" "the rows counted are the rows drawn"
+    s_term 26 80
+    t_eq 25 "$(s_drawn_rows)"
+    t_eq "$(_menu_rows full 5 0 0 0)" "$(s_drawn_rows)" "the rows counted are the rows drawn"
     t_contains "$(cat "$HOME/out")" "DISCLAIMER"
     # Every line but that one action fits the 80 columns
     t_eq 1 "$(s_drawing | LC_ALL=C sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g' -e 's/[\xc0-\xff][\x80-\xbf]*/?/g' |
@@ -259,8 +253,8 @@ test_smallest_menu_fits_25_rows_of_80_columns() {
 test_smallest_menu_is_drawn_compact_on_a_terminal_that_is_too_short() {
     fx_none
     s_term 24 80
-    t_eq 16 "$(s_drawn_rows)"
-    t_eq "$(_menu_rows compact 5 0 0 0 0)" "$(s_drawn_rows)" "the rows counted are the rows drawn"
+    t_eq 18 "$(s_drawn_rows)"
+    t_eq "$(_menu_rows compact 5 0 0 0)" "$(s_drawn_rows)" "the rows counted are the rows drawn"
     (($(s_widest_row) < 80)) || _t_die "a line is $(s_widest_row) columns wide and runs on"
     local out
     out="$(cat "$HOME/out")"
@@ -275,7 +269,7 @@ test_largest_menu_fits_24_rows_of_80_columns_with_its_notice() {
     s_largest_menu
     s_term 24 80
     t_eq 23 "$(s_drawn_rows)"
-    t_eq "$(_menu_rows compact 8 1 1 1 0)" "$(s_drawn_rows)" "the rows counted are the rows drawn"
+    t_eq "$(_menu_rows compact 8 1 1 0)" "$(s_drawn_rows)" "the rows counted are the rows drawn"
     (($(s_widest_row) < 80)) || _t_die "a line is $(s_widest_row) columns wide and runs on"
     (($(wc -l < "$HOME/out") <= 24)) || _t_die "more than 24 lines were printed: $(wc -l < "$HOME/out")"
     local out title
@@ -299,31 +293,31 @@ test_largest_menu_fits_24_rows_of_80_columns_with_its_notice() {
 
 test_menu_is_drawn_as_it_is_where_it_fits() {
     fx_none
-    # One action of the smallest menu is too wide for 80 columns: 24 rows and 1 more
-    s_term 24 80
-    t_eq 16 "$(s_drawn_rows)" "a row short"
+    # One action of the smallest menu is too wide for 80 columns: 25 rows and 1 more
     s_term 25 80
-    t_eq 24 "$(s_drawn_rows)"
+    t_eq 18 "$(s_drawn_rows)" "a row short"
+    s_term 26 80
+    t_eq 25 "$(s_drawn_rows)"
     (($(s_drawing | wc -l) + 1 + $(_menu_wrapped_rows 80 "Build latest release on standalone URL:port" \
         "Update to latest release, keep settings & repair units" "Check every part and explain any problem" \
-        "Remove Seerr; choose what else goes" "Quit installer") == 25)) || _t_die "the full drawing is not 25 rows"
-    s_term 24 100
-    t_eq 24 "$(s_drawn_rows)" "wide enough for every action"
-    t_eq "$(_menu_rows full 5 0 0 0 0)" "$(s_drawn_rows)" "the rows counted are the rows drawn"
+        "Remove Seerr; choose what else goes" "Quit installer") == 26)) || _t_die "the full drawing is not 26 rows"
+    s_term 25 100
+    t_eq 25 "$(s_drawn_rows)" "wide enough for every action"
+    t_eq "$(_menu_rows full 5 0 0 0)" "$(s_drawn_rows)" "the rows counted are the rows drawn"
     local out
     out="$(cat "$HOME/out")"
     t_contains "$out" "DISCLAIMER"
-    t_contains "$out" "Press [o] below"
+    t_contains "$out" "or [o] for HTTPS"
     t_contains "$out" "Update to latest release, keep settings & repair units"
     s_term 50 80
-    t_eq 24 "$(s_drawn_rows)" "and no taller on a tall terminal"
+    t_eq 25 "$(s_drawn_rows)" "and no taller on a tall terminal"
 }
 
 test_largest_menu_is_drawn_as_it_is_on_a_tall_terminal() {
     s_largest_menu
     s_term 50 80
     t_eq 30 "$(s_drawn_rows)"
-    t_eq "$(_menu_rows full 8 1 1 1 0)" "$(s_drawn_rows)" "the rows counted are the rows drawn"
+    t_eq "$(_menu_rows full 8 1 1 0)" "$(s_drawn_rows)" "the rows counted are the rows drawn"
     local out
     out="$(cat "$HOME/out")"
     t_contains "$out" "DISCLAIMER & OMBI NOTICE"
@@ -343,14 +337,16 @@ s_subnet_row() {
     printf '%s' "${drawing##*$'\033[J'}" | grep -a 'Subnet Everywhere' || true
 }
 
-# The option belongs to the proxy: its row is drawn, and its key is one, only with the proxy option on
-test_s_toggles_the_subnet_option_while_the_proxy_option_is_on() {
+# The option is always there. Each mode has a tick of its own, as it does not mean the same in both:
+# without the proxy, off is open to the web; behind it, off is 127.0.0.1.
+test_s_toggles_the_subnet_option_in_both_modes() {
     fx_none
     _menu < <(printf '\n') > "$HOME/out"
     t_eq "0 0" "$USE_OMBI_PROXY $USE_SUBNET_ALL" "off until it is turned on"
-    t_eq "" "$(grep -a 'Subnet Everywhere' "$HOME/out" || true)" "no row without the proxy option"
+    t_contains "$(s_subnet_row)" "[ ]"; t_contains "$(s_subnet_row)" "(open to the web)"; t_contains "$(s_subnet_row)" " s "
     _menu < <(printf 's\n') > "$HOME/out"
-    t_eq "0 0 install" "$USE_OMBI_PROXY $USE_SUBNET_ALL $MENU_ACTION" "s is no key without the row"
+    t_eq "0 1 install" "$USE_OMBI_PROXY $USE_SUBNET_ALL $MENU_ACTION"
+    t_contains "$(s_subnet_row)" "[x]"; t_contains "$(s_subnet_row)" "(subnet only)"
     _menu < <(printf 'o\n') > "$HOME/out"
     t_eq "1 0" "$USE_OMBI_PROXY $USE_SUBNET_ALL"
     t_contains "$(s_subnet_row)" "[ ]"; t_contains "$(s_subnet_row)" " OFF "; t_contains "$(s_subnet_row)" " s "
@@ -363,19 +359,49 @@ test_s_toggles_the_subnet_option_while_the_proxy_option_is_on() {
     # The highlight stays where it was, and so do the other options
     _menu < <(printf 'ojs\n') > "$HOME/out"
     t_eq "1 1 reinstall" "$USE_OMBI_PROXY $USE_SUBNET_ALL $MENU_ACTION"
-    # With the proxy option turned off again the option is kept as it was set, and its row is gone
-    _menu < <(printf 'oso\n') > "$HOME/out"
-    t_eq "0 1" "$USE_OMBI_PROXY $USE_SUBNET_ALL"; t_eq "" "$(s_subnet_row)"
+    # A tick of one mode is not carried to the other, and is there again on the way back
+    _menu < <(printf 'oso\n') > "$HOME/out"; t_eq "0 0" "$USE_OMBI_PROXY $USE_SUBNET_ALL"
+    _menu < <(printf 'osoo\n') > "$HOME/out"; t_eq "1 1" "$USE_OMBI_PROXY $USE_SUBNET_ALL"
+    _menu < <(printf 'so\n') > "$HOME/out"; t_eq "1 0" "$USE_OMBI_PROXY $USE_SUBNET_ALL"
+}
+
+# Without the proxy the menu opens with what the install in use does, whatever the ledger says of the
+# option: one that only the subnet reaches is not opened to the web by an update nobody thought about
+test_menu_opens_with_who_can_reach_a_standalone_install() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0
+    _menu < <(printf 'q') > "$HOME/out"; t_eq "0 1" "$USE_OMBI_PROXY $USE_SUBNET_ALL"
+    echo 'SUBNET_ALL=0' >> "$HOME/.config/seerr/install.conf"
+    _menu < <(printf 'q') > "$HOME/out"; t_eq "0 1" "$USE_OMBI_PROXY $USE_SUBNET_ALL"
+    _menu < <(printf 'oq') > "$HOME/out"; t_eq "1 0" "$USE_OMBI_PROXY $USE_SUBNET_ALL" "behind the proxy it is off as ever"
+    _menu < <(printf 'sq') > "$HOME/out"; t_eq "0 0" "$USE_OMBI_PROXY $USE_SUBNET_ALL"
+    fx_base; fake_unit seerr.service active enabled 4242 0; fake_proc_env 4242 PORT=2725
+    _menu < <(printf 'q') > "$HOME/out"; t_eq "0 0" "$USE_OMBI_PROXY $USE_SUBNET_ALL" "the original script's install is open"
+}
+
+# Who can reach a standalone Seerr is said in the warning of the menu, in both drawings
+test_the_menu_warns_that_a_standalone_seerr_is_open_to_the_web() {
+    fx_none
+    local size
+    for size in 40 24; do
+        s_term "$size" 80
+        _menu < <(printf 'q') > "$HOME/out"
+        t_contains "$(s_last_drawing)" "${C_RED}"; t_contains "$(s_last_drawing | t_shown)" "Open to the web"
+        _menu < <(printf 'sq') > "$HOME/out"
+        [[ "$(s_last_drawing | t_shown)" != *"pen to the web"* ]] || _t_die "said with the option on"
+        t_contains "$(s_last_drawing | t_shown)" "SSH tunnel"
+        # The full drawing lets an action run on, so its box and options are what has to fit
+        (($(s_last_drawing | sed '/ACTIONS/,$d' | s_widest) < 80)) || _t_die "a line is too wide"
+    done
 }
 
 # The menu opens with the option as the ledger records it, and off when it records nothing
 test_menu_opens_with_the_subnet_option_as_recorded() {
     fx_ours proxy; fake_unit seerr.service active enabled 4242 0
     local ledger="$HOME/.config/seerr/install.conf"
-    _load_ledger; t_eq "" "$LEDGER_SUBNET_ALL"; t_eq 0 "$(_menu_subnet_option)" "a ledger written before the option"
+    _detect; t_eq "" "$LEDGER_SUBNET_ALL"; t_eq 0 "$(_subnet_option_in_use 1)" "a ledger written before the option"
     _menu < <(printf 'q') > "$HOME/out"; t_eq "1 0" "$USE_OMBI_PROXY $USE_SUBNET_ALL"; t_contains "$(s_subnet_row)" "[ ]"
     echo 'SUBNET_ALL=1' >> "$ledger"
-    _load_ledger; t_eq "1" "$LEDGER_SUBNET_ALL"; t_eq 1 "$(_menu_subnet_option)"
+    _detect; t_eq "1" "$LEDGER_SUBNET_ALL"; t_eq 1 "$(_subnet_option_in_use 1)"
     _menu < <(printf 'q') > "$HOME/out"; t_eq "1 1" "$USE_OMBI_PROXY $USE_SUBNET_ALL"; t_contains "$(s_subnet_row)" "[x]"
     _menu < <(printf 's\n') > "$HOME/out"; t_eq "0" "$USE_SUBNET_ALL" "turned off at the menu"
     sed -i 's/^SUBNET_ALL=1$/SUBNET_ALL=0/' "$ledger"
@@ -387,9 +413,6 @@ test_menu_opens_with_the_subnet_option_as_recorded() {
     _menu < <(printf 'q') > "$HOME/out"; t_eq "1" "$USE_SUBNET_ALL"; t_contains "$(s_subnet_row)" "[x]"
     _save_ledger 1 12345 127.0.0.1 5054 "$OMBI_BASE_PATH" 0 "" 0
     _menu < <(printf 'q') > "$HOME/out"; t_eq "0" "$USE_SUBNET_ALL"; t_contains "$(s_subnet_row)" "[ ]"
-    # Recorded on for an install without the proxy: kept, without a row to show it
-    fx_ours standalone; echo 'SUBNET_ALL=1' >> "$ledger"
-    _menu < <(printf '\n') > "$HOME/out"; t_eq "0 1" "$USE_OMBI_PROXY $USE_SUBNET_ALL"; t_eq "" "$(s_subnet_row)"
 }
 
 # What the menu is given when it comes back wins over what is recorded
@@ -423,7 +446,7 @@ test_menu_with_the_proxy_on_fits_24_rows_of_80_columns() {
     local drawing rows
     drawing="$(< "$HOME/out")"; drawing="${drawing%$'\033[J'*}"; drawing="${drawing##*$'\033[J'}"
     rows="$(($(printf '%s' "$drawing" | wc -l) + 1))"
-    t_eq 19 "$rows"; t_eq "$(_menu_rows compact 6 1 0 0 0)" "$rows" "the rows counted are the rows drawn"
+    t_eq 19 "$rows"; t_eq "$(_menu_rows compact 6 0 0 0)" "$rows" "the rows counted are the rows drawn"
     (($(printf '%s' "$drawing" | s_widest) < 80)) || _t_die "a line is $(printf '%s' "$drawing" | s_widest) columns wide and runs on"
     t_contains "$drawing" "Subnet Everywhere"; t_contains "$drawing" "Subnet"; t_contains "$drawing" "installs Ombi if missing"
     # Ticked, it is no larger and no wider
@@ -436,7 +459,7 @@ test_menu_with_the_proxy_on_fits_24_rows_of_80_columns() {
     _menu < <(printf 'oq') > "$HOME/out"
     drawing="$(< "$HOME/out")"; drawing="${drawing%$'\033[J'*}"; drawing="${drawing##*$'\033[J'}"
     rows="$(($(printf '%s' "$drawing" | wc -l) + 1))"
-    t_eq 26 "$rows"; t_eq "$(_menu_rows full 6 1 0 0 0)" "$rows" "the rows counted are the rows drawn"
+    t_eq 26 "$rows"; t_eq "$(_menu_rows full 6 0 0 0)" "$rows" "the rows counted are the rows drawn"
     t_contains "$drawing" "DISCLAIMER & OMBI NOTICE"; t_contains "$drawing" "Subnet Everywhere"
 }
 
@@ -1709,7 +1732,8 @@ test_the_menu_has_a_row_for_the_media_server_in_both_drawings() {
         t_eq "     $G_RING  Media Server   none found: apps wait for your setup    m " "$(s_media_row)" "$size rows, nothing installed"
         t_contains "$(s_last_drawing)" "${C_AMBER} $G_RING ${C_RESET}"
         # Under the last option, above the actions
-        t_contains "$(s_last_drawing | t_shown)" "Use Ombi Subpath Proxy       ($OMBI_BASE_PATH)    OFF   o "$'\n'"     $G_RING  Media Server"
+        t_contains "$(s_last_drawing | t_shown)" "Use Ombi Subpath Proxy       ($OMBI_BASE_PATH)    OFF   o "$'\n'"    [ ] Subnet Everywhere"
+        t_contains "$(s_last_drawing | t_shown)" "  s "$'\n'"     $G_RING  Media Server"
         t_contains "$(s_last_drawing | t_shown)" "    m "$'\n\n'"  ACTIONS"
         _menu < <(printf 'oq') > "$HOME/out"
         t_contains "$(s_last_drawing | t_shown)" "  s "$'\n'"     $G_RING  Media Server"
@@ -1924,25 +1948,25 @@ test_the_menu_asks_the_host_once_and_seerr_once_each_time_it_opens() {
 # The rows counted are the rows drawn, for the smallest and for the largest menu
 test_the_rows_of_the_menu_are_counted_with_the_row_for_the_media_server() {
     fx_none
-    s_term 24 80; t_eq 16 "$(s_drawn_rows)"; t_eq "$(_menu_rows compact 5 0 0 0 0)" "$(s_drawn_rows)" "the smallest, 24 rows"
-    s_term 50 80; t_eq 24 "$(s_drawn_rows)"; t_eq "$(_menu_rows full 5 0 0 0 0)" "$(s_drawn_rows)" "the smallest, 50 rows"
+    s_term 24 80; t_eq 18 "$(s_drawn_rows)"; t_eq "$(_menu_rows compact 5 0 0 0)" "$(s_drawn_rows)" "the smallest, 24 rows"
+    s_term 50 80; t_eq 25 "$(s_drawn_rows)"; t_eq "$(_menu_rows full 5 0 0 0)" "$(s_drawn_rows)" "the smallest, 50 rows"
     s_largest_menu
-    s_term 24 80; t_eq 23 "$(s_drawn_rows)"; t_eq "$(_menu_rows compact 8 1 1 1 0)" "$(s_drawn_rows)" "the largest, 24 rows"
+    s_term 24 80; t_eq 23 "$(s_drawn_rows)"; t_eq "$(_menu_rows compact 8 1 1 0)" "$(s_drawn_rows)" "the largest, 24 rows"
     (($(s_widest_row) < 80)) || _t_die "a line is $(s_widest_row) columns wide and runs on"
-    s_term 50 80; t_eq 30 "$(s_drawn_rows)"; t_eq "$(_menu_rows full 8 1 1 1 0)" "$(s_drawn_rows)" "the largest, 50 rows"
+    s_term 50 80; t_eq 30 "$(s_drawn_rows)"; t_eq "$(_menu_rows full 8 1 1 0)" "$(s_drawn_rows)" "the largest, 50 rows"
 }
 
 # With an app found whose option is hidden, its row is not counted either
 test_a_hidden_apps_option_takes_no_row() {
     s_not_set_up_with_an_app
     loginctl() { echo "Linger=yes"; }
-    s_term 24 80; t_eq 16 "$(s_drawn_rows)"; t_eq "$(_menu_rows compact 5 0 0 0 0)" "$(s_drawn_rows)" "24 rows"
+    s_term 24 80; t_eq 18 "$(s_drawn_rows)"; t_eq "$(_menu_rows compact 5 0 0 0)" "$(s_drawn_rows)" "24 rows"
     [[ "$(cat "$HOME/out")" != *"Problems found"* ]] || _t_die "the fixture has a problem of its own"
-    s_term 50 80; t_eq 24 "$(s_drawn_rows)"; t_eq "$(_menu_rows full 5 0 0 0 0)" "$(s_drawn_rows)" "50 rows"
+    s_term 50 80; t_eq 25 "$(s_drawn_rows)"; t_eq "$(_menu_rows full 5 0 0 0)" "$(s_drawn_rows)" "50 rows"
 }
 
 # One key bar for every menu: the keys of the options that are drawn, two spaces apart, and never
-# as wide as the terminal. With the keys for the apps and the subnet both in it, it does not say
+# as wide as the terminal. With the key for the apps in it, it does not say
 # that a number jumps.
 test_the_key_bar_names_the_keys_of_the_options_that_are_drawn() {
     s_term 24 80
@@ -1952,7 +1976,7 @@ test_the_key_bar_names_the_keys_of_the_options_that_are_drawn() {
     }
     fx_none
     _menu < <(printf 'q') > "$HOME/out"
-    t_eq "   $G_UD  Move   o  Proxy   m  Media   Enter  Run   1-5  Jump   q  Quit" "$(s_key_bar)" "two spaces apart"
+    t_eq "   $G_UD  Move   o  Proxy   s  Subnet   m  Media   Enter  Run   1-5  Jump   q  Quit" "$(s_key_bar)" "two spaces apart"
     _menu < <(printf 'oq') > "$HOME/out"
     t_eq " $G_UD Move o Proxy s Subnet m Media Enter Run 1-6 Jump q Quit" "$(_s_bar)" "the proxy"
     t_eq 79 "$(s_key_bar | s_widest)" "the widest"
@@ -1960,7 +1984,7 @@ test_the_key_bar_names_the_keys_of_the_options_that_are_drawn() {
     _detect_installed_apps_label() { echo "Radarr, Sonarr, Tautulli"; }
     sed -i 's/^AUTO_CONFIG_APPS=0$/AUTO_CONFIG_APPS=1/' "$HOME/.config/seerr/install.conf"
     _menu < <(printf 'q') > "$HOME/out"
-    t_eq " $G_UD Move o Proxy a Apps m Media Enter Run 1-6 Jump q Quit" "$(_s_bar)" "the apps"
+    t_eq " $G_UD Move o Proxy a Apps s Subnet m Media Enter Run q Quit" "$(_s_bar)" "the apps"
     _menu < <(printf 'oq') > "$HOME/out"
     t_eq " $G_UD Move o Proxy a Apps s Subnet m Media Enter Run q Quit" "$(_s_bar)" "the proxy and the apps"
     # The digits still jump
@@ -2178,13 +2202,13 @@ test_the_rows_of_the_menu_are_counted_without_the_actions_that_are_hidden() {
         _menu 1 1 < <(printf 'q') > "$HOME/out"
         rows="$(($(s_drawing | wc -l) + 1))"
         problems=0; [[ "$(cat "$HOME/out")" != *"Problems found"* ]] || problems=1
-        t_eq "$(_menu_rows "$layout" 5 1 1 "$problems" 0)" "$rows" "$size rows, set aside"
+        t_eq "$(_menu_rows "$layout" 5 1 "$problems" 0)" "$rows" "$size rows, set aside"
         # The compact drawing cuts an action short that is too wide; the full one lets it run on
         [[ "$layout" == "full" ]] || (($(s_widest_row) < 80)) || _t_die "a line is $(s_widest_row) columns wide and runs on"
         MEDIA_USE_EXISTING=1
         _menu 1 1 < <(printf 'q') > "$HOME/out"
         rows="$(($(s_drawing | wc -l) + 1))"
-        t_eq "$(_menu_rows "$layout" 7 1 1 "$problems" 0)" "$rows" "$size rows, in use"
+        t_eq "$(_menu_rows "$layout" 7 1 "$problems" 0)" "$rows" "$size rows, in use"
         MEDIA_USE_EXISTING=0
     done
 }
