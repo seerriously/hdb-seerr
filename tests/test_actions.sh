@@ -162,13 +162,48 @@ test_proxy_write_writes_the_files_and_starts_nothing() {
     _proxy_write 5054 12345 "" > /dev/null 2>&1; t_eq 1 "$?"
 }
 # The proxy is told which files say that the script is changing the install: the record of a change
-# in progress and the word of a build that is not finished. While one of them is there and Seerr does
-# not answer, it says that Seerr is being updated.
+# in progress, the word of a build that is not finished, and the record of what was stopped for the
+# backup, which is there from before Seerr is stopped until the record of the change takes over.
+# While one of them is there and Seerr does not answer, it says that Seerr is being updated.
 test_proxy_write_names_the_files_that_say_a_change_is_in_progress() {
     fx_ours standalone
     _proxy_write 5054 12345 /usr/bin/node > "$HOME/out" 2>&1; t_eq 0 "$?"
-    t_contains "$(cat "$HOME/.config/systemd/user/seerr-proxy.service")" "$(printf '\nEnvironment=CHANGE_FILES=%s:%s\n' "$MARKER_FILE" "$BUILD_FLAG")"
+    t_contains "$(cat "$HOME/.config/systemd/user/seerr-proxy.service")" \
+        "$(printf '\nEnvironment=CHANGE_FILES=%s:%s:%s\n' "$MARKER_FILE" "$BUILD_FLAG" "$STOPPED_FILE")"
 }
+# From the moment Seerr is stopped for the backup of a change until the change is over, one of the
+# files that the proxy is told of is there at every step. And once the change is over, with Seerr
+# back, none is: a Seerr that is down later is not said to be in the middle of an update.
+test_one_of_the_files_the_proxy_is_told_of_is_there_for_as_long_as_seerr_is_stopped_for_a_change() {
+    s_actions; _t_running_behind_the_proxy
+    # The unit as this script writes it, which the proxy that runs was started from
+    _proxy_write 5054 12345 /usr/bin/node > /dev/null 2>&1; t_eq 0 "$?"
+    local named file
+    local -a files
+    named="$(sed -n 's/^Environment=CHANGE_FILES=//p' "$HOME/.config/systemd/user/seerr-proxy.service")"
+    IFS=: read -r -a files <<< "$named"
+    t_eq 3 "${#files[@]}" "$named"
+    # Each step that runs while Seerr is stopped writes down whether one of the files is there
+    _t_note() {
+        local file found=NO
+        [[ "$(systemctl --user is-active seerr)" != "active" ]] || return 0
+        for file in "${files[@]}"; do [[ ! -e $file ]] || found=yes; done
+        echo "$1 $found" >> "$HOME/steps"
+    }
+    eval "$(declare -f _backup_create | sed '1s/.*/_t_backup_create()/')"
+    _backup_create() { _t_note backup; _t_backup_create "$@"; }
+    eval "$(declare -f _marker_write | sed '1s/.*/_t_marker_write()/')"
+    _marker_write() { _t_marker_write "$@"; local rc=$?; _t_note "marker $1"; return "$rc"; }
+    eval "$(declare -f _seerr_build | sed '1s/.*/_t_seerr_build()/')"
+    _seerr_build() { _t_note build; _t_seerr_build; }
+    _action_update 1 0 1 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(cat "$HOME/out")"
+    t_contains "$(cat "$HOME/steps")" "backup yes"; t_contains "$(cat "$HOME/steps")" "build yes"
+    t_eq "" "$(grep ' NO$' "$HOME/steps")" "$(cat "$HOME/steps")"
+    # The change is over and Seerr is back: none of them is left
+    t_eq "active" "$(systemctl --user is-active seerr)"
+    for file in "${files[@]}"; do t_nofile "$file"; done
+}
+
 # Seerr writes settings.json anew with whatever mode its umask leaves, and what a service makes it
 # makes with the umask of its unit: with the one systemd gives it, others on the host could read the
 # API keys in that file.
@@ -913,9 +948,9 @@ _t_an_earlier_proxy_process_holds_the_port() {
         if [[ "$state" != "active" && -f "$HOME/reads" ]]; then
             reads="$(< "$HOME/reads")"
             if ((reads >= T_HELD_READS)); then
-                rm -f "$HOME/.fake/listen" "$HOME/reads"
+                fake_listen_none; rm -f "$HOME/reads"
             else
-                echo "5054 node 4299 127.0.0.1" > "$HOME/.fake/listen"
+                fake_listen_none; fake_listen 5054 node 4299 127.0.0.1
                 echo $((reads + 1)) > "$HOME/reads"
             fi
         fi
@@ -949,7 +984,7 @@ test_update_that_asked_nothing_ends_when_ombi_is_no_longer_off() {
         t_eq '{"commitTag":"v3.5.2"}' "$(cat "$HOME/seerr/committag.json")"; t_eq "1" "$(_backup_list | wc -l | tr -d ' ')"
         t_eq "active active" "$(systemctl --user is-active seerr) $(systemctl --user is-active seerr-proxy)" "$change"
         # As it was, for the next change
-        rm -f "$HOME/unreadable" "$HOME/.fake/listen"; echo 'OMBIPORT=5054' > "$HOME/.install/.ombi.lock"
+        fake_listen_none; rm -f "$HOME/unreadable"; echo 'OMBIPORT=5054' > "$HOME/.install/.ombi.lock"
         fake_ombi_unit inactive disabled; fake_ombi 0; rm -rf "${BACKUP_ROOT:?}"
     done
 }

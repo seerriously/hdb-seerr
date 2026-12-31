@@ -74,6 +74,108 @@ test_port_gives_a_port_of_the_range_where_ss_fails() {
     t_eq 15000 "$out"
 }
 
+# --- Whose a listener is -----------------------------------------------------
+
+# The kernel's lists of sockets name the account of every listener, to every account of the host.
+# Only they say whose a listener is: that ss names no process for one says nothing, as nothing is
+# known of what the host's ss names. The lists are files of the sandbox, in the kernel's own layout.
+test_listener_owner_goes_by_the_account_that_the_kernels_lists_name() {
+    local me
+    me="$(id -u)"
+    _listener_owner 12345 10.0.0.5; t_eq "none" "$LISTENER_OWNER"
+    # This account's, though ss shows no process of it
+    fake_listen 12345 - 1 10.0.0.5 "$me"
+    _listener_owner 12345 10.0.0.5; t_eq "own" "$LISTENER_OWNER"
+    _listener_owner 12346 10.0.0.5; t_eq "none" "$LISTENER_OWNER" "another port"
+    _listener_owner 12345 10.0.0.6; t_eq "none" "$LISTENER_OWNER" "another address"
+    # Another account's, and root's
+    fake_listen_none; fake_listen 12345 node 7 10.0.0.5 "$T_OTHER_UID"
+    _listener_owner 12345 10.0.0.5; t_eq "foreign" "$LISTENER_OWNER"
+    fake_listen_none; fake_listen 12345 - 1 10.0.0.5 0
+    _listener_owner 12345 10.0.0.5; t_eq "foreign" "$LISTENER_OWNER" "the account of root"
+    # A connection is no listener
+    fake_listen_none
+    printf '   1: 0500000A:3039 0500000A:C350 01 00000000:00000000 00:00000000 00000000 %5d        0 5001 1 0000000000000000 100 0 0 10 0\n' \
+        "$T_OTHER_UID" >> "$SEERR_PROC_ROOT/net/tcp"
+    _listener_owner 12345 10.0.0.5; t_eq "none" "$LISTENER_OWNER" "a connection"
+    # No port
+    _listener_owner '' 10.0.0.5; t_eq "unknown" "$LISTENER_OWNER" "no port"
+}
+
+# A connection to an address is taken by the listener on that address, then by one on it through
+# IPv6, and only without those by one on every address: the nearest one decides, as in the proxy
+test_listener_owner_is_that_of_the_nearest_listener_a_connection_reaches() {
+    fake_listen 12345 - 1 '*'
+    _listener_owner 12345 10.0.0.5; t_eq "foreign" "$LISTENER_OWNER" "every address, through IPv6"
+    fake_listen 12345 node 7 0.0.0.0
+    _listener_owner 12345 10.0.0.5; t_eq "own" "$LISTENER_OWNER" "every IPv4 address before every address"
+    fake_listen 12345 - 1 '[::ffff:10.0.0.5]'
+    _listener_owner 12345 10.0.0.5; t_eq "foreign" "$LISTENER_OWNER" "the address through IPv6 before every address"
+    fake_listen 12345 node 7 10.0.0.5
+    _listener_owner 12345 10.0.0.5; t_eq "own" "$LISTENER_OWNER" "the address itself first"
+    _listener_owner 12345 10.0.0.6; t_eq "own" "$LISTENER_OWNER" "another address: the one on every IPv4 address"
+    # Without an address every listener on the port counts, and one of this account before the rest
+    _listener_owner 12345 ''; t_eq "own" "$LISTENER_OWNER" "every listener, one of them this account's"
+    fake_listen_none; fake_listen 12345 - 1 '[::1]'
+    _listener_owner 12345 ''; t_eq "foreign" "$LISTENER_OWNER" "every listener, none of them this account's"
+    _listener_owner 12345 127.0.0.1; t_eq "none" "$LISTENER_OWNER" "one that takes no connection to the address"
+}
+
+# A listener on every IPv6 address takes IPv4 connections too unless it was told not to. The
+# kernel's list does not say which, and ss does: it writes the one that takes both as * and the
+# one for IPv6 alone as [::]. One that takes no connection to the address does not hold the port
+# there. Where a listener of another account is on the port and does not decide, that is left in
+# LISTENER_ELSEWHERE: it listens at another address.
+test_listener_owner_leaves_out_a_listener_that_takes_no_connection_to_the_address() {
+    fake_listen 12345 - 1 '[::]'
+    _listener_owner 12345 10.0.0.5; t_eq "none 1" "$LISTENER_OWNER $LISTENER_ELSEWHERE" "for IPv6 alone"
+    fake_listen_none; fake_listen 12345 - 1 '*'
+    _listener_owner 12345 10.0.0.5; t_eq "foreign 0" "$LISTENER_OWNER $LISTENER_ELSEWHERE" "takes IPv4 as well"
+    # Where ss cannot say, such a listener counts as one that takes the connection
+    fake_listen_none; fake_listen 12345 - 1 '[::]'
+    # shellcheck disable=SC2329 # called by seerr.sh
+    ss() { return 1; }
+    _listener_owner 12345 10.0.0.5; t_eq "foreign 0" "$LISTENER_OWNER $LISTENER_ELSEWHERE" "ss cannot be read"
+    # shellcheck disable=SC2329 # called by seerr.sh
+    ss() { _t_ss "$@"; }
+    # Another address, and one beside the nearest listener
+    local address
+    for address in 10.0.0.6 '[::1]' '[::ffff:10.0.0.6]'; do
+        fake_listen_none; fake_listen 12345 - 1 "$address"
+        _listener_owner 12345 10.0.0.5; t_eq "none 1" "$LISTENER_OWNER $LISTENER_ELSEWHERE" "$address"
+    done
+    fake_listen_none; fake_listen 12345 node 7 10.0.0.5; fake_listen 12345 - 1 0.0.0.0
+    _listener_owner 12345 10.0.0.5; t_eq "own 1" "$LISTENER_OWNER $LISTENER_ELSEWHERE" "beside this account's on the address"
+    # None of another account anywhere on the port
+    fake_listen_none; fake_listen 12345 node 7 10.0.0.5; fake_listen 12346 - 1 10.0.0.6
+    _listener_owner 12345 10.0.0.5; t_eq "own 0" "$LISTENER_OWNER $LISTENER_ELSEWHERE" "another port"
+    _listener_owner '' 10.0.0.5; t_eq "unknown 0" "$LISTENER_OWNER $LISTENER_ELSEWHERE" "no port"
+}
+
+# Where the lists cannot be read, or name no account, nothing says whose the listener is: that is
+# "could not tell", and never "another account's"
+test_listener_owner_could_not_be_told_where_the_lists_do_not_say() {
+    fake_listen 12345 - 1 10.0.0.5; fake_socket_lists_unreadable
+    _listener_owner 12345 10.0.0.5; t_eq "unknown" "$LISTENER_OWNER" "no lists"
+    # A host without IPv6 has no second list
+    fake_listen_none; rm "$SEERR_PROC_ROOT/net/tcp6"
+    _listener_owner 12345 10.0.0.5; t_eq "none" "$LISTENER_OWNER" "no second list"
+    fake_listen 12345 - 1 10.0.0.5
+    _listener_owner 12345 10.0.0.5; t_eq "foreign" "$LISTENER_OWNER" "no second list, a listener in the first"
+    # A row that names no account
+    fake_listen_none; fake_listen 12345 - 1 10.0.0.5 '-'
+    _listener_owner 12345 10.0.0.5; t_eq "unknown" "$LISTENER_OWNER" "a row without an account"
+    # A list that is there and cannot be read (root reads every file, so this is not run as root)
+    if [[ "$(command id -u)" -ne 0 ]]; then
+        fake_listen_none; fake_listen 12345 - 1 '*'; chmod 000 "$SEERR_PROC_ROOT/net/tcp"
+        _listener_owner 12345 10.0.0.5; t_eq "foreign" "$LISTENER_OWNER" "the list that could be read names a listener"
+        _listener_owner 12346 10.0.0.5; t_eq "unknown" "$LISTENER_OWNER" "one list unreadable and no listener in the other"
+        chmod 600 "$SEERR_PROC_ROOT/net/tcp"; chmod 000 "$SEERR_PROC_ROOT/net/tcp6"
+        _listener_owner 12346 10.0.0.5; t_eq "unknown" "$LISTENER_OWNER" "the second list unreadable"
+        chmod 600 "$SEERR_PROC_ROOT/net/tcp6"
+    fi
+}
+
 # --- The subnet address ------------------------------------------------------
 
 # The host of these tests: the user id is 1234, whose range of addresses is 10.123.4.x. The kernel's

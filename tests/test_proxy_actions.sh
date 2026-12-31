@@ -1168,7 +1168,7 @@ test_auto_config_takes_the_word_of_seerr_over_its_settings() {
 # Seerr that anybody can still become the administrator of.
 test_auto_config_does_not_take_the_word_of_another_program_on_the_port_of_seerr() {
     p_running_ours standalone; p_radarr; p_edit '.public.initialized = false'
-    fake_unit seerr.service inactive enabled; rm -f "$HOME/.fake/listen"; fake_listen 12345 - 1 10.0.0.5
+    fake_unit seerr.service inactive enabled; fake_listen_none; fake_listen 12345 - 1 10.0.0.5
     # What answers there says that Seerr is set up (p_seerr_answers)
     t_eq '{"initialized":true}' "$(curl -s http://10.0.0.5:12345/api/v1/settings/public)" "the answer on Seerr's port"
     local before; before="$(p_sum "$(p_settings)")"
@@ -1184,7 +1184,7 @@ test_auto_config_does_not_take_the_word_of_another_program_on_the_port_of_seerr(
 # sign-in ready: nothing is sent to it, and nothing is linked
 test_auto_config_does_not_take_the_word_of_a_program_that_the_service_did_not_start() {
     p_running_ours standalone; p_radarr; p_edit '.public.initialized = false'; p_plex_ready
-    rm -f "$HOME/.fake/listen"; fake_listen 12345 node 999 10.0.0.5
+    fake_listen_none; fake_listen 12345 node 999 10.0.0.5
     local before; before="$(p_sum "$(p_settings)")"
     _action_auto_config > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 20 "$HOME/out")"
     local out; out="$(t_shown < "$HOME/out")"

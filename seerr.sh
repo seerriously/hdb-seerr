@@ -4368,12 +4368,33 @@ function stripBase(rawUrl = '/') {
 }
 
 // While Seerr is down, as during a build, another account of the host can listen on its port, and
-// would be sent every request with the session cookie in it. So before anything is forwarded the
-// kernel's list of sockets is read for who listens where Seerr is expected, and a listener of
-// another account is sent nothing. A connection to TARGET_HOST goes to the listener on that address
-// itself, and only without one to a listener on every address: so the nearest listener decides, and
-// another account cannot stop the proxy by listening beside a Seerr that runs. Each address is
-// written the way the kernel prints it, an IPv4 address as one number in this machine's byte order.
+// would be sent every request with the session cookie in it. So nothing is written on a connection
+// to Seerr before the kernel's list of sockets (/proc/net/tcp and tcp6) has said whose program is at
+// its other end. The list is read for every new connection, after it is made: a look at the list
+// before it says nothing of the program that then takes the connection, as a listener can appear in
+// between. Two rows count:
+//   - the row of the connection's own other end, which has Seerr's address and port as its local
+//     end and this connection's address and port as its remote end. Once the connection is
+//     accepted, its owner is the account that accepted it. Before that, Linux 6.18, on which this
+//     was tried, names the account of the listener there, for a listener of this account and for
+//     one of another. A kernel that names 0 there, as older ones are read to do, says nothing by it;
+//   - the row of the listener that a connection to TARGET_HOST reaches: the one on that address
+//     itself, and only without one a listener on every address. So the nearest listener decides,
+//     and another account cannot stop the proxy by listening beside a Seerr that runs. A listener
+//     on every IPv6 address takes IPv4 connections unless it was told not to, which the list does
+//     not say: so one of another account decides only for a connection that was made, and not in
+//     the look before one, where the browser would be told of a program that may not answer there.
+// A connection is closed with nothing sent on it when either row names another account. Otherwise
+// it is used when its other end is this account's. Where the other end says nothing, the listener
+// decides: the connection is used when the listener is this account's, and closed when no listener
+// is listed there at all, as a connection that was made though nothing listens there was not made
+// to Seerr. The kernel lists listeners before connections, and a listener that closes takes the
+// connections with it that it has not accepted. So where the port passes from another account to
+// Seerr while the list is read, a connection which that account accepted still shows as its own.
+// What is left open: where the list cannot be read, requests are forwarded without the check, and
+// that is logged; and the account of root is not told from "says nothing".
+// Each address is written the way the kernel prints it, an IPv4 address as one number in this
+// machine's byte order.
 const SOCKET_TABLE = process.env.SOCKET_TABLE || '/proc/net/tcp';
 const SOCKET_TABLE6 = process.env.SOCKET_TABLE6 || '/proc/net/tcp6';
 const OWN_UID = process.getuid();
@@ -4382,89 +4403,179 @@ const asKernel = (bytes) =>
     .map((byte) => byte.toString(16).padStart(2, '0'))
     .join('')
     .toUpperCase();
+const portHex = (port) => port.toString(16).toUpperCase().padStart(4, '0');
+const THROUGH_IPV6 = '0'.repeat(16) + asKernel([0, 0, 255, 255]); // before an IPv4 address that is used through IPv6
 const TARGET_HEX = asKernel(TARGET_HOST.split('.').map(Number));
-const PORT_HEX = TARGET_PORT.toString(16).toUpperCase().padStart(4, '0');
-const NEAREST_FIRST = [
-  TARGET_HEX,
-  '0'.repeat(16) + asKernel([0, 0, 255, 255]) + TARGET_HEX, // that address, listened on through IPv6
-  '0'.repeat(8),
-  '0'.repeat(32), // every address through IPv6, which takes IPv4 connections unless told not to
-];
+const PORT_HEX = portHex(TARGET_PORT);
+const EVERY_IPV6 = '0'.repeat(32); // every address through IPv6, which takes IPv4 connections unless told not to
+const NEAREST_FIRST = [TARGET_HEX, THROUGH_IPV6 + TARGET_HEX, '0'.repeat(8), EVERY_IPV6];
 
-// One [address, uid] for each socket of a list that listens on Seerr's port
-function listenersIn(file) {
+// Every socket of a list whose local end is Seerr's port: where it is, whether it listens, its
+// remote end and its owner
+function socketsIn(list) {
   const found = [];
-  for (const line of fs.readFileSync(file, 'latin1').split('\n')) {
+  for (const line of list.split('\n')) {
     const fields = line.trim().split(/\s+/);
-    if (fields.length < 8 || fields[3] !== '0A') continue;
-    const [address, port = ''] = fields[1].split(':');
-    if (port.toUpperCase() === PORT_HEX) found.push([address.toUpperCase(), fields[7]]);
+    if (fields.length < 8) continue;
+    const [at, port = ''] = fields[1].toUpperCase().split(':');
+    if (port === PORT_HEX) found.push({ at, listens: fields[3] === '0A', from: fields[2].toUpperCase(), uid: fields[7] });
   }
   return found;
 }
 
-// Whose the listener is that a connection to Seerr reaches: own, foreign, none (nothing is listed
-// there, as while Seerr is down) or unknown (the list cannot be read, or names no owner)
-function listenerOwner() {
-  let listeners;
-  try {
-    listeners = listenersIn(SOCKET_TABLE);
+// Read both lists. A host without IPv6 has no second one. Where one of them cannot be read, `why`
+// says so, and what the other holds is still given: a listener it names is no less there.
+async function readSockets() {
+  const sockets = [];
+  let why = '';
+  for (const file of [SOCKET_TABLE, SOCKET_TABLE6]) {
     try {
-      listeners.push(...listenersIn(SOCKET_TABLE6));
+      sockets.push(...socketsIn(await fs.promises.readFile(file, 'latin1')));
     } catch (err) {
-      if (err.code !== 'ENOENT') throw err; // a host without IPv6 has no second list
+      if (file !== SOCKET_TABLE6 || err.code !== 'ENOENT') why = why || err.message;
     }
-  } catch (err) {
-    return { owner: 'unknown', why: err.message };
   }
+  return { sockets, why };
+}
+
+// Whose the listener is that a connection to Seerr reaches: own, foreign, none (nothing is listed
+// there, as while Seerr is down) or unknown (the listener names no owner, or none was found and a
+// list could not be read). A listener that was found decides also where a list could not be read:
+// none that the other list could hold is reached before it, as two listeners of two accounts that
+// both take a connection to this address cannot be on one port. `takesIpv4` is false for a listener
+// of another account of which the list does not say that it takes a connection to this address.
+function listenerOwner({ sockets, why }) {
   for (const address of NEAREST_FIRST) {
-    const uids = listeners.filter(([at]) => at === address).map(([, uid]) => uid);
+    const uids = sockets.filter((socket) => socket.listens && socket.at === address).map((socket) => socket.uid);
     if (uids.length === 0) continue;
     if (!uids.every((uid) => /^\d+$/.test(uid))) return { owner: 'unknown', why: 'it names no owner' };
     const other = uids.find((uid) => Number(uid) !== OWN_UID);
-    return other === undefined ? { owner: 'own' } : { owner: 'foreign', uid: other };
+    return other === undefined ? { owner: 'own' } : { owner: 'foreign', uid: other, takesIpv4: address !== EVERY_IPV6 };
   }
-  return { owner: 'none' };
+  return why ? { owner: 'unknown', why } : { owner: 'none' };
 }
 
-// The list is read once a second at the most, and again at once after a connection that failed.
-// The second is counted on a clock that only runs forward: the clock of the day can be set back,
-// and what was read would then be used for longer.
-// What is wrong is logged when it is found, and again only after it was not so in between.
+// A read of the lists takes time on a host with many connections: it is made beside the requests
+// that are under way, there is never more than one, and nothing asks for one but a new connection
+// to Seerr and, once a second at the most, the look before a connection. A request on a connection
+// that is kept needs none, nor does a connection that failed or a client that left. Whoever asks is
+// given a read that began after it asked, as only such a read holds all that was so by then: those
+// who ask while a read is under way share the one after it.
 const READ_AGAIN_MS = 1000;
-let judged = null;
-let logged = null;
-const forgetListener = () => {
-  judged = null;
-};
-function seerrListener() {
-  const now = performance.now();
-  if (judged && now - judged.at < READ_AGAIN_MS) return judged.owner;
-  const { owner, uid, why } = listenerOwner();
-  judged = { at: now, owner };
-  let say = null;
-  if (owner === 'foreign') {
-    say =
-      `Port ${TARGET_PORT} on ${TARGET_HOST} is held by a program of another account (uid ${uid}), not by Seerr. ` +
-      'Nothing is forwarded to it. Check: systemctl --user status seerr';
-  } else if (owner === 'unknown') {
-    say = `Could not read who listens on ${TARGET_HOST}:${TARGET_PORT} (${why}): requests are forwarded without that check.`;
-  }
-  if (say !== logged) {
-    if (say) console.error(say);
-    logged = say;
-  }
-  return owner;
+let reading = null;
+let readingNext = null;
+let judged = null; // when the lists were last read, and whether they named a listener to keep away from
+function beginRead() {
+  reading = readSockets().then((read) => {
+    reading = null;
+    read.listener = listenerOwner(read);
+    judged = { at: performance.now(), keepAway: read.listener.owner === 'foreign' && read.listener.takesIpv4 };
+    return read;
+  });
+  return reading;
 }
+function socketsNow() {
+  if (!reading) return beginRead();
+  readingNext =
+    readingNext ||
+    reading.then(() => {
+      readingNext = null;
+      return reading || beginRead();
+    });
+  return readingNext;
+}
+
+// This end of a connection as the list names it, or nothing where the socket has no such end
+function thisEnd(socket) {
+  if (!net.isIPv4(socket.localAddress || '') || !socket.localPort) return '';
+  return `${asKernel(socket.localAddress.split('.').map(Number))}:${portHex(socket.localPort)}`;
+}
+
+// The account that the list names for the other end of a connection this proxy made, or null where
+// it names none: no such row, or one without a number.  mine = what thisEnd gave for the connection
+function otherEndUid(sockets, mine) {
+  if (!mine) return null;
+  const row = sockets.find(
+    (end) =>
+      !end.listens &&
+      (end.at === TARGET_HEX || end.at === THROUGH_IPV6 + TARGET_HEX) &&
+      (end.from === mine || end.from === THROUGH_IPV6 + mine)
+  );
+  return row && /^\d+$/.test(row.uid) ? Number(row.uid) : null;
+}
+
+// What is wrong is logged when it is found, and again only after a listener or a connection of this
+// account was seen in between.
+let logged = null;
+const report = (say) => {
+  if (say === logged) return;
+  if (say) console.error(say);
+  logged = say;
+};
+const reportOwner = ({ owner, uid, why }) => {
+  if (owner === 'own') {
+    report(null);
+  } else if (owner === 'foreign') {
+    report(
+      `Port ${TARGET_PORT} on ${TARGET_HOST} is held by a program of another account (uid ${uid}), not by Seerr. ` +
+        'Nothing is forwarded to it. Check: systemctl --user status seerr'
+    );
+  } else if (owner === 'unknown') {
+    report(`Could not read who listens on ${TARGET_HOST}:${TARGET_PORT} (${why}): requests are forwarded without that check.`);
+  }
+};
+
 const NOT_SEERR =
   `Seerr is not running: the program that answers on ${TARGET_HOST}:${TARGET_PORT} belongs to another account of this host, ` +
   'so nothing was sent to it.\n' +
   'Check "systemctl --user status seerr" and ~/.logs/seerr-runtime.log';
+const NOT_LISTED =
+  `Seerr was not reached: the host lists no program that listens on ${TARGET_HOST}:${TARGET_PORT}, yet a connection there ` +
+  'was taken, so nothing was sent on it.\n' +
+  'Check "systemctl --user status seerr" and ~/.logs/seerr-runtime.log';
+const refusal = (page) => Object.assign(new Error('the connection was not made to Seerr'), { code: 'NOT_SEERR', page });
+
+// Judge a connection that was just made, before anything is written on it: nothing when it may be
+// used, else the error to end it with, which holds the page for the browser
+async function notSeerr(socket) {
+  const mine = thisEnd(socket);
+  const { sockets, listener } = await socketsNow();
+  const end = otherEndUid(sockets, mine);
+  if (end !== null && end !== 0 && end !== OWN_UID) {
+    reportOwner({ owner: 'foreign', uid: end });
+    return refusal(NOT_SEERR);
+  }
+  if (listener.owner === 'none' && end !== OWN_UID) {
+    report(
+      `A connection to ${TARGET_HOST}:${TARGET_PORT} was made though no listener is listed there. ` +
+        'Nothing was sent on it. Check: systemctl --user status seerr'
+    );
+    return refusal(NOT_LISTED);
+  }
+  reportOwner(listener);
+  return listener.owner === 'foreign' ? refusal(NOT_SEERR) : null;
+}
+
+// A look at the listeners before a connection is made, so that a program of another account that
+// is listed there is not even connected to. It decides nothing else: it goes by the last read where
+// that is less than a second old, and whatever it says, each new connection is judged when it is
+// made. A listener of another account that may take no connection here is left to that: where it
+// takes none, nothing answers, and that is what the browser is told. The second is counted on a
+// clock that only runs forward: the clock of the day can be set back, and what was read would then
+// be kept for longer.
+async function listedAsForeign() {
+  if (!judged || performance.now() - judged.at >= READ_AGAIN_MS) {
+    const { listener } = await socketsNow();
+    if (listener.owner !== 'foreign' || listener.takesIpv4) reportOwner(listener);
+  }
+  return judged.keepAway;
+}
 
 // While the script changes the install, as through an update, Seerr is stopped and the proxy stays
 // up, so that its port is never free for another account to take. The unit names the files that
-// say a change is in progress. While one of them is there, a Seerr that does not answer is being
-// changed, and the browser is told that, and when to try again.
+// say a change is in progress, from the moment Seerr is stopped for it. While one of them is there,
+// a Seerr that does not answer is being changed, and the browser is told that, and when to try
+// again.
 const CHANGE_FILES = (process.env.CHANGE_FILES || '').split(':').filter(Boolean);
 const changing = () => CHANGE_FILES.some((file) => fs.existsSync(file));
 const BEING_CHANGED =
@@ -4472,15 +4583,57 @@ const BEING_CHANGED =
   'If this does not clear, the change was cut off: run seerr.sh again and choose "Reinstall / Update", which finishes or undoes it.';
 const TRY_AGAIN_SECONDS = 30;
 
+// Every new connection to Seerr is judged as soon as it is made, and is handed to the agent, and so
+// to a request, only once it was judged: until then nothing can be written on it. A connection that
+// was judged stays with the program it was judged for, so one that is kept open and used again
+// needs no second look. One that was refused is destroyed and never reaches the agent's pool. While
+// connections are judged they do not count for the agent's limit.
 const agent = new http.Agent({ keepAlive: true, maxSockets: 64 });
+const plainConnection = agent.createConnection.bind(agent);
+agent.createConnection = (options, hand) => {
+  const socket = plainConnection(options);
+  let handed = false;
+  const give = (err) => {
+    if (handed) return;
+    handed = true;
+    socket.off('error', give);
+    if (err) {
+      socket.destroy();
+      hand(err);
+    } else {
+      hand(null, socket);
+    }
+  };
+  socket.once('error', give); // as while nothing listens there
+  socket.once('connect', () => {
+    notSeerr(socket).then((not) => {
+      // One that ended while it was judged is not handed on either
+      const ended = socket.destroyed && Object.assign(new Error('the connection to Seerr was closed'), { code: 'ECONNRESET' });
+      give(not || ended || null);
+    });
+  });
+};
 
 const onRequest = (req, res) => {
-  if (seerrListener() === 'foreign') {
-    req.resume();
-    res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' });
-    res.end(NOT_SEERR);
-    return;
-  }
+  let proxyReq = null;
+  req.on('error', () => proxyReq?.destroy());
+  res.on('close', () => {
+    if (!res.writableEnded) proxyReq?.destroy();
+  });
+  listedAsForeign().then((foreign) => {
+    if (res.destroyed) return; // the client left meanwhile
+    if (foreign) {
+      req.resume();
+      res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end(NOT_SEERR);
+      return;
+    }
+    proxyReq = forward(req, res);
+  });
+};
+
+// Send a request on to Seerr and its answer back. Gives the request to Seerr.
+const forward = (req, res) => {
   const url = seerrPath(stripBase(req.url || '/'));
   const headers = { ...req.headers };
   delete headers['accept-encoding']; // prevent upstream compression so text paths can be rewritten
@@ -4555,7 +4708,11 @@ const onRequest = (req, res) => {
   );
 
   proxyReq.on('error', (err) => {
-    forgetListener();
+    if (err.code === 'NOT_SEERR') {
+      if (!res.headersSent) res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end(err.page);
+      return;
+    }
     if (!res.headersSent && changing()) {
       res.writeHead(503, { 'content-type': 'text/plain; charset=utf-8', 'retry-after': String(TRY_AGAIN_SECONDS) });
       res.end(BEING_CHANGED);
@@ -4573,44 +4730,62 @@ const onRequest = (req, res) => {
     );
   });
 
-  req.on('error', () => proxyReq.destroy());
-  res.on('close', () => {
-    if (!res.writableEnded) proxyReq.destroy();
-  });
-
   req.pipe(proxyReq);
+  return proxyReq;
 };
 
 // Forward WebSocket / HTTP upgrade requests transparently
 const onUpgrade = (req, clientSocket, head) => {
   clientSocket.on('error', () => {});
-  if (seerrListener() === 'foreign') {
-    clientSocket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
-    return;
-  }
-  let reached = false;
-  const upstream = net.connect(TARGET_PORT, TARGET_HOST, () => {
-    reached = true;
-    const reqLine = `${req.method} ${stripBase(req.url || '/')} HTTP/${req.httpVersion}\r\n`;
-    const hdrLines = Object.entries(req.headers)
-      .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(', ') : v}\r\n`)
-      .join('');
-    upstream.write(`${reqLine}${hdrLines}\r\n`);
-    if (head && head.length) upstream.write(head);
-    upstream.pipe(clientSocket);
-    clientSocket.pipe(upstream);
-  });
-  upstream.on('error', () => {
-    forgetListener();
-    if (!reached && changing()) {
-      clientSocket.end(
-        `HTTP/1.1 503 Service Unavailable\r\nRetry-After: ${TRY_AGAIN_SECONDS}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`
-      );
+  // Once the client was given an answer, or Seerr's own, nothing else ends its connection. After an
+  // answer of the proxy's the connection is closed for good, and not only this side of it: a client
+  // may keep its own side open, and no time limit applies to a connection after an upgrade.
+  let answered = false;
+  const answer = (text) => {
+    answered = true;
+    clientSocket.end(text, () => clientSocket.destroy());
+  };
+  const notToSeerr = () => answer('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+  let upstream = null;
+  clientSocket.on('close', () => upstream?.destroy());
+  listedAsForeign().then((foreign) => {
+    if (clientSocket.destroyed) return; // the client left meanwhile
+    if (foreign) {
+      notToSeerr();
       return;
     }
-    clientSocket.destroy();
+    upstream = net.connect(TARGET_PORT, TARGET_HOST, () => {
+      // Judged as every new connection is, before the request is written on it
+      notSeerr(upstream).then((not) => {
+        if (not) {
+          upstream.destroy();
+          notToSeerr();
+          return;
+        }
+        if (upstream.destroyed) return; // it ended while it was judged, which ends the client's too
+        answered = true;
+        const reqLine = `${req.method} ${stripBase(req.url || '/')} HTTP/${req.httpVersion}\r\n`;
+        const hdrLines = Object.entries(req.headers)
+          .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(', ') : v}\r\n`)
+          .join('');
+        upstream.write(`${reqLine}${hdrLines}\r\n`);
+        if (head && head.length) upstream.write(head);
+        upstream.pipe(clientSocket);
+        clientSocket.pipe(upstream);
+      });
+    });
+    upstream.on('error', () => {
+      if (!answered && changing()) {
+        answer(`HTTP/1.1 503 Service Unavailable\r\nRetry-After: ${TRY_AGAIN_SECONDS}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+        return;
+      }
+      clientSocket.destroy();
+    });
+    // A connection that Seerr closed while it was judged: nothing is piped yet that would end the client's
+    upstream.on('close', () => {
+      if (!answered) clientSocket.destroy();
+    });
   });
-  clientSocket.on('close', () => upstream.destroy());
 };
 
 // One server for each address that is listened on
@@ -6243,23 +6418,129 @@ _chk_service() {
 	_chk_add service seerr "$state" 1 "$detail" "$why" "$fix"
 }
 
-# True when a program of another account holds Seerr's port where a request to Seerr arrives, and no
-# program of this account listens there: so what answers on that port is not Seerr. While Seerr is
-# down, as during a build, another account of the host can listen on its port. ss names no process
-# for a listener of another account, and names one for every listener of this account. A listener
-# of another account beside one of this account, as on IPv6 alone, takes nothing from Seerr and
-# does not count. False as well where the listeners cannot be read. Prints nothing. Needs _detect.
+# Say whose the listener on a port is, by the account that the kernel's lists of sockets name for it
+# (/proc/net/tcp and tcp6: state 0A listens, column 8 is the owner). Every account of a host reads
+# the owner of every listener there, so this does not rest on what ss names: ss names the process of
+# a listener only to the account that owns it, and whether it names one for each of them on every
+# host is not known. The rows and the rule are those of the proxy this script writes. A connection
+# to an IPv4 address is taken by the listener on that address, then by one on it through IPv6, and
+# only without those by one on every IPv4 address or on every address: the nearest one that is
+# listed decides. A listener on every IPv6 address takes IPv4 connections too unless it was told
+# not to, which the lists do not say: it is left out where ss shows it as one for IPv6 alone
+# (_listens_for_ipv6_alone). Without an address every listener on the port counts, and one of this
+# account before the rest, as a listener of another account beside it takes nothing from it.
+# Sets LISTENER_OWNER: own, foreign (another account's, only where a row names another account,
+# root included), none (the lists hold no such listener) or unknown (they do not say:
+# no port, a list that cannot be read and no listener in what could be read, or a row that names no
+# account). Sets LISTENER_ELSEWHERE to 1 where a listener of another account is on the port and is
+# not the one that decided: it listens there at another address, which takes nothing from the
+# address asked about. A host without IPv6 has no second list. An IPv4 address is one number in
+# the machine's byte order there: back to front, as on x86, which is what
+# _listening_ipv4_addresses reads too.
+# $1 = port  $2 = the IPv4 address a connection is made to, "" for every listener on the port
+_listener_owner() {
+	local port="$1" address="$2" file out rows="" unreadable=0 hex="" key="" a b c d
+	local class at uid hit=0 own other odd me others=0 every6="00000000000000000000000000000000"
+	local -a nearest=("")
+	LISTENER_OWNER=unknown LISTENER_ELSEWHERE=0
+	[[ $port =~ ^[0-9]{1,5}$ ]] || return 0
+	me="$(id -u 2> /dev/null)"
+	[[ $me =~ ^[0-9]+$ ]] || return 0
+	printf -v hex '%04X' "$((10#$port))"
+	for file in "$SEERR_PROC_ROOT/net/tcp" "$SEERR_PROC_ROOT/net/tcp6"; do
+		if [[ -r $file ]] && out="$(awk -v port=":$hex" '
+			$4 == "0A" && toupper(substr($2, length($2) - 4)) == port {
+				print toupper(substr($2, 1, length($2) - 5)), $8
+			}' "$file" 2> /dev/null)"; then
+			rows+="${out:+$out$'\n'}"
+		elif [[ $file != */tcp6 || -e $file ]]; then
+			unreadable=1
+		fi
+	done
+	if [[ -n $address ]]; then
+		IFS=. read -r a b c d <<< "$address"
+		printf -v key '%02X%02X%02X%02X' "$((10#$d))" "$((10#$c))" "$((10#$b))" "$((10#$a))"
+		nearest=("$key" "0000000000000000FFFF0000$key" "00000000" "$every6")
+	fi
+	while read -r at uid; do
+		[[ ! $uid =~ ^[0-9]+$ || $((10#$uid)) -eq $me ]] || others=1
+	done <<< "$rows"
+	for class in "${nearest[@]}"; do
+		[[ $class != "$every6" ]] || ! _listens_for_ipv6_alone "$port" || continue
+		hit=0 own=0 other=0 odd=0
+		while read -r at uid; do
+			[[ -n $at ]] || continue
+			[[ -z $class || $at == "$class" ]] || continue
+			hit=1
+			if [[ ! $uid =~ ^[0-9]+$ ]]; then
+				odd=1
+			elif [[ $((10#$uid)) -eq $me ]]; then
+				own=1
+			else
+				other=1
+			fi
+		done <<< "$rows"
+		[[ $hit -eq 1 ]] || continue
+		if [[ -z $class && $own -eq 1 ]]; then
+			LISTENER_OWNER=own
+		elif [[ $other -eq 1 ]]; then
+			LISTENER_OWNER=foreign
+		elif [[ $odd -eq 0 ]]; then
+			LISTENER_OWNER=own
+		fi
+		break
+	done
+	[[ $hit -eq 1 || $unreadable -eq 1 ]] || LISTENER_OWNER=none
+	[[ $LISTENER_OWNER == "foreign" ]] || LISTENER_ELSEWHERE="$others"
+}
+
+# True where ss shows the listener on every IPv6 address of a port as one for IPv6 alone, which
+# takes no IPv4 connection: ss writes that one as [::], and one that takes both as *. False where
+# ss cannot be read or shows neither, so that such a listener then counts as one that takes both.
+# $1 = port
+_listens_for_ipv6_alone() {
+	local out local_address alone=1
+	out="$(ss -Hltn 2> /dev/null)" || return 1
+	while read -r _ _ _ local_address _; do
+		case "$local_address" in
+			"*:$1") return 1 ;;
+			"[::]:$1") alone=0 ;;
+		esac
+	done <<< "$out"
+	return "$alone"
+}
+
+# Print the IPv4 address at which Seerr is asked (_seerr_url), written the way ss writes one, and
+# nothing where it is asked at a name, an IPv6 address or an address that stands for every address:
+# every listener on its port then counts. Needs _detect.
+_seerr_asked_ipv4() {
+	local asked="${DET_HOST:-127.0.0.1}"
+	local ipv4='^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$'
+	[[ $asked =~ $ipv4 && $asked != "0.0.0.0" ]] || return 0
+	printf '%s\n' "$asked"
+}
+
+# True when a program of another account holds Seerr's port where a request to Seerr arrives: so
+# what answers on that port is not Seerr. While Seerr is down, as during a build, another account of
+# the host can listen on its port. Whose the listener is, the kernel's lists of sockets say
+# (_listener_owner), and only a row that names another account makes this true: where they do not
+# say, it is false, and Seerr is asked as it was before this was looked at. A listener of another
+# account that a request to Seerr does not reach takes nothing from Seerr and does not count: one
+# at another address, one for IPv6 alone, one beside a listener of this account. It is left in
+# LISTENER_ELSEWHERE for the row to name. Prints nothing. Needs _detect.
 _seerr_port_is_anothers() {
-	local listeners
-	listeners="$(_media_seerr_listeners)" || return 1
-	grep -qx 'listener *' <<< "$listeners" && ! grep -q '^listener .*[^ ]' <<< "$listeners"
+	_listener_owner "$DET_PORT" "$(_seerr_asked_ipv4)"
+	[[ $LISTENER_OWNER == "foreign" ]]
 }
 
 # Any HTTP answer counts: it proves that Seerr is listening. Not that of another account's program
 # on Seerr's port (_seerr_port_is_anothers): it is asked nothing, and the row says whose the port is
-# and which action moves Seerr off it.
+# and which action moves Seerr off it. That is said of a program which takes the connections to the
+# address Seerr is asked at, so that Seerr cannot listen there. Where Seerr is asked at no one IPv4
+# address, which listener a request reaches is not known, and the row says only that. A listener of
+# another account at another address is a note behind what the row says, and no problem.
 _chk_answers() {
-	local url state=problem detail why="Seerr is not reachable, so nobody can use it."
+	local url state=problem detail why="Seerr is not reachable, so nobody can use it." note=""
 	# shellcheck disable=SC2088 # text for the user, not a path to expand
 	local fix='wait a minute, then read ~/.logs/seerr-runtime.log'
 	url="$(_seerr_url)/api/v1/status"
@@ -6268,11 +6549,19 @@ _chk_answers() {
 	elif _seerr_port_is_anothers; then
 		detail="port $DET_PORT is held by a program of another account"
 		why="Another account's program answers where Seerr is expected, so Seerr cannot listen there and nobody reaches it."
+		if [[ -z "$(_seerr_asked_ipv4)" ]]; then
+			detail="a program of another account listens on port $DET_PORT, and none of this account"
+			why="What answers on Seerr's port is not known to be Seerr, so it was asked nothing."
+		fi
 		fix="$(_chk_fix_update ", which moves Seerr to a port that is free")"
-	elif curl -s -o /dev/null --noproxy '*' --max-time 5 "$url" 2> /dev/null; then
-		state=pass detail="$url" why=""
 	else
-		detail="no answer at $url"
+		[[ $LISTENER_ELSEWHERE -ne 1 ]] \
+			|| note=" (a program of another account listens on port $DET_PORT at another address)"
+		if curl -s -o /dev/null --noproxy '*' --max-time 5 "$url" 2> /dev/null; then
+			state=pass detail="$url$note" why=""
+		else
+			detail="no answer at $url$note"
+		fi
 	fi
 	_chk_add answers seerr "$state" 1 "$detail" "$why" "$fix"
 }
@@ -6393,14 +6682,22 @@ _chk_sqlite() {
 }
 
 # Say who listens on a port. PORT_HOLDER_STATE is free, ours (this script's proxy), other, hidden
-# (another account's process, which ss does not show) or unknown. With listeners on several addresses
-# other comes before ours, and ours before hidden. PORT_HOLDER_NAME is the name ss
-# printed, empty when none. The proxy is known by its process id: ss prints the main thread's name,
-# which differs between Node versions.  $1 = port
+# (a program of another account), elsewhere, unnamed or unknown (the listening ports could not be
+# read). With listeners on several addresses other comes before ours, and ours before the rest.
+# PORT_HOLDER_NAME is the name ss printed, empty when none. The proxy is known by its process id:
+# ss prints the main thread's name, which differs between Node versions. A listener that ss names
+# no process for is another account's only where the kernel's lists of sockets name another account
+# for it (_listener_owner, whose LISTENER_OWNER is left for the caller). It holds the port (hidden)
+# where a connection to 127.0.0.1 reaches it, which is where the proxy is expected: the host's route
+# for Ombi leads there. One of another account that such a connection does not reach is elsewhere:
+# the port is not free, and nothing is taken from the proxy. Any other is unnamed: a listener is
+# there, so the port is not free, and it is this account's without a name, or nothing says whose it
+# is. PORT_HOLDER_ELSEWHERE is 1 where, whatever the state, a listener of another account is on the
+# port at an address that a connection to 127.0.0.1 does not reach.  $1 = port
 _port_holder() {
 	local out line local_address rest name pid main="" active="" ours="" other="" hidden=0 listed
 	local entry='\("([^"]*)",pid=([0-9]+)(.*)$'
-	PORT_HOLDER_STATE=unknown PORT_HOLDER_NAME=""
+	PORT_HOLDER_STATE=unknown PORT_HOLDER_NAME="" PORT_HOLDER_ELSEWHERE=0
 	[[ $1 =~ ^[0-9]+$ ]] || return 0
 	out="$(ss -Hltnp 2> /dev/null)" || return 0
 
@@ -6425,14 +6722,20 @@ _port_holder() {
 		[[ $listed -eq 1 ]] || hidden=1
 	done <<< "$out"
 
+	[[ $hidden -eq 0 ]] || _listener_owner "$1" 127.0.0.1
+	[[ $hidden -eq 0 ]] || PORT_HOLDER_ELSEWHERE="$LISTENER_ELSEWHERE"
 	if [[ -n $other ]]; then
 		PORT_HOLDER_STATE=other PORT_HOLDER_NAME="$other"
 	elif [[ -n $ours ]]; then
 		PORT_HOLDER_STATE=ours PORT_HOLDER_NAME="$ours"
-	elif [[ $hidden -eq 1 ]]; then
-		PORT_HOLDER_STATE=hidden
-	else
+	elif [[ $hidden -eq 0 ]]; then
 		PORT_HOLDER_STATE=free
+	elif [[ $LISTENER_OWNER == "foreign" ]]; then
+		PORT_HOLDER_STATE=hidden
+	elif [[ $LISTENER_OWNER == "none" && $LISTENER_ELSEWHERE -eq 1 ]]; then
+		PORT_HOLDER_STATE=elsewhere
+	else
+		PORT_HOLDER_STATE=unnamed
 	fi
 }
 
@@ -6615,23 +6918,33 @@ _chk_proxy_config() {
 }
 
 _chk_port_owner() {
-	local port state=pass detail why="" fix
+	local port state=pass detail why="" fix note=""
 	fix="$(_chk_fix_proxy)"
 	port="$(_detect_ombi_port)"
 	_port_holder "$port"
+	[[ $PORT_HOLDER_ELSEWHERE -ne 1 ]] \
+		|| note=" (a program of another account listens on that port at another address)"
 	case "$PORT_HOLDER_STATE" in
-		ours) detail="port $port is held by this script's proxy" ;;
+		ours) detail="port $port is held by this script's proxy$note" ;;
 		free) detail="nothing is listening on port $port" ;;
+		elsewhere) detail="nothing is listening on port $port at 127.0.0.1$note" ;;
 		other)
 			state=problem detail="port $port is held by $PORT_HOLDER_NAME"
 			why="The proxy cannot listen while another program holds the port."
 			;;
 		hidden)
 			# No proxy of this account is on that port, or it would count before this
-			# (_port_holder): the web server's requests for Seerr go to that program
+			# (_port_holder): the web server's requests for Seerr that arrive at 127.0.0.1 go
+			# to that program
 			state=problem detail="port $port is held by a program of another account"
-			why="Another account's program answers where the proxy is expected: what the web server sends to $OMBI_BASE_PATH goes to that program, not to Seerr."
+			why="Another account's program takes the connections to 127.0.0.1:$port, where the proxy is expected: what the web server sends to $OMBI_BASE_PATH there goes to that program, not to Seerr."
 			fix+=" once that port is free. If it stays held: $OMBI_ROUTE_REMAKE"
+			;;
+		unnamed)
+			# Not known to be another account's, so nothing is said of where the requests go
+			state=unknown detail="a program listens on port $port, and whose it is could not be read"
+			[[ $LISTENER_OWNER != "own" ]] \
+				|| detail="a program of this account listens on port $port, and which one could not be read"
 			;;
 		*)
 			state=unknown detail="could not read the listening ports"
@@ -6689,13 +7002,14 @@ _chk_proxy_subnet() {
 
 # Print which of the proxy's own answers a text is, and nothing for any other text: changing (a
 # change of Seerr is in progress), foreign (another account's program is on Seerr's port) or down
-# (Seerr gave the proxy no answer). The words are those proxy.mjs sends with its 502 and 503
-# (BEING_CHANGED, NOT_SEERR and the answers to an error of the request to Seerr).  $1 = the text
+# (Seerr gave the proxy no answer, also where a program that is not listed took the connection).
+# The words are those proxy.mjs sends with its 502 and 503 (BEING_CHANGED, NOT_SEERR, NOT_LISTED
+# and the answers to an error of the request to Seerr).  $1 = the text
 _proxy_own_answer() {
 	case "$1" in
 		"Seerr is being installed or updated."*) printf 'changing\n' ;;
 		"Seerr is not running: the program that answers on "*) printf 'foreign\n' ;;
-		"Seerr is not answering on "* | "Proxy error: "* | "Upstream response error: "*) printf 'down\n' ;;
+		"Seerr was not reached: "* | "Seerr is not answering on "* | "Proxy error: "* | "Upstream response error: "*) printf 'down\n' ;;
 	esac
 }
 
@@ -7038,6 +7352,11 @@ _print_ready() {
 # and connects to Seerr there. Only for another address does the unit name one: the proxy then
 # connects to Seerr at it and listens on it as well. It has to be one address: anything else, the
 # address that stands for every interface among it, is refused before a file is written.
+# The unit names the files that say a change is in progress (CHANGE_FILES): the marker of a change,
+# the flag of a build that is not finished, and the record of what was stopped for the backup, which
+# is there from before Seerr is stopped until the marker is written. No run that ends leaves that
+# record. One that was killed does, until the next action starts Seerr again and removes it: the
+# proxy's page says for that time what to run.
 _proxy_write() {
 	local proxy_port="$1" target_port="$2" node_bin="$3" host="${4:-127.0.0.1}" addresses=""
 	if [[ ! $proxy_port =~ ^[0-9]+$ || ! $target_port =~ ^[0-9]+$ || -z $node_bin ]]; then
@@ -7067,7 +7386,7 @@ ${addresses}Type=exec
 Restart=on-failure
 RestartSec=5
 UMask=0077
-Environment=CHANGE_FILES=${MARKER_FILE}:${BUILD_FLAG}
+Environment=CHANGE_FILES=${MARKER_FILE}:${BUILD_FLAG}:${STOPPED_FILE}
 ExecStart=${node_bin} ${SEERR_DIR}/proxy.mjs
 StandardOutput=append:${LOG_DIR}/seerr-proxy.log
 StandardError=append:${LOG_DIR}/seerr-proxy.log
@@ -11013,12 +11332,10 @@ _media_seerr_listens() {
 # list cannot be read. Needs _detect.
 _media_seerr_listeners() {
 	local out local_address address asked rest
-	local ipv4='^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$'
 	[[ $DET_PORT =~ ^[0-9]+$ ]] || return 1
 	out="$(ss -Hltnp 2> /dev/null)" || return 1
 	# Empty for "every listener counts"
-	asked="${DET_HOST:-127.0.0.1}"
-	[[ $asked =~ $ipv4 && $asked != "0.0.0.0" ]] || asked=""
+	asked="$(_seerr_asked_ipv4)"
 
 	while read -r _ _ _ local_address _ rest; do
 		[[ ${local_address##*:} == "$DET_PORT" ]] || continue

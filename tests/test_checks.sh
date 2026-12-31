@@ -663,7 +663,7 @@ test_chk_answers_names_a_port_that_another_account_holds() {
     t_eq 'run "Reinstall / Update", which moves Seerr to a port that is free' "${CHK_FIX[0]}"
     t_eq 1 "${CHK_CRITICAL[0]}"; t_not_called '^curl '
     # On every address, where a request to Seerr arrives as well
-    rm "$HOME/.fake/listen"; fake_listen 12345 - 1 '*'
+    fake_listen_none; fake_listen 12345 - 1 '*'
     _t_check answers problem; t_contains "${CHK_DETAIL[0]}" "another account"
 }
 # A listener of another account that takes nothing from Seerr is no problem: one at another address,
@@ -673,9 +673,49 @@ test_chk_answers_goes_by_what_a_request_to_seerr_reaches() {
     fake_http /api/v1/status 200 '{"version":"3.5.2"}'
     fake_listen 12345 - 1 10.0.0.6
     _t_check answers pass
-    fake_listen 12345 - 1 '[::]'
-    _t_check answers pass; t_eq "http://10.0.0.5:12345/api/v1/status" "${CHK_DETAIL[0]}"
+    # Seerr's own listener is in the kernel's lists as well, and is the nearest one there
+    fake_listen 12345 node 4242 10.0.0.5; fake_listen 12345 - 1 '[::]'
+    _t_check answers pass
     t_called '^curl .*http://10.0.0.5:12345/api/v1/status'
+}
+# Such a listener is named, as a note and not as a problem: it listens on Seerr's port at another
+# address. That is one on another address, and one on every IPv6 address that takes no IPv4
+# connection, which ss writes as [::]. Seerr can listen beside it, so the row does not say that it
+# cannot, and Seerr is asked.
+test_chk_answers_notes_a_listener_of_another_account_at_another_address() {
+    local address note=" (a program of another account listens on port 12345 at another address)"
+    _t_start
+    fake_unit seerr.service inactive enabled
+    for address in '[::]' 10.0.0.6 '[::1]'; do
+        fake_listen_none; fake_listen 12345 - 1 "$address"; : > "$HOME/.fake/calls"
+        _t_check answers problem
+        t_eq "no answer at http://10.0.0.5:12345/api/v1/status$note" "${CHK_DETAIL[0]}" "$address"
+        t_eq "Seerr is not reachable, so nobody can use it." "${CHK_WHY[0]}"
+        t_eq 'wait a minute, then read ~/.logs/seerr-runtime.log' "${CHK_FIX[0]}"
+        t_called '^curl .*http://10.0.0.5:12345/api/v1/status'
+    done
+    # A Seerr that answers is a pass, with the note
+    fake_unit seerr.service active enabled 4242 0; fake_http /api/v1/status 200 '{"version":"3.5.2"}'
+    _t_check answers pass; t_eq "http://10.0.0.5:12345/api/v1/status$note" "${CHK_DETAIL[0]}"
+    # One on every address that takes IPv4 connections holds the port: no note, the problem
+    fake_listen_none; fake_listen 12345 - 1 '*'
+    _t_check answers problem; t_eq "port 12345 is held by a program of another account" "${CHK_DETAIL[0]}"
+    # No listener of another account: no note
+    fake_listen_none
+    _t_check answers pass; t_eq "http://10.0.0.5:12345/api/v1/status" "${CHK_DETAIL[0]}"
+}
+# Where Seerr is not asked at one IPv4 address, every listener on its port counts, and which of
+# them a request reaches is not known: the row then says what is known
+test_chk_answers_says_what_is_known_where_seerr_is_asked_at_no_one_address() {
+    _t_start
+    fake_unit seerr.service inactive enabled; fake_http /api/v1/status 200 '{"version":"3.5.2"}'
+    # shellcheck disable=SC2034 # read by the checks
+    DET_HOST=0.0.0.0
+    fake_listen 12345 - 1 10.0.0.6
+    _t_check answers problem; t_not_called '^curl '
+    t_eq "a program of another account listens on port 12345, and none of this account" "${CHK_DETAIL[0]}"
+    t_eq "What answers on Seerr's port is not known to be Seerr, so it was asked nothing." "${CHK_WHY[0]}"
+    t_eq 'run "Reinstall / Update", which moves Seerr to a port that is free' "${CHK_FIX[0]}"
 }
 # Where the listeners cannot be read, nothing says whose the port is, and Seerr is asked as before
 test_chk_answers_asks_as_before_where_the_listeners_cannot_be_read() {
@@ -683,7 +723,29 @@ test_chk_answers_asks_as_before_where_the_listeners_cannot_be_read() {
     fake_http /api/v1/status 200 '{"version":"3.5.2"}'
     # shellcheck disable=SC2329 # called by seerr.sh
     ss() { return 1; }
+    fake_socket_lists_unreadable
     _t_check answers pass
+}
+# Whose the port is, the kernel's lists of sockets say, by the account they name. That ss names no
+# process for a listener says nothing: a host whose ss named none for this account's own listeners
+# would otherwise have a healthy Seerr read as another account's, and every build undone.
+test_chk_answers_goes_by_the_account_of_the_listener_and_not_by_what_ss_names() {
+    _t_start
+    fake_http /api/v1/status 200 '{"version":"3.5.2"}'
+    # This account's by the lists, and no process named by ss
+    fake_listen 12345 - 1 10.0.0.5 "$(id -u)"
+    _t_check answers pass; t_eq "http://10.0.0.5:12345/api/v1/status" "${CHK_DETAIL[0]}"
+    t_called '^curl .*http://10.0.0.5:12345/api/v1/status'
+    # Lists that cannot be read: could not tell, which is no "another account's"
+    fake_socket_lists_unreadable
+    _t_check answers pass
+    # Lists that do not hold the listener ss shows
+    fake_listen_none; fake_listen 12345 - 1 10.0.0.5 unlisted
+    _t_check answers pass
+    # Another account's by the lists, though ss names a process for it
+    fake_listen_none; fake_listen 12345 node 4242 10.0.0.5 "$T_OTHER_UID"; : > "$HOME/.fake/calls"
+    _t_check answers problem; t_eq "port 12345 is held by a program of another account" "${CHK_DETAIL[0]}"
+    t_not_called '^curl '
 }
 
 test_chk_answers_without_a_port() {
@@ -829,7 +891,7 @@ test_chk_initialized_names_another_program_on_the_port_whatever_the_service_of_s
         _t_setup_was_not_asked "could not tell: the program on port 12345 is not known to be this account's seerr service"
     done
     # Nor is a service that runs without listening called stopped or starting
-    rm "$HOME/.fake/listen"; fake_unit seerr.service active enabled 4242 0
+    fake_listen_none; fake_unit seerr.service active enabled 4242 0
     : > "$HOME/.fake/calls"
     _t_setup_was_not_asked "could not tell: the program on port 12345 is not known to be this account's seerr service"
 }
@@ -1192,7 +1254,7 @@ test_proxy_is_recognised_by_its_process() {
     local name
     _t_proxy
     for name in MainThread node-MainThread; do
-        rm -f "$HOME/.fake/listen"
+        fake_listen_none
         fake_listen 5054 "$name" 4343
         _t_check ombi_stopped pass
         _t_check port_owner pass
@@ -1216,7 +1278,7 @@ test_port_holder_without_a_main_pid() {
     local name
     _t_proxy
     for name in node MainThread node-MainThread; do
-        rm -f "$HOME/.fake/listen"
+        fake_listen_none
         fake_listen 5054 "$name" 999
         fake_unit seerr-proxy.service active enabled 0 0
         _port_holder 5054; t_eq ours "$PORT_HOLDER_STATE" "$name, running"
@@ -1224,7 +1286,7 @@ test_port_holder_without_a_main_pid() {
         _port_holder 5054; t_eq other "$PORT_HOLDER_STATE" "$name, stopped"
     done
     fake_unit seerr-proxy.service active enabled 0 0
-    rm "$HOME/.fake/listen"
+    fake_listen_none
     fake_listen 5054 Ombi 999
     _port_holder 5054; t_eq other "$PORT_HOLDER_STATE"
 }
@@ -1239,9 +1301,22 @@ test_port_holder_states() {
     # a listener on another address that ss shows no process of does not hide the proxy
     fake_listen 5054 -
     _port_holder 5054; t_eq "ours node" "$PORT_HOLDER_STATE $PORT_HOLDER_NAME"
-    rm "$HOME/.fake/listen"
+    fake_listen_none
     fake_listen 5054 -
     _port_holder 5054; t_eq "hidden " "$PORT_HOLDER_STATE $PORT_HOLDER_NAME"
+    _port_free 5054; t_eq 1 "$?" "held by another account"
+    # No process named by ss: another account's only where the kernel's lists name another account.
+    # One of this account, one the lists do not hold, and lists that cannot be read: a listener is
+    # there, so the port is not free, and whose it is was not told
+    fake_listen_none; fake_listen 5054 - 1 127.0.0.1 "$(id -u)"
+    _port_holder 5054; t_eq "unnamed own" "$PORT_HOLDER_STATE $PORT_HOLDER_NAME$LISTENER_OWNER"
+    _port_free 5054; t_eq 1 "$?" "held by a program of this account that ss does not name"
+    fake_listen_none; fake_listen 5054 - 1 127.0.0.1 unlisted
+    _port_holder 5054; t_eq "unnamed none" "$PORT_HOLDER_STATE $PORT_HOLDER_NAME$LISTENER_OWNER"
+    fake_listen_none; fake_listen 5054 -; fake_socket_lists_unreadable
+    _port_holder 5054; t_eq "unnamed unknown" "$PORT_HOLDER_STATE $PORT_HOLDER_NAME$LISTENER_OWNER"
+    _port_free 5054; t_eq 1 "$?" "held, and by whom could not be told"
+    fake_listen_none; fake_listen 5054 -
     fake_listen 5054 node 4343
     _port_holder 5054; t_eq "ours node" "$PORT_HOLDER_STATE $PORT_HOLDER_NAME"
     _t_check port_owner pass
@@ -1270,7 +1345,7 @@ test_chk_port_owner_hidden_and_unknown() {
     fake_listen 5054 -
     _t_check port_owner problem
     t_eq "port 5054 is held by a program of another account" "${CHK_DETAIL[0]}"
-    t_eq "Another account's program answers where the proxy is expected: what the web server sends to $OMBI_BASE_PATH goes to that program, not to Seerr." "${CHK_WHY[0]}"
+    t_eq "Another account's program takes the connections to 127.0.0.1:5054, where the proxy is expected: what the web server sends to $OMBI_BASE_PATH there goes to that program, not to Seerr." "${CHK_WHY[0]}"
     t_eq "run \"Configure Subpath Proxy\" once that port is free. If it stays held: $OMBI_ROUTE_REMAKE" "${CHK_FIX[0]}"
     t_eq 0 "${CHK_CRITICAL[0]}"
     _ombi_is_back; t_eq 1 "$?" "hidden does not say that Ombi is back"
@@ -1280,6 +1355,52 @@ test_chk_port_owner_hidden_and_unknown() {
     _t_check port_owner unknown
     t_eq "could not read the listening ports" "${CHK_DETAIL[0]}"
     t_eq 0 "${CHK_CRITICAL[0]}"
+}
+# The proxy is expected at 127.0.0.1, which is where the host's route for Ombi leads. A listener of
+# another account holds the proxy's port only where a connection to that address reaches it: on the
+# address, on every IPv4 address, or on every address with IPv4 taken as well (which ss writes as
+# *). One at another address, or for IPv6 alone, takes nothing from the proxy: it is named as a
+# note, the row is no problem, and the port is still not one to give to Seerr.
+test_chk_port_owner_notes_a_listener_of_another_account_at_another_address() {
+    local address note=" (a program of another account listens on that port at another address)"
+    _t_proxy
+    for address in 127.0.0.2 '[::1]' '[::]' 10.0.0.5; do
+        fake_listen_none; fake_listen 5054 - 1 "$address"
+        _port_holder 5054; t_eq "elsewhere " "$PORT_HOLDER_STATE $PORT_HOLDER_NAME" "$address"
+        _port_free 5054; t_eq 1 "$?" "$address"
+        _t_check port_owner pass
+        t_eq "nothing is listening on port 5054 at 127.0.0.1$note" "${CHK_DETAIL[0]}" "$address"
+        t_eq "" "${CHK_WHY[0]}"
+        # Beside the proxy
+        fake_listen 5054 node 4343
+        _t_check port_owner pass; t_eq "port 5054 is held by this script's proxy$note" "${CHK_DETAIL[0]}" "$address"
+    done
+    for address in 127.0.0.1 0.0.0.0 '*' '[::ffff:127.0.0.1]'; do
+        fake_listen_none; fake_listen 5054 - 1 "$address"
+        _port_holder 5054; t_eq "hidden" "$PORT_HOLDER_STATE" "$address"
+        _t_check port_owner problem
+        t_eq "port 5054 is held by a program of another account" "${CHK_DETAIL[0]}" "$address"
+    done
+    # No note without such a listener
+    fake_listen_none; fake_listen 5054 node 4343
+    _t_check port_owner pass; t_eq "port 5054 is held by this script's proxy" "${CHK_DETAIL[0]}"
+}
+# A listener that ss names no process for is another account's only where the kernel's lists name
+# another account for it. Where they name this account, or do not say, the row could not tell which
+# program it is: that is no problem, and no reason for the menu's notice.
+test_chk_port_owner_could_not_tell_which_program_where_only_ss_names_none() {
+    _t_proxy
+    fake_listen 5054 - 1 127.0.0.1 "$(id -u)"
+    _t_check port_owner unknown
+    t_eq "a program of this account listens on port 5054, and which one could not be read" "${CHK_DETAIL[0]}"
+    t_eq "" "${CHK_WHY[0]}"; t_eq 'run "Configure Subpath Proxy"' "${CHK_FIX[0]}"
+    _ombi_is_back; t_eq 1 "$?" "that does not say that Ombi is back"
+    fake_listen_none; fake_listen 5054 -; fake_socket_lists_unreadable
+    _t_check port_owner unknown
+    t_eq "a program listens on port 5054, and whose it is could not be read" "${CHK_DETAIL[0]}"
+    fake_listen_none; fake_listen 5054 - 1 127.0.0.1 unlisted
+    _t_check port_owner unknown
+    t_eq "a program listens on port 5054, and whose it is could not be read" "${CHK_DETAIL[0]}"
 }
 
 test_chk_trust_proxy() {

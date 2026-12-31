@@ -28,6 +28,8 @@ t_sandbox() {
     # shellcheck disable=SC2034 # read by seerr.sh in place of /proc
     SEERR_PROC_ROOT="$HOME/.fake/proc"
     mkdir -p "$HOME/.fake/units" "$HOME/.fake/http" "$SEERR_PROC_ROOT" "$TMPDIR"
+    # The kernel's lists of sockets can be read and hold no listener
+    fake_listen_none
     # The run lock holds the pid of the run and when that process started
     fake_proc_stat "$$" 1000
     trap 'rm -rf "$T_TMP"' EXIT
@@ -569,10 +571,65 @@ _t_pkill() {
     fake_ombi 0
 }
 
+# The account that the listeners of another account belong to in these tests
+T_OTHER_UID=65534
+
+# A listener, as ss shows it and as the kernel's lists of sockets hold it (/proc/net/tcp and tcp6,
+# which are files of the sandbox).
 # $1 = port  $2 = process name, - for a listener ss shows no process of  $3 = pid
 # $4 = the address it listens on, written as ss writes it (default 127.0.0.1)
+# $5 = the account the kernel's lists name as its owner, or "unlisted" for a listener that they do
+#      not hold. Without it: this account where ss shows a process, and another account
+#      (T_OTHER_UID) where it shows none, as ss names a process only to the account that owns it.
 fake_listen() {
+    local uid="${5:-}" where at
     printf '%s %s %s %s\n' "$1" "$2" "${3:-1}" "${4:-127.0.0.1}" >> "$HOME/.fake/listen"
+    if [[ -z "$uid" ]]; then
+        uid="$(command id -u)"
+        [[ "$2" != "-" ]] || uid="$T_OTHER_UID"
+    fi
+    [[ "$uid" != "unlisted" ]] || return 0
+    where="$(_t_kernel_address "${4:-127.0.0.1}")" || return 0
+    [[ -d "$SEERR_PROC_ROOT/net" ]] || return 0
+    at="${where#* }"
+    printf '%4d: %s:%04X %0*d:0000 0A 00000000:00000000 00:00000000 00000000 %5s        0 5000 1 0000000000000000 100 0 0 10 0\n' \
+        0 "$at" "$1" "${#at}" 0 "$uid" >> "$SEERR_PROC_ROOT/net/${where%% *}"
+}
+
+# No listener at all: ss shows none, and the kernel's lists can be read and hold none
+fake_listen_none() {
+    rm -f "$HOME/.fake/listen"
+    mkdir -p "$SEERR_PROC_ROOT/net"
+    printf '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n' \
+        > "$SEERR_PROC_ROOT/net/tcp"
+    printf '  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n' \
+        > "$SEERR_PROC_ROOT/net/tcp6"
+}
+
+# The kernel's lists of sockets cannot be read: what ss shows is left as it is
+fake_socket_lists_unreadable() {
+    rm -rf "$SEERR_PROC_ROOT/net"
+}
+
+# Print the list that holds a listener on an address and the address as the kernel prints it there:
+# "tcp <8 digits>" or "tcp6 <32 digits>", an IPv4 address back to front, as on x86. Status 1 for an
+# address that is not written in one of the ways the tests use.  $1 = the address as ss writes it
+_t_kernel_address() {
+    local address="${1%%\%*}" a b c d
+    address="${address//[\[\]]/}"
+    case "$address" in
+        '*' | '::') printf 'tcp6 %032d\n' 0 ;;
+        '::1') printf 'tcp6 %024d01000000\n' 0 ;;
+        ::ffff:*.*.*.*)
+            IFS=. read -r a b c d <<< "${address#::ffff:}"
+            printf 'tcp6 0000000000000000FFFF0000%02X%02X%02X%02X\n' "$d" "$c" "$b" "$a"
+            ;;
+        *.*.*.*)
+            IFS=. read -r a b c d <<< "$address"
+            printf 'tcp %02X%02X%02X%02X\n' "$d" "$c" "$b" "$a"
+            ;;
+        *) return 1 ;;
+    esac
 }
 
 _t_ss() {

@@ -544,7 +544,7 @@ test_media_seerr_state_asks_nobody_but_the_seerr_of_this_user() {
     fake_unit seerr active enabled "$SEERR_PID"
     _expect_seerr_state 0 ""
     # Another program of this account, however often it is asked for
-    rm "$HOME/.fake/listen"
+    fake_listen_none
     fake_listen 12345 node 999 10.0.0.5
     _expect_seerr_state 0 "" 3
     t_eq 2 "$(grep -c '^sleep 2$' "$HOME/.fake/calls")" "waits"
@@ -553,7 +553,7 @@ test_media_seerr_state_asks_nobody_but_the_seerr_of_this_user() {
     _expect_seerr_state 0 ""
     t_not_called '^curl '
     # Seerr alone: it is asked, and believed
-    rm "$HOME/.fake/listen"
+    fake_listen_none
     fake_listen 12345 node "$SEERR_PID" 10.0.0.5
     _expect_seerr_state 1 plex
     t_eq 1 "$(_media_requests)" "requests"
@@ -2870,7 +2870,7 @@ test_signin_not_to_a_listener_of_another_account() {
     # ss names no process for a listener that another account owns
     _signin_plex
     _seerr_answers plex 1
-    rm "$HOME/.fake/listen"
+    fake_listen_none
     fake_listen 12345 - 1 10.0.0.5
     _expect_not_sent_to_a_stranger
 }
@@ -2878,7 +2878,7 @@ test_signin_not_to_a_listener_of_another_account() {
 test_signin_with_a_password_not_to_a_listener_of_another_account() {
     _signin_jellyfin jellyfin 11104
     _seerr_answers jellyfin 2
-    rm "$HOME/.fake/listen"
+    fake_listen_none
     fake_listen 12345 - 1 10.0.0.5
     _expect_not_sent_to_a_stranger
 }
@@ -2886,7 +2886,7 @@ test_signin_with_a_password_not_to_a_listener_of_another_account() {
 test_signin_not_to_another_program_of_this_account() {
     _signin_plex
     _seerr_answers plex 1
-    rm "$HOME/.fake/listen"
+    fake_listen_none
     fake_listen 12345 node 999 10.0.0.5
     _expect_not_sent_to_a_stranger
 }
@@ -2911,7 +2911,7 @@ test_signin_not_while_another_program_shares_the_port_with_seerr() {
 test_signin_not_when_no_listener_is_shown() {
     _signin_plex
     _seerr_answers plex 1
-    rm "$HOME/.fake/listen"
+    fake_listen_none
     _expect_not_sent_to_a_stranger
 }
 
@@ -2944,11 +2944,11 @@ test_signin_not_when_the_service_has_no_process() {
 test_signin_not_to_a_process_whose_number_begins_with_that_of_seerr() {
     _signin_plex
     _seerr_answers plex 1
-    rm "$HOME/.fake/listen"
+    fake_listen_none
     fake_listen 12345 node "${SEERR_PID}0" 10.0.0.5
     _expect_not_sent_to_a_stranger
     # Nor to one whose number is the end of Seerr's
-    rm -rf "$HOME/.fake/sent" "$HOME/.fake/listen"
+    fake_listen_none; rm -rf "$HOME/.fake/sent"
     fake_http 'GET /api/v1/settings/public$' 200 '{"initialized":false,"mediaServerType":4}'
     fake_listen 12345 node "${SEERR_PID#?}" 10.0.0.5
     _expect_not_sent_to_a_stranger
@@ -2972,7 +2972,7 @@ test_signin_says_what_to_do_about_a_seerr_that_its_service_did_not_start() {
     # Seerr answers, and is not the main process of seerr.service
     _signin_plex
     _seerr_answers plex 1
-    rm "$HOME/.fake/listen"
+    fake_listen_none
     fake_listen 12345 node 999 10.0.0.5
     _expect_not_sent_to_a_stranger
     t_contains "$(_said)" "seerr.service"
@@ -2985,7 +2985,7 @@ test_signin_does_not_take_the_word_of_another_program_that_seerr_is_set_up() {
     _signin_plex
     _seerr_answers plex 1
     fake_http 'GET /api/v1/settings/public$' 200 '{"initialized":true,"mediaServerType":1}'
-    rm "$HOME/.fake/listen"
+    fake_listen_none
     fake_listen 12345 - 1 10.0.0.5
     _expect_not_sent_to_a_stranger
 }
@@ -2999,7 +2999,7 @@ test_signin_asks_who_listens_again_before_the_sign_in() {
         local rc=0
         _t_curl "$@" || rc=$?
         if [[ "${!#}" == */api/v1/settings/public ]]; then
-            rm -f "$HOME/.fake/listen"
+            fake_listen_none
             fake_listen 12345 - 1 10.0.0.5
         fi
         return "$rc"
@@ -3030,7 +3030,7 @@ test_signin_says_that_a_seerr_which_is_stopped_is_not_running() {
     _seerr_answers plex 1
     for state in inactive failed; do
         fake_unit seerr "$state" enabled
-        rm -f "$HOME/.fake/listen"
+        fake_listen_none
         : > "$HOME/.fake/calls"
         _signin
         _expect_seerr_not_running
@@ -3044,7 +3044,7 @@ test_signin_with_a_password_says_that_a_seerr_which_is_stopped_is_not_running() 
     _signin_jellyfin jellyfin 11104
     _seerr_answers jellyfin 2
     fake_unit seerr inactive enabled
-    rm "$HOME/.fake/listen"
+    fake_listen_none
     : > "$HOME/.fake/calls"
     _signin
     _expect_seerr_not_running
@@ -3058,7 +3058,7 @@ test_signin_says_so_of_a_stopped_seerr_whatever_listens_at_another_address() {
     _signin_plex
     _seerr_answers plex 1
     fake_unit seerr inactive enabled
-    rm "$HOME/.fake/listen"
+    fake_listen_none
     fake_listen 12345 - 1 127.0.0.1
     fake_listen 5054 other 999 10.0.0.5
     : > "$HOME/.fake/calls"
@@ -3075,12 +3075,12 @@ test_signin_not_to_a_stranger_on_the_port_of_a_seerr_that_is_stopped() {
     _seerr_answers plex 1
     fake_unit seerr inactive enabled
     for address in 10.0.0.5 '*' '[::]'; do
-        rm -rf "$HOME/.fake/listen" "$HOME/.fake/sent"
+        fake_listen_none; rm -rf "$HOME/.fake/sent"
         fake_listen 12345 - 1 "$address"
         _expect_not_sent_to_a_stranger
     done
     # Nor is a program of this account taken for nothing
-    rm -rf "$HOME/.fake/listen" "$HOME/.fake/sent"
+    fake_listen_none; rm -rf "$HOME/.fake/sent"
     fake_listen 12345 node 999 10.0.0.5
     _expect_not_sent_to_a_stranger
 }
@@ -3089,7 +3089,7 @@ test_signin_does_not_call_seerr_stopped_where_the_listeners_cannot_be_read() {
     _signin_plex
     _seerr_answers plex 1
     fake_unit seerr inactive enabled
-    rm "$HOME/.fake/listen"
+    fake_listen_none
     # shellcheck disable=SC2329 # called by seerr.sh
     ss() { return 1; }
     _expect_not_sent_to_a_stranger
@@ -3099,7 +3099,7 @@ test_signin_does_not_call_a_seerr_stopped_whose_service_runs() {
     # The service runs, and nothing listens yet
     _signin_plex
     _seerr_answers plex 1
-    rm "$HOME/.fake/listen"
+    fake_listen_none
     fake_unit seerr active enabled "$SEERR_PID"
     _expect_not_sent_to_a_stranger
     t_eq 1 "$(grep -c '^ss ' "$HOME/.fake/calls")" "times the listeners were read"
@@ -3114,7 +3114,7 @@ test_signin_says_that_seerr_is_not_running_when_it_stops_before_the_sign_in() {
         local rc=0
         _t_curl "$@" || rc=$?
         if [[ "${!#}" == */api/v1/settings/public ]]; then
-            rm -f "$HOME/.fake/listen"
+            fake_listen_none
             fake_unit seerr inactive enabled
         fi
         return "$rc"
@@ -3146,7 +3146,7 @@ test_signin_says_that_a_seerr_which_keeps_stopping_is_starting() {
     local pid
     _signin_plex
     _seerr_answers plex 1
-    rm "$HOME/.fake/listen"
+    fake_listen_none
     for pid in 0 "$SEERR_PID"; do
         fake_unit seerr activating enabled "$pid"
         : > "$HOME/.fake/calls"
@@ -3163,7 +3163,7 @@ test_signin_with_a_password_says_that_a_seerr_which_keeps_stopping_is_starting()
     _signin_jellyfin jellyfin 11104
     _seerr_answers jellyfin 2
     fake_unit seerr activating enabled
-    rm "$HOME/.fake/listen"
+    fake_listen_none
     : > "$HOME/.fake/calls"
     _signin
     _expect_seerr_starting
@@ -3177,7 +3177,7 @@ test_signin_points_a_seerr_that_failed_to_its_log() {
     _signin_plex
     _seerr_answers plex 1
     fake_unit seerr failed enabled
-    rm "$HOME/.fake/listen"
+    fake_listen_none
     : > "$HOME/.fake/calls"
     _signin
     _expect_seerr_not_running
@@ -3199,7 +3199,7 @@ test_signin_not_to_a_stranger_on_the_port_whatever_the_service_of_seerr_says() {
     _seerr_answers plex 1
     for state in activating failed inactive; do
         for pid in 0 "$SEERR_PID"; do
-            rm -rf "$HOME/.fake/listen" "$HOME/.fake/sent"
+            fake_listen_none; rm -rf "$HOME/.fake/sent"
             fake_unit seerr "$state" enabled "$pid"
             fake_listen 12345 - 1 10.0.0.5
             _expect_not_sent_to_a_stranger
@@ -3210,7 +3210,7 @@ test_signin_not_to_a_stranger_on_the_port_whatever_the_service_of_seerr_says() {
     done
     # Nor is a Seerr called starting where the listeners cannot be read
     fake_unit seerr activating enabled
-    rm -rf "$HOME/.fake/listen" "$HOME/.fake/sent"
+    fake_listen_none; rm -rf "$HOME/.fake/sent"
     # shellcheck disable=SC2329 # called by seerr.sh
     ss() {
         _t_record "ss $*"
@@ -3235,7 +3235,7 @@ test_media_seerr_listens_leaves_what_it_read() {
     ! _media_seerr_listens || _t_die "a stranger listens beside Seerr"
     t_eq "1|2" "$MEDIA_SEERR_LISTENERS_READ|$(wc -l <<< "$MEDIA_SEERR_LISTENERS")"
     # Nothing listens
-    rm "$HOME/.fake/listen"
+    fake_listen_none
     ! _media_seerr_listens || _t_die "nothing listens"
     t_eq "1|" "$MEDIA_SEERR_LISTENERS_READ|$MEDIA_SEERR_LISTENERS"
     : > "$HOME/.fake/calls"
@@ -3299,24 +3299,24 @@ test_media_seerr_listens_counts_only_the_address_seerr_is_asked_at() {
     # A stranger at Seerr's own address, or on every address, however ss writes that
     for address in 10.0.0.5 '10.0.0.5%eth0' '*' '0.0.0.0' '[::]' '::' '*%eth0' '0.0.0.0%eth0' '[::]%eth0' \
         '[::ffff:10.0.0.5]' '[::ffff:0.0.0.0]'; do
-        rm "$HOME/.fake/listen"
+        fake_listen_none
         fake_listen 12345 node "$SEERR_PID" 10.0.0.5
         fake_listen 12345 - 1 "$address"
         ! _seerr_is_the_listener || _t_die "a stranger at [$address] was not counted"
-        rm "$HOME/.fake/listen"
+        fake_listen_none
         fake_listen 12345 node "$SEERR_PID" 10.0.0.5
         fake_listen 12345 nc 999 "$address"
         ! _seerr_is_the_listener || _t_die "another program of this account at [$address] was not counted"
     done
     # Seerr itself, however ss writes its address
     for address in 10.0.0.5 '10.0.0.5%eth0' '*' '0.0.0.0' '[::]' '::' '[::ffff:10.0.0.5]'; do
-        rm "$HOME/.fake/listen"
+        fake_listen_none
         fake_listen 12345 node "$SEERR_PID" "$address"
         fake_listen 12345 - 1 127.0.0.1
         _seerr_is_the_listener || _t_die "Seerr at [$address] is not known as Seerr"
     done
     # Seerr at another address than the one it is asked at is no listener there
-    rm "$HOME/.fake/listen"
+    fake_listen_none
     fake_listen 12345 node "$SEERR_PID" 127.0.0.1
     ! _seerr_is_the_listener || _t_die "a Seerr that does not listen where it is asked was taken for the listener"
 }
@@ -3340,7 +3340,7 @@ test_media_seerr_listens_counts_every_address_where_the_one_asked_is_not_one_add
     for host in localhost 0.0.0.0 '::' '[::]' '*' 'fe80::1' '[fe80:0:0:0:0:0:0:1]' 010.0.0.5 10.0.5; do
         # shellcheck disable=SC2034 # read by seerr.sh
         DET_HOST="$host"
-        rm "$HOME/.fake/listen"
+        fake_listen_none
         fake_listen 12345 node "$SEERR_PID" '*'
         _seerr_is_the_listener || _t_die "Seerr alone is not known as Seerr when it is asked at [$host]"
         fake_listen 12345 - 1 10.9.9.9
@@ -3363,7 +3363,7 @@ test_signin_not_while_a_stranger_listens_on_every_address() {
     _signin_plex
     _seerr_answers plex 1
     for address in '*' '0.0.0.0' '[::]'; do
-        rm -rf "$HOME/.fake/listen" "$HOME/.fake/sent"
+        fake_listen_none; rm -rf "$HOME/.fake/sent"
         fake_listen 12345 node "$SEERR_PID" 10.0.0.5
         fake_listen 12345 - 1 "$address"
         _expect_not_sent_to_a_stranger
@@ -3669,7 +3669,7 @@ _listener_changes_at_the_sign_in() {
         local rc=0
         _t_curl "$@" || rc=$?
         if [[ "${!#}" == *"$T_SIGNIN_PATH" ]]; then
-            rm -f "$HOME/.fake/listen"
+            fake_listen_none
             fake_listen "${T_LISTENS_THEN[@]}"
         fi
         return "$rc"
@@ -3711,7 +3711,7 @@ test_media_api_asks_who_listens_only_while_a_session_is_held() {
     _seerr_answers plex 1
     # shellcheck disable=SC2034 # read by seerr.sh
     MEDIA_JAR="$HOME/jar"
-    rm "$HOME/.fake/listen"
+    fake_listen_none
     fake_listen 12345 - 1 10.0.0.5
     # Without a session a request holds no secret, and is sent
     MEDIA_SESSION=0
@@ -3725,7 +3725,7 @@ test_media_api_asks_who_listens_only_while_a_session_is_held() {
     t_not_called '/api/v1/settings/initialize'
     t_called '^ss -Hltnp$'
     # Seerr is back: the same request is sent
-    rm "$HOME/.fake/listen"
+    fake_listen_none
     fake_listen 12345 node "$SEERR_PID" 10.0.0.5
     _media_api POST /settings/initialize < /dev/null
     t_eq "200" "$HTTP_CODE" "the status once Seerr listens again"
@@ -4013,12 +4013,12 @@ test_signin_keeps_a_password_that_was_not_refused() {
         _media_signin_ready || _t_die "the sign-in is no longer ready after [$reply]"
     done
     # A Seerr that could not be confirmed, and a server that does not run
-    rm -rf "$HOME/.fake/sent" "$HOME/.fake/listen"
+    fake_listen_none; rm -rf "$HOME/.fake/sent"
     fake_listen 12345 - 1 10.0.0.5
     _signin
     _expect_failed
     t_eq "pass-WORD-123|" "$MEDIA_PASSWORD|$MEDIA_PASSWORD_REFUSED" "a Seerr that could not be confirmed"
-    rm "$HOME/.fake/listen"
+    fake_listen_none
     fake_listen 12345 node "$SEERR_PID" 10.0.0.5
     fake_media jellyfin 11104 inactive enabled
     _signin

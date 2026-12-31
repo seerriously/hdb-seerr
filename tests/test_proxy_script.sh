@@ -55,6 +55,10 @@ const server = http.createServer((req, res) => {
     res.end();
     return;
   }
+  if (req.url === '/late') {
+    setTimeout(() => res.end('late'), 3000);
+    return;
+  }
   const headers = { 'content-type': types[req.url] || 'text/plain' };
   if (cookies[req.url]) headers['set-cookie'] = cookies[req.url];
   res.writeHead(cookies[req.url] || req.url === '/plain' ? 200 : 404, headers);
@@ -96,6 +100,32 @@ http.get({ hostname, port, path, agent: false }, (res) => {
   res.on('data', (c) => { body += c; });
   res.on('end', () => { console.log(`body: ${body}`); process.exit(0); });
 }).on('error', (err) => { console.error(String(err)); process.exit(1); });
+EOF
+    cat > "$HOME/many.mjs" << 'EOF'
+// many.mjs <port> <path> <n> <how>: n requests, and a line with how many ended in which way and the
+// milliseconds it took. how = close (one after another, each on a connection of its own), kept (one
+// after another on one connection that is kept), burst (all at once) or leave (one after another,
+// and the client gives each up after 5 ms)
+import http from 'node:http';
+
+const [port, path, n, how] = process.argv.slice(2);
+setTimeout(() => { console.error('not done in 30 seconds'); process.exit(3); }, 30000);
+const agent = how === 'kept' ? new http.Agent({ keepAlive: true, maxSockets: 1 }) : false;
+const ends = {};
+const one = () => new Promise((done) => {
+  const count = (end) => { ends[end] = (ends[end] || 0) + 1; done(); };
+  const req = http.get({ hostname: '127.0.0.1', port, path, agent }, (res) => {
+    res.resume();
+    res.on('end', () => count(res.statusCode));
+  });
+  req.on('error', () => count('left'));
+  if (how === 'leave') setTimeout(() => req.destroy(), 5);
+});
+const began = Date.now();
+if (how === 'burst') await Promise.all(Array.from({ length: Number(n) }, one));
+else for (let i = 0; i < Number(n); i++) await one();
+console.log(`${Object.entries(ends).map(([end, times]) => `${end}x${times}`).join(' ')} ms: ${Date.now() - began}`);
+process.exit(0);
 EOF
     t_background "$HOME/upstream.log" "$S_NODE" "$HOME/upstream.mjs" "$HOME/upstream.port" "$upstream_host"
     for ((i = 0; i < 200; i++)); do
@@ -362,10 +392,10 @@ test_proxy_ends_cleanly_when_it_is_stopped() {
 }
 # --- Who listens where Seerr is expected ---------------------------------------
 # While Seerr is down another account of the host can listen on its port. The proxy reads the
-# kernel's list of sockets before it forwards, and sends nothing to a listener that is not its own
-# account's. The tests give it a list of their own in place of /proc/net/tcp and /proc/net/tcp6
-# (SOCKET_TABLE, SOCKET_TABLE6), written as the kernel writes it on a little-endian machine, which
-# is what these tests run on: 127.0.0.1 is 0100007F there.
+# kernel's list of sockets, and sends nothing to a listener that is not its own account's. The
+# tests give it a list of their own in place of /proc/net/tcp and /proc/net/tcp6 (SOCKET_TABLE,
+# SOCKET_TABLE6), written as the kernel writes it on a little-endian machine, which is what these
+# tests run on: 127.0.0.1 is 0100007F there.
 
 S_ANY6=00000000000000000000000000000000
 
@@ -392,7 +422,8 @@ s_table() {
 }
 
 # Start the upstream and the proxy, the proxy with lists of sockets that a test writes. Until it
-# does, they hold no listener at all.  $@ = as for s_proxy_up
+# does, they hold what is so: the upstream, as a listener of this account at its address.
+# $@ = as for s_proxy_up
 s_proxy_up_with_tables() {
     S_OWN_UID="$(id -u)"
     S_OTHER_UID="$((S_OWN_UID + 1))"
@@ -402,6 +433,90 @@ s_proxy_up_with_tables() {
     (($# == 0)) || shift
     s_proxy_up "$address" SOCKET_TABLE="$HOME/tcp" SOCKET_TABLE6="$HOME/tcp6" "$@"
     s_table "$HOME/tcp"; s_table "$HOME/tcp6"
+    case "$address" in
+        ::) s_table "$HOME/tcp6" "$S_ANY6:$S_OWN_UID" ;;
+        127.0.0.*) s_table "$HOME/tcp" "0${address##*.}00007F:$S_OWN_UID" ;;
+        *) _t_die "no row is known for an upstream at [$address]" ;;
+    esac
+}
+
+# As s_proxy_up_with_tables, with a proxy whose reads of the lists a test can follow and steer:
+#   - a read of the two lists is a line "read" in $HOME/table.reads when it begins with the first
+#     list, and a line "done" when it is through with the second;
+#   - with a number in $HOME/tables.slow, a read of the first list takes that many milliseconds
+#     longer;
+#   - a file <list>.next takes the place of the list as soon as the list was read, so the read
+#     after that one finds it;
+#   - while $HOME/tables.live is there, a read gives the kernel's own list as it is at that moment,
+#     with the owners which that file names for the sockets on the upstream's port: "listener <uid>"
+#     for what listens there, "end <uid>" for the other end of a connection made to it. With "gone"
+#     in place of the uid, those rows are left out.
+# $@ = as for s_proxy_up
+s_proxy_up_with_steered_tables() {
+    rm -f "$HOME/table.reads" "$HOME/tables.live" "$HOME/tables.slow" "$HOME/tcp.next" "$HOME/tcp6.next"
+    cat > "$HOME/tables.mjs" << 'EOF'
+import fs from 'node:fs';
+
+const plain = fs.readFileSync.bind(fs);
+const beside = (name) => new URL(`./${name}`, import.meta.url);
+const kernels = { [process.env.SOCKET_TABLE]: '/proc/net/tcp', [process.env.SOCKET_TABLE6]: '/proc/net/tcp6' };
+const port = Number(process.env.TARGET_PORT).toString(16).toUpperCase().padStart(4, '0');
+
+const live = (file) => {
+  const owners = Object.fromEntries(
+    plain(beside('tables.live'), 'utf8').split('\n').filter(Boolean).map((line) => line.split(' ')));
+  return plain(file, 'latin1').split('\n').map((line) => {
+    const fields = line.trim().split(/\s+/);
+    if (fields.length < 8 || !fields[1].endsWith(`:${port}`)) return line;
+    const uid = fields[3] === '0A' ? owners.listener : owners.end;
+    if (uid === 'gone') return null;
+    if (uid !== undefined) fields[7] = uid;
+    return fields.join(' ');
+  }).filter((line) => line !== null).join('\n');
+};
+
+const first = (file) => file === process.env.SOCKET_TABLE;
+const read = (file, ...rest) => {
+  if (first(file)) fs.appendFileSync(beside('table.reads'), 'read\n');
+  try {
+    const text = fs.existsSync(beside('tables.live')) ? live(kernels[file]) : plain(file, ...rest);
+    if (fs.existsSync(`${file}.next`)) fs.renameSync(`${file}.next`, file);
+    return text;
+  } finally {
+    if (!first(file)) fs.appendFileSync(beside('table.reads'), 'done\n');
+  }
+};
+
+// The proxy may read with either of the two
+const plainSync = fs.readFileSync.bind(fs);
+fs.readFileSync = (file, ...rest) => (file in kernels ? read(file, ...rest) : plainSync(file, ...rest));
+const plainLater = fs.promises.readFile.bind(fs.promises);
+fs.promises.readFile = async (file, ...rest) => {
+  if (!(file in kernels)) return plainLater(file, ...rest);
+  if (first(file) && fs.existsSync(beside('tables.slow'))) {
+    await new Promise((go) => setTimeout(go, Number(plain(beside('tables.slow'), 'utf8'))));
+  }
+  return read(file, ...rest);
+};
+EOF
+    local address="${1:-127.0.0.1}"
+    (($# == 0)) || shift
+    s_proxy_up_with_tables "$address" NODE_OPTIONS="--import=$HOME/tables.mjs" "$@"
+}
+
+# Print how often the proxy has read the lists since it was started with s_proxy_up_with_steered_tables
+s_reads() {
+    grep -c '^read$' "$HOME/table.reads" 2> /dev/null
+}
+
+# Make many requests of the proxy. Sets S_MANY to how they ended, as many.mjs prints it, and
+# S_SECONDS to the whole seconds they took.  $1 = the path below the base path  $2 = how many
+# $3 = how
+s_many() {
+    local out
+    out="$("$S_NODE" "$HOME/many.mjs" "$S_PORT" "$S_BASE$1" "$2" "$3")" || _t_die "the requests for $1 were not all made: $out"
+    S_SECONDS=$((${out##* ms: } / 1000))
+    S_MANY="${out% ms: *}"
 }
 
 # Print what the proxy answers to a request for another protocol  $1 = the path below the base path
@@ -454,10 +569,10 @@ test_proxy_sends_nothing_to_a_listener_of_another_account_on_every_address() {
     s_expect_nothing_sent "$(s_get /plain)"
     # Through IPv6, where a listener on every address takes IPv4 connections as well
     s_proxy_up_with_tables
-    s_table "$HOME/tcp6" "$S_ANY6:$S_OTHER_UID"
+    s_table "$HOME/tcp"; s_table "$HOME/tcp6" "$S_ANY6:$S_OTHER_UID"
     s_expect_nothing_sent "$(s_get /plain)"
     s_proxy_up_with_tables
-    s_table "$HOME/tcp6" "0000000000000000FFFF00000100007F:$S_OTHER_UID"
+    s_table "$HOME/tcp"; s_table "$HOME/tcp6" "0000000000000000FFFF00000100007F:$S_OTHER_UID"
     s_expect_nothing_sent "$(s_get /plain)"
 }
 
@@ -473,6 +588,20 @@ test_proxy_goes_by_the_listener_that_a_connection_reaches() {
     s_table "$HOME/tcp" "00000000:$S_OWN_UID"
     t_contains "$(s_get /plain)" "body: upstream saw /plain"
     t_eq 1 "$(wc -l < "$HOME/proxy.log")" "$(cat "$HOME/proxy.log")"
+}
+
+# A listener on the address through IPv6 (::ffff:<address>) takes the connection before one on every
+# IPv4 address and before one on every address, so it is the one that decides
+test_proxy_goes_by_a_listener_on_the_address_through_ipv6_before_one_on_every_address() {
+    s_proxy_written || { echo "$S_NO_NODE"; return 0; }
+    local mapped=0000000000000000FFFF00000100007F
+    s_proxy_up_with_tables
+    s_table "$HOME/tcp" "00000000:$S_OTHER_UID"; s_table "$HOME/tcp6" "$mapped:$S_OWN_UID" "$S_ANY6:$S_OTHER_UID"
+    t_contains "$(s_get /plain)" "body: upstream saw /plain"
+    t_eq 1 "$(wc -l < "$HOME/proxy.log")" "$(cat "$HOME/proxy.log")"
+    s_proxy_up_with_tables
+    s_table "$HOME/tcp" "00000000:$S_OWN_UID"; s_table "$HOME/tcp6" "$mapped:$S_OTHER_UID" "$S_ANY6:$S_OWN_UID"
+    s_expect_nothing_sent "$(s_get /plain)"
 }
 
 test_proxy_looks_for_the_listener_at_the_address_it_connects_to() {
@@ -501,6 +630,41 @@ test_proxy_forwards_as_before_where_the_listeners_cannot_be_read() {
     t_eq 1 "$(grep -c 'Could not read who listens' "$HOME/proxy.log")" "$(cat "$HOME/proxy.log")"
 }
 
+# One list cannot be read and the other can: what the other holds still counts. Without this, a
+# second list that fails to read would have the proxy forward to a listener of another account that
+# the first list names.
+test_proxy_goes_by_the_list_it_could_read_where_the_other_cannot_be_read() {
+    s_proxy_written || { echo "$S_NO_NODE"; return 0; }
+    local out
+    # The second list is a folder, which cannot be read as a file
+    s_proxy_up_with_tables
+    rm "$HOME/tcp6"; mkdir "$HOME/tcp6"
+    s_table "$HOME/tcp" "0100007F:$S_OTHER_UID"
+    out="$(s_get /plain)"; s_expect_nothing_sent "$out"
+    out="$(s_upgrade /socket)"
+    t_contains "$out" "HTTP/1.1 502"; [[ "$out" != *"hello from upstream"* ]] || _t_die "the upgrade reached the upstream"
+    t_nofile "$HOME/upstream.requests"
+    s_logged "is held by a program of another account (uid $S_OTHER_UID)"
+    [[ "$(cat "$HOME/proxy.log")" != *"Could not read who listens"* ]] || _t_die "the proxy says it could not tell: $(cat "$HOME/proxy.log")"
+    rmdir "$HOME/tcp6"
+    # The first list cannot be read, and the second names another account's listener on every address
+    s_proxy_up_with_tables
+    rm "$HOME/tcp"; s_table "$HOME/tcp6" "$S_ANY6:$S_OTHER_UID"
+    s_expect_nothing_sent "$(s_get /plain)"
+    # A listener of this account in the list that could be read: forwarded, and nothing is said, as
+    # no listener in the other list would be reached before that one
+    s_proxy_up_with_tables
+    rm "$HOME/tcp6"; mkdir "$HOME/tcp6"
+    t_contains "$(s_get /plain)" "body: upstream saw /plain"
+    t_eq 1 "$(wc -l < "$HOME/proxy.log")" "$(cat "$HOME/proxy.log")"
+    # No listener in the list that could be read: not known, so forwarded, and that is said
+    s_table "$HOME/tcp"
+    command sleep 1.2
+    t_contains "$(s_get /one)" "status: 200"
+    s_logged "Could not read who listens on 127.0.0.1:$S_UPSTREAM_PORT"
+    rmdir "$HOME/tcp6"
+}
+
 # A list that names no owner for the listener says nothing about it either
 test_proxy_forwards_as_before_where_the_list_names_no_owner() {
     s_proxy_written || { echo "$S_NO_NODE"; return 0; }
@@ -510,19 +674,211 @@ test_proxy_forwards_as_before_where_the_list_names_no_owner() {
     s_logged "Could not read who listens on 127.0.0.1:$S_UPSTREAM_PORT"
 }
 
-# No listener on the port at all, as while Seerr is down, and a host without IPv6, which has no
-# second list: forwarded as before, and nothing is said
-test_proxy_forwards_as_before_where_no_listener_is_listed() {
+# A host without IPv6 has no second list: the first one is gone by, and nothing is said
+test_proxy_needs_no_second_list_on_a_host_without_ipv6() {
     s_proxy_written || { echo "$S_NO_NODE"; return 0; }
     s_proxy_up_with_tables
     rm "$HOME/tcp6"
     t_contains "$(s_get /plain)" "body: upstream saw /plain"
+    t_contains "$(s_upgrade /socket)" "hello from upstream"
     t_eq 1 "$(wc -l < "$HOME/proxy.log")" "$(cat "$HOME/proxy.log")"
-    # What it says while nothing answers there is what it always said
+}
+
+# No listener on the port at all, and nothing answers there, as while Seerr is down: what the proxy
+# says is what it always said, and nothing is logged
+test_proxy_says_as_before_that_seerr_does_not_answer_where_nothing_listens() {
+    s_proxy_written || { echo "$S_NO_NODE"; return 0; }
     s_proxy_up_with_tables 127.0.0.1 TARGET_HOST=127.0.0.2
+    s_table "$HOME/tcp"
     local out
     out="$(s_get /plain)"
     t_contains "$out" "status: 502"; t_contains "$out" "Seerr is not answering on 127.0.0.2:$S_UPSTREAM_PORT yet."
+    t_eq 1 "$(wc -l < "$HOME/proxy.log")" "$(cat "$HOME/proxy.log")"
+}
+
+# A listener on every IPv6 address takes IPv4 connections too unless it was told not to, and the
+# list does not say which. So one of another account does not decide before a connection is made:
+# where it takes none at Seerr's address, nothing answers there, and the proxy says that, and not
+# that a program of another account answers. Where it does take one, nothing is sent on it
+# (test_proxy_sends_nothing_to_a_listener_of_another_account_on_every_address).
+test_proxy_says_that_seerr_does_not_answer_where_another_accounts_listener_takes_no_connection() {
+    s_proxy_written || { echo "$S_NO_NODE"; return 0; }
+    s_proxy_up_with_tables 127.0.0.1 TARGET_HOST=127.0.0.2
+    s_table "$HOME/tcp"; s_table "$HOME/tcp6" "$S_ANY6:$S_OTHER_UID"
+    local out
+    out="$(s_get /plain)"
+    t_contains "$out" "status: 502"; t_contains "$out" "Seerr is not answering on 127.0.0.2:$S_UPSTREAM_PORT yet."
+    [[ "$out" != *"another account"* ]] || _t_die "the proxy says that a program of another account answers: $out"
+    # Nothing is logged of a program that holds the port
+    t_eq 1 "$(wc -l < "$HOME/proxy.log")" "$(cat "$HOME/proxy.log")"
+}
+
+# --- The connection itself -----------------------------------------------------
+# What the list says before a connection is made says nothing of the program that then takes it: a
+# listener can appear in between, and one connection that another account took can be kept open
+# while Seerr starts. So the proxy reads the list again for every connection it has made, and writes
+# nothing on one that was not made to a program of its own account. In each of these tests the
+# upstream listens and would take the request: that it was sent nothing is what they are about.
+
+# A connection that was made though the list names no listener there was not made to Seerr
+test_proxy_sends_nothing_on_a_connection_that_no_listed_listener_took() {
+    s_proxy_written || { echo "$S_NO_NODE"; return 0; }
+    s_proxy_up_with_tables
+    s_table "$HOME/tcp"
+    local out
+    out="$(s_get /plain)"
+    t_contains "$out" "status: 502"; t_contains "$out" "content-type: text/plain"
+    t_contains "$out" "body: Seerr was not reached: the host lists no program that listens on 127.0.0.1:$S_UPSTREAM_PORT, yet a connection there was taken, so nothing was sent on it."
+    t_eq "down" "$(_proxy_own_answer "${out#*body: }")" "$out"
+    out="$(s_upgrade /socket)"
+    t_contains "$out" "HTTP/1.1 502"; [[ "$out" != *"hello from upstream"* ]] || _t_die "the upgrade reached the upstream"
+    t_nofile "$HOME/upstream.requests"
+    # Said once
+    s_logged "A connection to 127.0.0.1:$S_UPSTREAM_PORT was made though no listener is listed there"
+    t_eq 1 "$(grep -c 'no listener is listed' "$HOME/proxy.log")" "$(cat "$HOME/proxy.log")"
+    # Nothing of a connection that was refused is used again: with the listener listed, the next
+    # request is forwarded
+    s_table "$HOME/tcp" "0100007F:$S_OWN_UID"
+    t_contains "$(s_get /plain)" "body: upstream saw /plain"
+    t_contains "$(s_get /one)" "status: 200"
+}
+
+# A listener that another account of this machine really owns, with the kernel's own lists and
+# nothing written in their place: the proxy is told its account by the kernel, as on a host. It
+# needs a second account to run a program as without being asked for a password (sudo -n -u nobody)
+# and a python3 for that program, and is skipped without them. The listener counts what each
+# connection brought it, and ends by itself.
+S_NO_OTHER_ACCOUNT="skip: no second account to run a listener as (sudo -n -u nobody needs no password here?) or no python3"
+
+# Start a listener of the account nobody on a port that is free. Sets S_OTHER_PORT and S_OTHER_PID.
+# Status 1 where that cannot be done here.
+s_listener_of_another_account() {
+    local i
+    command sudo -n -u nobody true 2> /dev/null || return 1
+    command -v python3 > /dev/null 2>&1 || return 1
+    S_OTHER_PORT="$("$S_NODE" -e 'const s = require("node:net").createServer(); s.listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); });')"
+    [[ "$S_OTHER_PORT" =~ ^[0-9]+$ ]] || _t_die "no free port for the listener: [$S_OTHER_PORT]"
+    command sudo -n -u nobody python3 -c '
+import os, signal, socket, sys
+signal.alarm(30)
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1])))
+s.listen(16)
+print("listening %d" % os.getpid(), flush=True)
+while True:
+    c, _ = s.accept()
+    c.settimeout(1)
+    try:
+        d = c.recv(65536)
+    except Exception:
+        d = b""
+    print("a connection that brought %d bytes" % len(d), flush=True)
+    c.close()
+' "$S_OTHER_PORT" > "$HOME/other.log" 2>&1 &
+    for ((i = 0; i < 200; i++)); do
+        ! grep -q '^listening ' "$HOME/other.log" || break
+        command sleep 0.05
+    done
+    grep -q '^listening ' "$HOME/other.log" || _t_die "the listener of the other account did not start: $(cat "$HOME/other.log")"
+    S_OTHER_PID="$(grep -m1 -oP '^listening \K[0-9]+' "$HOME/other.log")"
+}
+
+# End that listener, which this account may not signal itself
+s_listener_of_another_account_ends() {
+    command sudo -n -u nobody kill "$S_OTHER_PID" 2> /dev/null
+    wait 2> /dev/null
+}
+
+test_proxy_sends_nothing_to_a_listener_that_another_account_really_owns() {
+    s_proxy_written || { echo "$S_NO_NODE"; return 0; }
+    s_listener_of_another_account || { echo "$S_NO_OTHER_ACCOUNT"; return 0; }
+    local out other i
+    other="$(command id -u nobody)"
+    # The look before a connection finds it: it is not even connected to
+    s_proxy_up 127.0.0.1 TARGET_PORT="$S_OTHER_PORT"
+    out="$(s_get /api/v1/auth/me)"
+    t_contains "$out" "status: 502"; t_contains "$out" "belongs to another account of this host"
+    s_logged "Port $S_OTHER_PORT on 127.0.0.1 is held by a program of another account (uid $other)"
+    t_eq 1 "$(wc -l < "$HOME/other.log")" "$(cat "$HOME/other.log")"
+    # A proxy that is not shown the listener makes the connection, and is told by the kernel whose
+    # its other end is: nothing is sent on it
+    s_proxy_up_with_steered_tables 127.0.0.1 TARGET_PORT="$S_OTHER_PORT"
+    echo "listener gone" > "$HOME/tables.live"
+    out="$(s_get /api/v1/auth/me)"
+    t_contains "$out" "status: 502"; t_contains "$out" "belongs to another account of this host"
+    s_logged "Port $S_OTHER_PORT on 127.0.0.1 is held by a program of another account (uid $other)"
+    for ((i = 0; i < 60; i++)); do
+        [[ "$(wc -l < "$HOME/other.log")" -lt 2 ]] || break
+        command sleep 0.05
+    done
+    t_eq "a connection that brought 0 bytes" "$(sed -n 2p "$HOME/other.log")" "$(cat "$HOME/other.log")"
+    t_eq 2 "$(wc -l < "$HOME/other.log")" "$(cat "$HOME/other.log")"
+    s_listener_of_another_account_ends
+}
+
+# The list names a listener of this account when the proxy looks before it connects, and one of
+# another account once the connection is made
+test_proxy_sends_nothing_to_a_listener_that_appeared_after_it_looked() {
+    s_proxy_written || { echo "$S_NO_NODE"; return 0; }
+    s_proxy_up_with_steered_tables
+    s_table "$HOME/tcp.next" "0100007F:$S_OTHER_UID"
+    local out
+    out="$(s_get /plain)"; s_expect_nothing_sent "$out"
+    t_eq 2 "$(s_reads)" "one look before the connection, and one at it"
+    s_logged "is held by a program of another account (uid $S_OTHER_UID)"
+    # A request for another protocol, to a proxy that has looked at nothing yet
+    s_proxy_up_with_steered_tables
+    s_table "$HOME/tcp.next" "0100007F:$S_OTHER_UID"
+    out="$(s_upgrade /socket)"
+    t_contains "$out" "HTTP/1.1 502"; [[ "$out" != *"hello from upstream"* ]] || _t_die "the upgrade reached the upstream"
+    t_eq 2 "$(s_reads)" "one look before the connection, and one at it"
+    t_nofile "$HOME/upstream.requests"
+}
+
+# The lists are the kernel's own here, read as they are at each read, so the listener in them is
+# the upstream that really listens, and the connection in them the one the proxy really made.
+test_proxy_goes_by_the_other_end_of_the_connection_it_made() {
+    s_proxy_written || { echo "$S_NO_NODE"; return 0; }
+    [[ -r /proc/net/tcp ]] || _t_die "/proc/net/tcp cannot be read"
+    local out address addresses=(127.0.0.1)
+    [[ ! -r /proc/net/tcp6 ]] || addresses+=(::)
+    # An upstream on every address through IPv6 has its connections from 127.0.0.1 in the second list
+    for address in "${addresses[@]}"; do
+        # As the kernel has it: listener and connection are this account's
+        s_proxy_up_with_steered_tables "$address"
+        : > "$HOME/tables.live"
+        t_contains "$(s_get /plain)" "body: upstream saw /plain"
+        t_contains "$(s_upgrade /socket)" "hello from upstream"
+        t_eq 1 "$(wc -l < "$HOME/proxy.log")" "$(cat "$HOME/proxy.log")"
+        # No account is named for the other end, as some kernels do until the connection is accepted:
+        # the listener decides, and it is this account's
+        s_proxy_up_with_steered_tables "$address"
+        printf 'end 0\n' > "$HOME/tables.live"
+        t_contains "$(s_get /plain)" "body: upstream saw /plain"
+        t_contains "$(s_upgrade /socket)" "hello from upstream"
+        # The listener is this account's, as when Seerr has started since, and the connection was
+        # taken by a program of another account before that
+        s_proxy_up_with_steered_tables "$address"
+        printf 'end %s\n' "$S_OTHER_UID" > "$HOME/tables.live"
+        out="$(s_get /plain)"; s_expect_nothing_sent "$out"
+        out="$(s_upgrade /socket)"
+        t_contains "$out" "HTTP/1.1 502"; [[ "$out" != *"hello from upstream"* ]] || _t_die "the upgrade reached the upstream"
+        t_nofile "$HOME/upstream.requests"
+        s_logged "is held by a program of another account (uid $S_OTHER_UID)"
+        # The other end is this account's and the list holds no listener: used, as the other end
+        # says more than the listener does
+        s_proxy_up_with_steered_tables "$address"
+        printf 'listener gone\n' > "$HOME/tables.live"
+        t_contains "$(s_get /plain)" "body: upstream saw /plain"
+        t_contains "$(s_upgrade /socket)" "hello from upstream"
+        t_eq 1 "$(wc -l < "$HOME/proxy.log")" "$(cat "$HOME/proxy.log")"
+        # Neither a listener nor the other end is listed: not known to be Seerr
+        s_proxy_up_with_steered_tables "$address"
+        printf 'listener gone\nend gone\n' > "$HOME/tables.live"
+        t_contains "$(s_get /plain)" "body: Seerr was not reached"
+        t_nofile "$HOME/upstream.requests"
+    done
 }
 
 # What it read is used for a second at the most, so a port that changed hands is seen
@@ -569,16 +925,54 @@ EOF
     t_contains "$(s_get /plain)" "body: upstream saw /plain"
 }
 
-# A connection that is refused means the listener is gone: the next request reads the list again
-# at once, and does not go by what was read before
-test_proxy_reads_the_listeners_again_after_a_refused_connection() {
+# --- How often the lists are read ----------------------------------------------
+# On a host with many connections a read of the lists takes time. A new connection to Seerr needs
+# one, and so does the look before a connection, once a second at the most. Nothing else does: not a
+# request on a connection that is kept, not a connection that failed, not a client that left. There
+# is never more than one read under way, and connections that are made during one share the next.
+
+test_proxy_reads_the_lists_once_for_a_connection_that_it_keeps() {
     s_proxy_written || { echo "$S_NO_NODE"; return 0; }
-    s_proxy_up_with_tables 127.0.0.2
+    s_proxy_up_with_steered_tables
+    s_many /plain 40 kept; t_eq "200x40" "$S_MANY"
+    # One look before the connection and one at it, and the look again once a second
+    (($(s_reads) <= 2 + S_SECONDS + 1)) || _t_die "$(s_reads) reads for 40 requests on one connection in $S_SECONDS s"
+    t_eq 40 "$(grep -c '^/plain$' "$HOME/upstream.requests")"
+}
+
+test_proxy_reads_the_lists_once_a_second_at_the_most_while_seerr_does_not_answer() {
+    s_proxy_written || { echo "$S_NO_NODE"; return 0; }
     # The upstream is at 127.0.0.2, so nothing answers at 127.0.0.1, where the proxy connects
-    s_table "$HOME/tcp" "0100007F:$S_OWN_UID"
-    t_contains "$(s_get /plain)" "Seerr is not answering on 127.0.0.1:$S_UPSTREAM_PORT yet."
-    s_table "$HOME/tcp" "0100007F:$S_OTHER_UID"
-    t_contains "$(s_get /plain)" "Seerr is not running"
+    s_proxy_up_with_steered_tables 127.0.0.2
+    s_many /plain 40 close; t_eq "502x40" "$S_MANY"
+    (($(s_reads) <= 1 + S_SECONDS + 1)) || _t_die "$(s_reads) reads for 40 refused connections in $S_SECONDS s"
+}
+
+# A client that leaves has its connection to Seerr closed, so the next request makes a new one, which
+# is judged: one read for each, and none more
+test_proxy_reads_the_lists_no_more_often_for_a_client_that_left() {
+    s_proxy_written || { echo "$S_NO_NODE"; return 0; }
+    s_proxy_up_with_steered_tables
+    s_many /late 30 leave; t_eq "leftx30" "$S_MANY"
+    (($(s_reads) <= 30 + S_SECONDS + 2)) || _t_die "$(s_reads) reads for 30 requests that the client gave up, in $S_SECONDS s"
+}
+
+# Thirty requests at once, each on a connection of its own, while a read takes 40 ms
+test_proxy_never_reads_the_lists_twice_at_a_time() {
+    s_proxy_written || { echo "$S_NO_NODE"; return 0; }
+    s_proxy_up_with_steered_tables
+    printf '40\n' > "$HOME/tables.slow"
+    s_many /plain 30 burst; t_eq "200x30" "$S_MANY"
+    t_eq 30 "$(grep -c '^/plain$' "$HOME/upstream.requests")"
+    # Each read is through before the next begins
+    t_eq "" "$(awk 'NR % 2 == 1 && $0 != "read" || NR % 2 == 0 && $0 != "done" { print NR ": " $0 }' "$HOME/table.reads")" "$(tr '\n' ' ' < "$HOME/table.reads")"
+    (($(s_reads) <= 8)) || _t_die "$(s_reads) reads for 30 connections that were made at once"
+    # A listener of another account that appears is still seen by every one of them
+    s_proxy_up_with_steered_tables
+    printf '40\n' > "$HOME/tables.slow"
+    s_table "$HOME/tcp.next" "0100007F:$S_OTHER_UID"
+    s_many /plain 30 burst; t_eq "502x30" "$S_MANY"
+    t_nofile "$HOME/upstream.requests"
 }
 
 # The kernel's own list, as it is on this machine: the upstream is listed there as a listener of
@@ -644,8 +1038,9 @@ test_the_answers_the_proxy_gives_itself_are_known_as_its_own() {
     : > "$HOME/marker"
     out="$(s_get /plain)"; t_contains "$out" "status: 503"
     t_eq "changing" "$(_proxy_own_answer "${out#*body: }")" "$out"
-    # A connection that was refused has the proxy read the listeners again at the next request
+    # The look before a connection reads the listeners again after a second
     s_table "$HOME/tcp" "0100007F:$S_OTHER_UID"
+    command sleep 1.2
     out="$(s_get /plain)"; t_contains "$out" "status: 502"
     t_eq "foreign" "$(_proxy_own_answer "${out#*body: }")" "$out"
     t_eq "" "$(_proxy_own_answer "upstream saw /plain")"
@@ -661,6 +1056,65 @@ test_proxy_forwards_as_ever_to_a_seerr_that_answers_while_a_change_is_in_progres
     : > "$HOME/marker"
     t_contains "$(s_get /plain)" "body: upstream saw /plain"
     t_contains "$(s_upgrade /plain)" "hello from upstream"
+}
+
+# A request for another protocol that the proxy refuses is answered, and then its connection is
+# closed for good. The client here keeps its own side of each connection open, as a browser's tab
+# or a program that means harm can: an answer that only ends the proxy's side would leave every one
+# of them open in the proxy for as long as the client likes.
+# $1 = the status the proxy refuses with
+s_refused_upgrades_leave_nothing_open() {
+    local i pid before
+    pid="$(command pgrep -P "${T_STARTED[-1]}")" || _t_die "the proxy is not running"
+    cat > "$HOME/hold.mjs" << 'EOF'
+// hold.mjs <port> <path> <n> <file>: n requests for another protocol at once. The first line of each
+// answer is written to the file when the other side has ended, and this side of every connection is
+// kept open for 8 seconds.
+import net from 'node:net';
+import fs from 'node:fs';
+
+const [port, path, n, file] = process.argv.slice(2);
+for (let i = 0; i < Number(n); i++) {
+  let got = '';
+  const socket = net.connect({ port: Number(port), host: '127.0.0.1', allowHalfOpen: true }, () =>
+    socket.write(`GET ${path} HTTP/1.1\r\nHost: test\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n`));
+  socket.on('data', (c) => { got += c; });
+  socket.on('end', () => fs.appendFileSync(file, `${got.split('\r\n')[0]}\n`));
+  socket.on('error', () => {});
+}
+setTimeout(() => process.exit(0), 8000);
+EOF
+    # One request first, so that whatever the proxy opens once for itself is open already
+    t_contains "$(s_upgrade /socket)" "HTTP/1.1 $1"
+    command sleep 0.3
+    before="$(command ls "/proc/$pid/fd" | wc -l)"
+    rm -f "$HOME/hold.out"
+    t_background "$HOME/hold.log" "$S_NODE" "$HOME/hold.mjs" "$S_PORT" "$S_BASE/socket" 25 "$HOME/hold.out"
+    for ((i = 0; i < 200; i++)); do
+        [[ "$(wc -l 2> /dev/null < "$HOME/hold.out")" != 25 ]] || break
+        command sleep 0.05
+    done
+    t_eq 25 "$(grep -c "^HTTP/1.1 $1 " "$HOME/hold.out")" "$(cat "$HOME/hold.out" "$HOME/hold.log" 2>&1)"
+    command sleep 0.3
+    t_eq "$before" "$(command ls "/proc/$pid/fd" | wc -l)" "what the proxy has open after 25 refused upgrades whose client holds on"
+}
+
+test_proxy_closes_the_connection_of_an_upgrade_it_refused() {
+    s_proxy_written || { echo "$S_NO_NODE"; return 0; }
+    # Another account's program is listed on Seerr's port
+    s_proxy_up_with_tables
+    s_table "$HOME/tcp" "0100007F:$S_OTHER_UID"
+    s_refused_upgrades_leave_nothing_open 502
+    t_nofile "$HOME/upstream.requests"
+    # A connection that no listed listener took
+    s_proxy_up_with_tables
+    s_table "$HOME/tcp"
+    s_refused_upgrades_leave_nothing_open 502
+    t_nofile "$HOME/upstream.requests"
+    # A change is in progress and nothing answers where the proxy connects
+    s_proxy_up 127.0.0.2 CHANGE_FILES="$HOME/marker"
+    : > "$HOME/marker"
+    s_refused_upgrades_leave_nothing_open 503
 }
 
 # A program of another account on Seerr's port is named as that, during a change as at any time

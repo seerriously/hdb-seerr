@@ -617,6 +617,34 @@ test_commit_rolls_back_a_change_after_which_another_account_holds_the_port_of_se
     t_contains "$(cat "$HOME/out")" "port 12345 is held by a program of another account"
     _drop_transaction
 }
+# Only a listener that the kernel's lists name another account for is another account's. A Seerr
+# that answers after the change is kept where ss names no process for its listener, and where
+# nothing says whose the listener is: "could not tell" undoes nothing.
+# $1 = what is known of the listener: own (the lists name this account), unlisted (they do not hold
+# it) or unreadable (they cannot be read)
+_t_commit_keeps_a_change_with_a_listener_that_ss_names_no_process_for() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering
+    t_begin auto-config 0 settings 0; TXN_BASELINE+=$'\nanswers=pass\ninitialized=na'
+    # After a build, a Seerr that does not answer undoes the change whatever was so before
+    TXN_BUILD=1
+    case "$1" in
+        own) fake_listen 12345 - 1 10.0.0.5 "$(id -u)" ;;
+        unlisted) fake_listen 12345 - 1 10.0.0.5 unlisted ;;
+        unreadable) fake_listen 12345 - 1 10.0.0.5; fake_socket_lists_unreadable ;;
+    esac
+    ( _txn_commit ) > "$HOME/out" 2>&1; t_eq 0 "$?" "$(cat "$HOME/out")"
+    t_eq "" "$(grep 'Undoing the change' "$HOME/out" || true)"; t_nofile "$MARKER_FILE"
+    _drop_transaction
+}
+test_commit_keeps_a_change_where_ss_names_no_process_for_the_listener_of_seerr() {
+    _t_commit_keeps_a_change_with_a_listener_that_ss_names_no_process_for own
+}
+test_commit_keeps_a_change_where_the_kernels_lists_do_not_hold_the_listener_of_seerr() {
+    _t_commit_keeps_a_change_with_a_listener_that_ss_names_no_process_for unlisted
+}
+test_commit_keeps_a_change_where_nothing_says_whose_the_listener_of_seerr_is() {
+    _t_commit_keeps_a_change_with_a_listener_that_ss_names_no_process_for unreadable
+}
 test_commit_that_cannot_record_the_start_rolls_back() {
     fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering; t_begin auto-config 0 settings 0
     echo BROKEN > "$HOME/.config/seerr/settings.json"

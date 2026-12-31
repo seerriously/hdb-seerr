@@ -594,7 +594,7 @@ test_quick_problem_for_the_menu() {
 # The proxy's port in the hands of another account is a reason for the menu's notice
 test_quick_problem_counts_a_proxy_port_that_another_account_holds() {
     s_healthy_proxy
-    : > "$HOME/.fake/listen"; fake_listen 5054 -
+    fake_listen_none; fake_listen 5054 -
     _status_quick_problem; t_eq 0 "$?"
     t_eq problem "$(_chk_state port_owner)"; t_not_called '^curl '
 }
