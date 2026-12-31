@@ -60,7 +60,7 @@ Options are switched with their key. Actions are chosen with the arrow keys or t
 | **Reinstall / Update** | Updates to the latest release, keeps your settings and repairs the service units. |
 | **Configure Subpath Proxy** | Shown only while `o` is **ON**. Sets the proxy up again, with its port and settings, without rebuilding Seerr. Both service units are brought up to date as well, and Seerr is restarted once when its unit was not. |
 | **Auto-Configure Apps Now** | Shown only while `a` is **ON** and Seerr is installed. Signs in to a Seerr that is not set up yet, then links the detected apps, without rebuilding Seerr. |
-| **Status / Help** | Checks the services, settings and proxy, says what is wrong and names the fix. It only looks: nothing is stopped, started or changed. |
+| **Status / Help** | Shows the address to open Seerr at. Checks the services, settings and proxy, says what is wrong and names the fix. It only looks: nothing is stopped, started or changed. |
 | **Restore Backup** | Shown once there is a backup. Puts back the settings and database from an earlier backup. |
 | **Uninstall Seerr** | Removes Seerr. You choose what else goes. See [Uninstall](#uninstall). |
 | **Exit** | Ends the script. |
@@ -279,7 +279,13 @@ It opens with options for what else goes, all **OFF** until you press their key:
 ## Known Limits
 
 > [!NOTE]
-> **Sign-in over plain HTTP.** After you have used Seerr over HTTPS behind the subpath proxy, opening it at `http://<hostname>:<port>` fails to sign in. Clear the cookies for that site, or open Seerr by its IP address.
+> **Sign-in over plain HTTP.** Signing in at `http://<hostname>:<port>` can fail when your browser still has a `connect.sid` cookie that was set over HTTPS for the whole hostname, by an older version of the subpath proxy or by another app on the host. Firefox and Zen then say in their console: `Cookie "connect.sid" has been rejected because there is an existing "secure" cookie`. Seerr cannot remove that cookie, so delete it in the browser:
+>
+> 1. Open `https://<hostname>` and press F12.
+> 2. Under **Storage** (**Application** in Chrome), then **Cookies**, delete every `connect.sid`.
+> 3. Sign in again at `http://<hostname>:<port>`.
+>
+> A private window shows whether the cookie is the cause. Opening Seerr by its IP address avoids it too.
 
 > [!NOTE]
 > **A full disk quota.** Uninstall writes a small lock file before it removes anything, so it is refused while your account's disk quota is full.

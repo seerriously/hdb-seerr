@@ -7825,6 +7825,24 @@ _service() {
 	fi
 }
 
+# Print the address a browser opens Seerr at. Without the proxy that is where Seerr listens, by the
+# host's name when that is every interface.  $1 = proxy mode (0|1)
+_open_address() {
+	local host
+	if [[ $1 -eq 1 ]]; then
+		printf 'https://%s%s\n' "$(hostname -f 2> /dev/null)" "$OMBI_BASE_PATH"
+	else
+		host="$(_env_conf_get HOST)"
+		printf '%s\n' "$(_app_url http "${host:-$(hostname -f 2> /dev/null)}" "$(_env_conf_get PORT)" "")"
+	fi
+}
+
+# Print the command that makes a Seerr on one address reachable from another computer, where it is
+# then at http://localhost with the same port  $1 = the address  $2 = the port
+_tunnel_command() {
+	printf 'ssh -L %s:%s:%s %s@%s\n' "$2" "$1" "$2" "$(whoami)" "$(hostname -f 2> /dev/null)"
+}
+
 # Print where Seerr is reached. A standalone address is plain HTTP, and that is said under it: what
 # is typed there, the password of the first sign-in among it, is not encrypted on its way. Not of an
 # address of this machine alone, which no network is crossed to reach. A Seerr on every interface is
@@ -7832,13 +7850,12 @@ _service() {
 # _media_finish has last read it. One on a single address is not reached from the web: how it is
 # reached from elsewhere is said.  $1 = proxy mode (0|1)
 _print_ready() {
-	local use_proxy="${1:-0}" address host="" plain=0 name port
+	local use_proxy="${1:-0}" address host="" plain=0 port
+	local cookie='If signing in fails there, see "Status / Help" in the menu: an old cookie in your browser can be the cause.'
 	local close='To close it, turn on "Subnet Everywhere" in the menu and run "Reinstall / Update". Behind the subpath proxy ("Use Ombi Subpath Proxy") Seerr is reached over HTTPS instead.'
-	if [[ $use_proxy -eq 1 ]]; then
-		address="https://$(hostname -f)${OMBI_BASE_PATH}"
-	else
+	address="$(_open_address "$use_proxy")"
+	if [[ $use_proxy -ne 1 ]]; then
 		host="$(_env_conf_get HOST)"
-		address="$(_app_url http "${host:-$(hostname -f)}" "$(_env_conf_get PORT)" "")"
 		case "$host" in
 			127.* | localhost | ::1 | "[::1]") ;;
 			*) plain=1 ;;
@@ -7852,15 +7869,15 @@ _print_ready() {
 		_danger "Seerr is open to the web and nobody has signed in to it yet: the first who does becomes its administrator." \
 			"Sign in now at $address" \
 			"That address is plain HTTP, which is not encrypted: a password typed there crosses the network in the clear." \
-			"$close"
+			"$cookie" "$close"
 	elif [[ -z $host ]]; then
 		_warn "Seerr is open to the web: anyone can reach $address" \
 			"It is plain HTTP, which is not encrypted: a password typed there crosses the network in the clear, as does everything else." \
-			"$close"
+			"$cookie" "$close"
 	else
-		name="$(hostname -f)" port="$(_env_conf_get PORT)"
+		port="$(_env_conf_get PORT)"
 		_notice "$address is plain HTTP, which is not encrypted: a password typed there crosses the network in the clear, as does everything else. Behind the subpath proxy (\"Use Ombi Subpath Proxy\" in the menu) Seerr is reached over HTTPS instead." \
-			"It cannot be opened from the web, only from the host's own network. To open it from your computer, run this there and leave it running: ssh -L ${port}:${host}:${port} $(whoami)@${name}" \
+			"It cannot be opened from the web, only from the host's own network. To open it from your computer, run this there and leave it running: $(_tunnel_command "$host" "$port")" \
 			"Then open http://localhost:${port}"
 	fi
 }
@@ -9810,7 +9827,28 @@ _status_print_checks() {
 	_note "Kept so a host whose route leads to 127.0.0.1 keeps working."
 }
 
-# What to do about the results: where to start and every fix once, in one box, or where Seerr is
+# Where to open Seerr, at the top of the page, whatever the checks say of it. Without the proxy a
+# Seerr on one address is not reached from the web, so how it is reached from elsewhere is said too.
+# Nothing where no port or no name of the host is known: there is no address to name then.
+_status_print_address() {
+	local host port
+	port="$(_env_conf_get PORT)" || port=""
+	host="$(_env_conf_get HOST)" || host=""
+	if [[ $DET_MODE -eq 1 ]]; then
+		[[ -n "$(hostname -f 2> /dev/null)" ]] || return 0
+	else
+		[[ $port =~ ^[0-9]+$ && -n "${host:-$(hostname -f 2> /dev/null)}" ]] || return 0
+	fi
+	_field "Open Seerr at" "$(_open_address "$DET_MODE")"
+	if [[ $DET_MODE -ne 1 ]] && _is_one_ipv4 "$host"; then
+		_field "From elsewhere" "$(_tunnel_command "$host" "$port")"
+		_field "Then open" "http://localhost:${port}"
+	fi
+	_gap
+}
+
+# What to do about the results: where to start and every fix once, in one box, or advice where all is
+# well
 _status_print_guidance() {
 	local i n=0 first="" critical="" fixes="" fix host
 	local -a rows=()
@@ -9830,9 +9868,13 @@ _status_print_guidance() {
 		done <<< "$fixes"
 		_warn "$n problem(s) found. Start with: ${critical:-$first}" ${rows[@]+"${rows[@]}"}
 	elif [[ $CHK_MODE -eq 1 ]]; then
-		_gap
-		_field "Seerr" "https://${host}${OMBI_BASE_PATH}"
 		_tip "If your browser still shows a proxy error, clear its cache and cookies for this site or try a private window. Browsers keep pages from Ombi and from the moments Seerr was still starting."
+	elif [[ -n $host && -z "$(_env_conf_get HOST)" ]]; then
+		# A browser lets no plain HTTP page replace a cookie that was set over HTTPS for the same name,
+		# and no port sets the two apart. Seerr cannot remove it either, so the user has to.
+		_tip "If signing in does not work, your browser may still have an old cookie from this host over HTTPS. Firefox and Zen then say in their console that the cookie \"connect.sid\" was rejected." \
+			"To delete it, open https://${host} and press F12. Under Storage (Application in Chrome), then Cookies, delete every \"connect.sid\". Then sign in again at $(_open_address 0)" \
+			"To see first whether that is the cause, try a private window."
 	fi
 
 	# The route is named only where an answer showed it to be the fault. A name that was not found,
@@ -9919,6 +9961,7 @@ _action_status() {
 	else
 		_resolve_latest_tag || true
 		_run_checks "$DET_MODE" full
+		_status_print_address
 		_status_print_checks
 		_status_print_guidance
 	fi

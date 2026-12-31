@@ -73,9 +73,43 @@ test_status_names_ombi_and_the_fix() {
 
 test_status_all_passing_gives_the_cache_advice() {
     s_healthy_proxy; local out; out="$(_action_status)"
-    t_contains "$out" "clear its cache and cookies"; t_contains "$out" "$(_t_field Seerr "https://host.test$OMBI_BASE_PATH")"
+    t_contains "$out" "clear its cache and cookies"; t_contains "$out" "$(_t_field "Open Seerr at" "https://host.test$OMBI_BASE_PATH")"
     t_eq "" "$(grep 'problem' <<< "$out" || true)"
     t_contains "$out" "Browsers keep pages from Ombi and from the moments Seerr was still starting."
+}
+
+# Where to open Seerr is the first thing on the page, in every mode and with a problem too
+test_status_begins_with_the_address_to_open_seerr_at() {
+    s_start() { _action_status | t_shown | sed '/^$/d' | head -n "$1"; }
+    s_healthy_proxy
+    t_eq "  Open Seerr at:  https://host.test$OMBI_BASE_PATH"$'\n'"  SEERR" "$(s_start 2)" "behind the proxy"
+    fake_unit seerr.service failed enabled
+    t_eq "  Open Seerr at:  https://host.test$OMBI_BASE_PATH" "$(s_start 1)" "with a problem"
+    # On one address it is reached through a tunnel, and the command is there
+    s_healthy_standalone; rm -f "$HOME/.config/systemd/user/seerr-proxy.service"
+    t_eq "  Open Seerr at:  http://10.0.0.5:12345"$'\n'"  From elsewhere: ssh -L 12345:10.0.0.5:12345 $(whoami)@host.test"$'\n'"  Then open:      http://localhost:12345"$'\n'"  SEERR" "$(s_start 4)" "the subnet address"
+    # On every interface: the name of the host
+    sed -i '/^HOST=/d' "$HOME/seerr/env.conf"
+    t_eq "  Open Seerr at:  http://host.test:12345"$'\n'"  SEERR" "$(s_start 2)" "every interface"
+    # Without a port there is no address to name, and the check says what is wrong
+    sed -i 's/^PORT=.*/PORT=nothing/' "$HOME/seerr/env.conf"
+    t_eq "  SEERR" "$(s_start 1)" "no port"
+    fx_none; rm -rf "$HOME/seerr" "$HOME/.config/seerr" "$HOME/.config/systemd/user/seerr.service"
+    [[ "$(_action_status)" != *"Open Seerr at"* ]] || _t_die "an address without an install"
+}
+
+# A cookie that an HTTPS page of the host left keeps the sign-in over plain HTTP at the same name from
+# working. The way out is said only where Seerr is opened at that name over plain HTTP.
+test_status_explains_the_old_cookie_where_seerr_is_opened_at_the_host_name() {
+    local out
+    s_healthy_standalone; rm -f "$HOME/.config/systemd/user/seerr-proxy.service"
+    [[ "$(_action_status)" != *"connect.sid"* ]] || _t_die "said of a Seerr on the subnet address"
+    sed -i '/^HOST=/d' "$HOME/seerr/env.conf"
+    out="$(_action_status)"
+    t_contains "$out" "connect.sid"; t_contains "$out" "https://host.test"; t_contains "$out" "private window"
+    t_contains "$(_print_ready 0)" 'If signing in fails there, see "Status / Help"'
+    s_healthy_proxy
+    [[ "$(_action_status)" != *"connect.sid"* ]] || _t_die "said behind the proxy"
 }
 
 # Seerr and the proxy on the subnet address: every line names the address in use, and nothing is a problem
@@ -139,9 +173,7 @@ test_status_states_what_is_configured_behind_the_proxy_on_loopback() {
         s_row "$G_CHECK" "Trust proxy" "on"
         s_row "$G_CHECK" "Proxy answers" "http://127.0.0.1:5054$base/api/v1/status"
         s_row "$G_CHECK" "Public address" "https://host.test$base/api/v1/status"
-        printf '\n'
-        printf '  Seerr:          https://host.test%s\n' "$base"
-    )" "$(head -n 16 <<< "$part")"
+    )" "$(head -n 14 <<< "$part")"
     local out; out="$(_action_status)"
     [[ "$out" != *"FALLBACK"* && "$out" != *"Kept so"* && "$out" != *"Proxy on 127.0.0.1"* ]] || _t_die "a fallback on loopback"
     [[ "$out" != *"10.0.0.5"* ]] || _t_die "a subnet address on loopback"
@@ -176,9 +208,7 @@ test_status_states_the_subnet_configuration_and_keeps_the_fallback_apart() {
         printf '  %s%s %s  INFO\n' "$G_TL" "$G_HZ" "$G_INFO"
         printf '  %s  Kept so a host whose route leads to 127.0.0.1 keeps working.\n' "$G_VT"
         printf '  %s%s\n' "$G_BL" "$(_repeat_char "$G_HZ" 70)"
-        printf '\n'
-        printf '  Seerr:          https://host.test%s\n' "$base"
-    )" "$(head -n 23 <<< "$part")"
+    )" "$(head -n 21 <<< "$part")"
     # Nothing above the fallback names 127.0.0.1, in the checks of Seerr either
     local out; out="$(_action_status)"
     [[ "${out%%FALLBACK*}" != *"127.0.0.1"* ]] || _t_die "127.0.0.1 is named above the fallback"
@@ -649,7 +679,7 @@ test_status_styles_the_address_the_logs_and_the_advice_at_a_terminal() {
     STYLE_RICH=1
     tput() { [[ "${1:-}" != "cols" ]] || echo 200; }
     local out; out="$(_action_status)"
-    t_contains "$out" "$(_t_field Seerr "${C_URL}https://host.test$OMBI_BASE_PATH${C_RESET}")"
+    t_contains "$out" "$(_t_field "Open Seerr at" "${C_URL}https://host.test$OMBI_BASE_PATH${C_RESET}")"
     t_contains "$out" "${C_PATH}~/.logs/seerr.log${C_RESET}, ${C_PATH}~/.logs/seerr-runtime.log${C_RESET}, ${C_PATH}~/.logs/seerr-proxy.log${C_RESET}"
     t_contains "$out" "  ${C_GREEN}${G_VT}${C_RESET}  ${C_TEXT}If your browser still shows a proxy error"
 }
