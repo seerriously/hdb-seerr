@@ -1729,10 +1729,10 @@ test_the_menu_has_a_row_for_the_media_server_in_both_drawings() {
         s_term "$size" 80
         fx_none
         _menu < <(printf 'q') > "$HOME/out"
-        t_eq "     $G_RING  Media Server   none found: apps wait for your setup    m " "$(s_media_row)" "$size rows, nothing installed"
+        t_eq "     $G_RING  Media Server   none found: apps wait for your setup     m " "$(s_media_row)" "$size rows, nothing installed"
         t_contains "$(s_last_drawing)" "${C_AMBER} $G_RING ${C_RESET}"
         # Under the last option, above the actions
-        t_contains "$(s_last_drawing | t_shown)" "Use Ombi Subpath Proxy       ($OMBI_BASE_PATH)    OFF   o "$'\n'"    [ ] Subnet Everywhere"
+        t_contains "$(s_last_drawing | t_shown)" "  OFF   o "$'\n'"    [ ] Subnet Everywhere       ("
         t_contains "$(s_last_drawing | t_shown)" "  s "$'\n'"     $G_RING  Media Server"
         t_contains "$(s_last_drawing | t_shown)" "    m "$'\n\n'"  ACTIONS"
         _menu < <(printf 'oq') > "$HOME/out"
@@ -1744,7 +1744,7 @@ test_the_menu_has_a_row_for_the_media_server_in_both_drawings() {
         MEDIA_DETECTED=0
         s_media_ready plex; s_plex_token
         _menu < <(printf 'q') > "$HOME/out"
-        t_eq "     $G_DOT  Media Server   Plex  signs in by itself    m " "$(s_media_row)" "$size rows, Plex with its token"
+        t_eq "     $G_DOT  Media Server            Plex  signs in by itself        m " "$(s_media_row)" "$size rows, Plex with its token"
         t_contains "$(s_last_drawing)" "${C_GREEN} $G_DOT ${C_RESET}"
         t_contains "$(s_last_drawing)" "${C_BOLD}${C_GREEN}Plex${C_RESET}"
         [[ "$(cat "$HOME/out")" != *abcdefghij0123456789* ]] || _t_die "the token was printed"
@@ -1756,12 +1756,12 @@ test_the_menu_has_a_row_for_the_media_server_in_both_drawings() {
     for size in 50 20; do
         s_term "$size" 80
         _menu < <(printf 'q') > "$HOME/out"
-        t_eq "     $G_DOT  Media Server   Seerr is set up    m " "$(s_media_row)" "$size rows, Seerr is set up"
+        t_eq "     $G_DOT  Media Server            Seerr is set up                 m " "$(s_media_row)" "$size rows, Seerr is set up"
     done
     # Seerr names its server itself
     fake_http /api/v1/settings/public 200 '{"initialized":true,"mediaServerType":2}'
     _menu < <(printf 'q') > "$HOME/out"
-    t_eq "     $G_DOT  Media Server   Jellyfin  Seerr is set up    m " "$(s_media_row)"
+    t_eq "     $G_DOT  Media Server            Jellyfin  Seerr is set up       m " "$(s_media_row)"
 }
 
 # The longest thing the row says leaves it short of the last column
@@ -1774,6 +1774,76 @@ test_the_row_for_the_media_server_is_never_wider_than_77_columns() {
     _menu < <(printf 'q') > "$HOME/out"
     t_contains "$(s_media_row)" "Existing setup  not finished: Jellyfin signs in.    m "
     t_eq 77 "$(s_media_row | s_widest)"
+}
+
+# Print, for each row under OPTIONS of the drawing the menu made last, the column its note begins
+# at, the column its badge begins at and the column its key begins at, each glyph counted as the one
+# column it takes. The row "Media Server" has no badge ("-"), and what it says stands for its note.
+s_option_columns() {
+    local row before note
+    while IFS= read -r row; do
+        case "$row" in
+            "    ["?"] "*)
+                before="${row%% ON *}"
+                [[ $before != "$row" ]] || before="${row%% OFF *}"
+                note="${row%%(*}"
+                printf '%s %s %s\n' "${#note}" "${#before}" "$((${#row} - 3))"
+                ;;
+            *"Media Server  "*)
+                note="${row%%Media Server*}"
+                note="${row:0:${#note}+12}"
+                before="${row#"$note"}"
+                before="${before%%[! ]*}"
+                printf '%s - %s\n' "$((${#note} + ${#before}))" "$((${#row} - 3))"
+                ;;
+        esac
+    done < <(s_last_drawing | t_shown | LC_ALL=C sed 's/[\xc0-\xff][\x80-\xbf]*/?/g')
+}
+
+# The options are a table: the notes begin in one column, the badges in another and the keys in a
+# third, whatever is ticked, and the row "Media Server" keeps to the same columns
+test_the_options_of_the_menu_are_aligned_in_columns() {
+    local keys first="" columns
+    s_term 50 80
+    s_not_set_up_with_an_app; s_media_ready jellyfin
+    # shellcheck disable=SC2034 # read by seerr.sh
+    MEDIA_USER="admin" MEDIA_PASSWORD="secret"
+    for keys in q oq sq aq osq oaq; do
+        _menu < <(printf '%s' "$keys") > "$HOME/out"
+        columns="$(s_option_columns)"
+        t_eq 4 "$(grep -c '' <<< "$columns")" "rows under OPTIONS after $keys"
+        t_eq 1 "$(grep -v ' - ' <<< "$columns" | cut -d ' ' -f 1 | sort -u | grep -c '')" "one column for the notes after $keys: $columns"
+        t_eq 2 "$(cut -d ' ' -f 2 <<< "$columns" | sort -u | grep -c '')" "one column for the badges after $keys: $columns"
+        t_eq 1 "$(cut -d ' ' -f 3 <<< "$columns" | sort -u | grep -c '')" "one column for the keys after $keys: $columns"
+        # A key that ticks an option moves no column
+        [[ -n $first ]] || first="$columns"
+        t_eq "$first" "$columns" "the columns after $keys"
+    done
+    # Where the row "Media Server" says more than the column of the notes holds, its key keeps its column
+    fx_none
+    _menu < <(printf 'q') > "$HOME/out"
+    columns="$(s_option_columns)"
+    t_eq 1 "$(cut -d ' ' -f 3 <<< "$columns" | sort -u | grep -c '')" "one column for the keys: $columns"
+    # Where it says little enough, that begins in the column of the notes
+    # shellcheck disable=SC2034 # read by seerr.sh
+    MEDIA_DETECTED=0
+    s_media_ready plex; s_plex_token
+    _menu < <(printf 'q') > "$HOME/out"
+    columns="$(s_option_columns)"
+    t_eq 1 "$(cut -d ' ' -f 1 <<< "$columns" | sort -u | grep -c '')" "one column for the notes: $columns"
+    t_eq 1 "$(cut -d ' ' -f 3 <<< "$columns" | sort -u | grep -c '')" "one column for the keys: $columns"
+}
+
+# Off is a faded red where on is green, in the menu and in the options of an uninstall
+test_the_badge_of_an_option_that_is_off_is_a_faded_red() {
+    t_eq $'\033[48;5;52;38;5;174m' "$C_BADGE_OFF"
+    fx_none
+    _menu < <(printf 'q') > "$HOME/out"
+    t_contains "$(s_last_drawing)" "${C_BADGE_OFF} OFF ${C_RESET}"
+    _menu < <(printf 'sq') > "$HOME/out"
+    t_contains "$(s_last_drawing)" "${C_BADGE_ON} ON ${C_RESET}"
+    s_options 'q'
+    t_contains "$(s_last_drawing)" "${C_BADGE_OFF} OFF ${C_RESET}"
 }
 
 # The apps are linked only once Seerr has an administrator. Until one is there or will be made, the

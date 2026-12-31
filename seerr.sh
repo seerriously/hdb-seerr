@@ -138,7 +138,7 @@ readonly C_MUTED=$'\033[38;5;244m'    # Slate muted (Zinc-400)
 readonly C_BORDER=$'\033[38;5;239m'   # Subtle card border (Zinc-700)
 readonly C_ROW_BG=$'\033[48;5;236m'   # Active row highlight
 readonly C_BADGE_ON=$'\033[1;48;5;22;38;5;48m'
-readonly C_BADGE_OFF=$'\033[48;5;237;38;5;245m'
+readonly C_BADGE_OFF=$'\033[48;5;52;38;5;174m' # A faded red
 readonly C_KEY=$'\033[1;48;5;237;38;5;253m'
 readonly C_URL=$'\033[4;38;5;81m' # Every address: cyan, underlined
 readonly C_PATH=$'\033[38;5;147m' # Every file and folder: soft blue-violet
@@ -12659,6 +12659,23 @@ _menu_key_bar() {
 	printf '\033[K'
 }
 
+# One option of the menu, on one row: its box, its name in a column of 24, its note in brackets in a
+# column of its own, its badge and its key
+# $1 = 1 when it is ticked  $2 = name  $3 = note  $4 = key  $5 = the columns of the widest note
+_menu_option_row() {
+	local pad=$(($5 - ${#3}))
+	((pad >= 0)) || pad=0
+	if [[ $1 -eq 1 ]]; then
+		printf '    %b[x]%b %b%b%-24s%b%b(%s)%b%*s   %b ON %b  %b %s %b\033[K\n' \
+			"$C_GREEN" "$C_RESET" "$C_BOLD" "$C_TEXT" "$2" "$C_RESET" \
+			"$C_CYAN" "$3" "$C_RESET" "$pad" "" "$C_BADGE_ON" "$C_RESET" "$C_KEY" "$4" "$C_RESET"
+	else
+		printf '    %b[ ]%b %b%-24s%b%b(%s)%b%*s   %b OFF %b %b %s %b\033[K\n' \
+			"$C_MUTED" "$C_RESET" "$C_TEXT" "$2" "$C_RESET" \
+			"$C_MUTED" "$3" "$C_RESET" "$pad" "" "$C_BADGE_OFF" "$C_RESET" "$C_KEY" "$4" "$C_RESET"
+	fi
+}
+
 # Show the menu until an action is chosen. Sets MENU_ACTION, USE_OMBI_PROXY, AUTO_CONFIG_APPS and
 # USE_SUBNET_ALL. When the menu comes back after Status / Help it is as it was left:  $1 = the proxy
 # option  $2 = the apps option  $3 = the action the highlight is on  $4 = the option "Subnet
@@ -12833,51 +12850,45 @@ _menu() {
 
 		# 3. Interactive Checkboxes (Ombi Proxy + Installed Apps Auto-Config while the apps may be
 		# linked), and the row of the media server
+		# The rows are a table: the names in one column, the notes in the next, then the badges and
+		# the keys. The column of the notes is as wide as the widest note any ticking can show, so
+		# that a key which ticks an option moves nothing.
 		printf '  %bOPTIONS%b\033[K\n' "$C_MUTED" "$C_RESET"
-		if [[ $checked -eq 1 ]]; then
-			printf '    %b[x]%b %b%bUse Ombi Subpath Proxy%b       %b(%s)%b   %b ON %b  %b o %b\033[K\n' \
-				"$C_GREEN" "$C_RESET" "$C_BOLD" "$C_TEXT" "$C_RESET" \
-				"$C_CYAN" "$OMBI_BASE_PATH" "$C_RESET" "$C_BADGE_ON" "$C_RESET" "$C_KEY" "$C_RESET"
-		else
-			printf '    %b[ ]%b %bUse Ombi Subpath Proxy%b       %b(%s)%b   %b OFF %b %b o %b\033[K\n' \
-				"$C_MUTED" "$C_RESET" "$C_TEXT" "$C_RESET" \
-				"$C_MUTED" "$OMBI_BASE_PATH" "$C_RESET" "$C_BADGE_OFF" "$C_RESET" "$C_KEY" "$C_RESET"
-		fi
-		if [[ $apps_option -eq 1 ]]; then
-			if [[ $auto_checked -eq 1 ]]; then
-				printf '    %b[x]%b %b%bAuto-Configure Apps%b          %b(%s)%b   %b ON %b  %b a %b\033[K\n' \
-					"$C_GREEN" "$C_RESET" "$C_BOLD" "$C_TEXT" "$C_RESET" \
-					"$C_CYAN" "$apps_label" "$C_RESET" "$C_BADGE_ON" "$C_RESET" "$C_KEY" "$C_RESET"
-			else
-				printf '    %b[ ]%b %bAuto-Configure Apps%b          %b(%s)%b   %b OFF %b %b a %b\033[K\n' \
-					"$C_MUTED" "$C_RESET" "$C_TEXT" "$C_RESET" \
-					"$C_MUTED" "$apps_label" "$C_RESET" "$C_BADGE_OFF" "$C_RESET" "$C_KEY" "$C_RESET"
-			fi
-		fi
+		local note_width=20 note
+		for note in "$OMBI_BASE_PATH" "$apps_label"; do
+			((${#note} <= note_width)) || note_width=${#note}
+		done
+		_menu_option_row "$checked" "Use Ombi Subpath Proxy" "$OMBI_BASE_PATH" o "$note_width"
+		[[ $apps_option -eq 0 ]] \
+			|| _menu_option_row "$auto_checked" "Auto-Configure Apps" "$apps_label" a "$note_width"
+		# The widest of the three is 20 columns, which note_width begins with
 		subnet_note="behind the proxy too"
 		if [[ $checked -eq 0 ]]; then
 			subnet_note="open to the web"
 			[[ ${subnet_on[0]} -eq 0 ]] || subnet_note="subnet only"
 		fi
-		if [[ ${subnet_on[checked]} -eq 1 ]]; then
-			printf '    %b[x]%b %b%bSubnet Everywhere%b            %b(%s)%b   %b ON %b  %b s %b\033[K\n' \
-				"$C_GREEN" "$C_RESET" "$C_BOLD" "$C_TEXT" "$C_RESET" \
-				"$C_CYAN" "$subnet_note" "$C_RESET" "$C_BADGE_ON" "$C_RESET" "$C_KEY" "$C_RESET"
-		else
-			printf '    %b[ ]%b %bSubnet Everywhere%b            %b(%s)%b   %b OFF %b %b s %b\033[K\n' \
-				"$C_MUTED" "$C_RESET" "$C_TEXT" "$C_RESET" \
-				"$C_MUTED" "$subnet_note" "$C_RESET" "$C_BADGE_OFF" "$C_RESET" "$C_KEY" "$C_RESET"
-		fi
+		_menu_option_row "${subnet_on[checked]}" "Subnet Everywhere" "$subnet_note" s "$note_width"
 		# The media server Seerr is signed in with, and what will happen: a mark where the options
-		# have their tick, green when it is good and amber where the apps wait
-		local media_mark="$G_RING" media_colour="$C_AMBER"
+		# have their tick, green when it is good and amber where the apps wait. What it says begins
+		# in the column of the notes where it then ends short of the column of the keys, and 3
+		# columns after the name where it is too long for that. Its key is in the column of the keys
+		# unless what it says reaches past it.
+		local media_mark="$G_RING" media_colour="$C_AMBER" media_said media_gap=12 media_pad
 		_media_menu_label
 		if [[ $MEDIA_LABEL_OK == "1" ]]; then
 			media_mark="$G_DOT" media_colour="$C_GREEN"
 		fi
-		printf '    %b %s %b %bMedia Server%b   ' "$media_colour" "$media_mark" "$C_RESET" "$C_TEXT" "$C_RESET"
+		media_said=${#MEDIA_LABEL_TEXT}
+		[[ -z $MEDIA_LABEL_NAME ]] || media_said=$((media_said + ${#MEDIA_LABEL_NAME} + 2))
+		# From the column of the notes to the column of the keys: the note in its brackets, 3 columns,
+		# the badge and the column after it
+		((media_said + 3 <= note_width + 11)) || media_gap=3
+		media_pad=$((note_width + 11 - (media_gap - 12) - media_said))
+		((media_pad >= 3)) || media_pad=3
+		printf '    %b %s %b %bMedia Server%b%*s' "$media_colour" "$media_mark" "$C_RESET" "$C_TEXT" "$C_RESET" \
+			"$media_gap" ""
 		[[ -z $MEDIA_LABEL_NAME ]] || printf '%b%s%b  ' "$C_BOLD$media_colour" "$MEDIA_LABEL_NAME" "$C_RESET"
-		printf '%b%s%b   %b m %b\033[K\n' "$C_TEXT" "$MEDIA_LABEL_TEXT" "$C_RESET" "$C_KEY" "$C_RESET"
+		printf '%b%s%b%*s%b m %b\033[K\n' "$C_TEXT" "$MEDIA_LABEL_TEXT" "$C_RESET" "$media_pad" "" "$C_KEY" "$C_RESET"
 		printf '\033[K\n'
 
 		# 4. Dynamic Actions List (two-column modern layout)
