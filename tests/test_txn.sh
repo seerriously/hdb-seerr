@@ -286,6 +286,41 @@ test_wait_does_not_go_on_unless_the_service_is_active() {
     _wait_for_seerr 3 6; t_eq 1 "$?"; t_eq 3 "$n"
 }
 
+# The units ask for five seconds between two starts. A Seerr that dies two seconds into each start is
+# then "activating" most of the time, and started every seven seconds: still seen as one that keeps
+# crashing, and long before the time is up.
+test_wait_sees_a_crash_loop_through_the_pause_between_two_starts() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0
+    local n=0
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    sleep() {
+        n=$((n + 1))
+        if ((n % 7 < 2)); then
+            fake_unit seerr.service active enabled "$((4242 + n / 7))" "$((n / 7))"
+        else
+            fake_unit seerr.service activating enabled 0 "$((n / 7))"
+        fi
+    }
+    _wait_for_seerr 180 600; t_eq 1 "$?"
+    ((n >= 14 && n < 30)) || _t_die "gave up after $n seconds"
+}
+# The same for the shorter wait after a change was undone
+test_wait_sees_a_slow_crash_loop_when_its_time_is_up() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0
+    local n=0
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    sleep() {
+        n=$((n + 1))
+        # 40 seconds up, then the pause of five
+        if ((n % 45 < 40)); then
+            fake_unit seerr.service active enabled "$((4242 + n / 45))" "$((n / 45))"
+        else
+            fake_unit seerr.service activating enabled 0 "$((n / 45))"
+        fi
+    }
+    _wait_for_seerr 60 180; t_eq 1 "$?"; t_eq 60 "$n"
+}
+
 # A port that accepts connections without answering costs curl's own three seconds each time
 test_wait_counts_the_time_a_silent_port_takes() {
     fx_ours standalone; fake_unit seerr.service active enabled 4242 0
@@ -1093,6 +1128,121 @@ test_recovery_copies_nothing_aside_when_nothing_differs() {
     fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering; t_begin update 0 full 0; _killed
     _recover_killed_run > "$HOME/out"
     t_nofile "$MARKER_FILE"; t_eq "" "$(_kept_folders)"
+}
+# --- An old unfinished change over a Seerr that works -------------------------
+
+# The same, found two hours later at a terminal: Seerr has run and answered all that time
+_killed_long_ago_and_used_again() {
+    _killed_and_used_again
+    touch -d '2 hours ago' "$MARKER_FILE"
+    : > "$HOME/.fake/calls"
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    _can_ask() { return 0; }
+}
+_expect_restored_and_copied_aside() {
+    t_same "$T_BACKUP/config-home/db/db.sqlite3" "$HOME/.config/seerr/db/db.sqlite3"
+    local kept; kept="$(_kept_folders)"
+    t_same "$HOME/newer" "$kept/config-home/db/db.sqlite3"
+    t_contains "$(cat "$HOME/out")" "$kept"; t_contains "$(cat "$HOME/out")" "before the restore"
+    t_nofile "$MARKER_FILE"
+}
+_expect_not_asked() {
+    t_eq "" "$(grep -F 'Restore the backup from before it?' "$HOME/out" || true)"
+    t_contains "$(cat "$HOME/out")" "restoring the backup from 20"
+}
+test_recovery_of_an_old_change_asks_while_seerr_works_and_restores_nothing_on_no() {
+    _killed_long_ago_and_used_again
+    _recover_killed_run <<< "n" > "$HOME/out"; t_eq 0 "$?"
+    t_same "$HOME/newer" "$HOME/.config/seerr/db/db.sqlite3"
+    t_eq "NEWWAL" "$(cat "$HOME/.config/seerr/db/db.sqlite3-wal")"
+    t_nofile "$MARKER_FILE"; t_eq "" "$(_kept_folders)"
+    t_eq "active" "$(systemctl --user is-active seerr)"; t_not_called ' (stop|start|restart)( |$)'
+    t_contains "$(cat "$HOME/out")" "(update, 20"
+    t_contains "$(cat "$HOME/out")" "Restore the backup from before it?"
+    t_contains "$(cat "$HOME/out")" "Nothing was restored. The backup from before that change is in $T_BACKUP"
+    t_file "$T_BACKUP/manifest"
+}
+test_recovery_of_an_old_change_restores_on_yes_and_names_the_newer_files() {
+    _killed_long_ago_and_used_again
+    _recover_killed_run <<< "y" > "$HOME/out"; t_eq 0 "$?"
+    t_contains "$(cat "$HOME/out")" "Restore the backup from before it?"
+    _expect_restored_and_copied_aside
+    t_eq "active" "$(systemctl --user is-active seerr)"
+}
+test_recovery_of_an_old_change_restores_on_enter_alone() {
+    _killed_long_ago_and_used_again
+    _recover_killed_run <<< "" > "$HOME/out"; t_eq 0 "$?"
+    _expect_restored_and_copied_aside
+}
+test_recovery_of_an_old_change_decides_nothing_at_the_end_of_input() {
+    _killed_long_ago_and_used_again
+    ( _recover_killed_run < /dev/null ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_file "$MARKER_FILE"; t_same "$HOME/newer" "$HOME/.config/seerr/db/db.sqlite3"
+    t_contains "$(cat "$HOME/out")" "Nothing was changed"; t_eq "" "$(_kept_folders)"
+}
+# Whatever is answered: nothing reads the answer
+test_recovery_of_a_fresh_change_restores_without_asking() {
+    _killed_and_used_again
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    _can_ask() { return 0; }
+    _recover_killed_run <<< "n" > "$HOME/out"; t_eq 0 "$?"
+    _expect_not_asked; _expect_restored_and_copied_aside
+}
+test_recovery_of_a_change_just_under_an_hour_old_restores_without_asking() {
+    _killed_long_ago_and_used_again; touch -d '50 minutes ago' "$MARKER_FILE"
+    _recover_killed_run <<< "n" > "$HOME/out"; t_eq 0 "$?"
+    _expect_not_asked; _expect_restored_and_copied_aside
+}
+test_recovery_of_an_old_change_restores_without_asking_while_seerr_is_down() {
+    _killed_long_ago_and_used_again; fake_unit seerr.service inactive enabled
+    _recover_killed_run <<< "n" > "$HOME/out"; t_eq 0 "$?"
+    _expect_not_asked; _expect_restored_and_copied_aside
+}
+# One that is being started over and over is not one that works
+test_recovery_of_an_old_change_restores_without_asking_while_seerr_is_starting() {
+    _killed_long_ago_and_used_again; fake_unit seerr.service activating enabled
+    _recover_killed_run <<< "n" > "$HOME/out"; t_eq 0 "$?"
+    _expect_not_asked; _expect_restored_and_copied_aside
+}
+# $1 = the status of Seerr's reply  $2 = its body
+_old_change_is_restored_unasked_when_seerr_says() {
+    _killed_long_ago_and_used_again; fake_http /api/v1/status "$1" "$2"
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    _wait_for_seerr() { return 1; }
+    _recover_killed_run <<< "n" > "$HOME/out"; t_eq 0 "$?"
+    _expect_not_asked; _expect_restored_and_copied_aside
+}
+test_recovery_of_an_old_change_restores_without_asking_while_seerr_does_not_answer() {
+    _old_change_is_restored_unasked_when_seerr_says 000 ''
+}
+# Another program on the port, or a Seerr that only has an error page to give
+test_recovery_of_an_old_change_restores_without_asking_while_a_page_answers_that_is_not_seerrs() {
+    _old_change_is_restored_unasked_when_seerr_says 200 '<html>hello</html>'
+}
+test_recovery_of_an_old_change_restores_without_asking_while_seerr_answers_with_an_error() {
+    _old_change_is_restored_unasked_when_seerr_says 500 '{"version":"3.5.2"}'
+}
+test_recovery_of_an_old_change_restores_without_asking_where_nothing_can_be_asked() {
+    _killed_and_used_again; touch -d '2 hours ago' "$MARKER_FILE"
+    _recover_killed_run <<< "n" > "$HOME/out"; t_eq 0 "$?"
+    _expect_not_asked; _expect_restored_and_copied_aside
+}
+test_recovery_of_an_old_change_restores_without_asking_where_no_port_is_known() {
+    _killed_long_ago_and_used_again; sed -i '/^PORT=/d' "$HOME/seerr/env.conf"
+    _recover_killed_run <<< "n" > "$HOME/out"
+    _expect_not_asked; _expect_restored_and_copied_aside
+}
+# The marker and the record of what was turned off of Ombi are both gone once nothing is restored,
+# so the record is written anew: the run goes on and says it, unless Seerr works behind the proxy
+test_recovery_that_restores_nothing_keeps_the_record_of_an_ombi_that_was_turned_off() {
+    _killed_with_ombi_off; systemctl --user start seerr
+    touch -d '2 hours ago' "$MARKER_FILE"
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    _can_ask() { return 0; }
+    _recover_killed_run <<< "n" > "$HOME/out"; t_eq 0 "$?"
+    t_nofile "$MARKER_FILE"; t_eq "enable start" "$(cat "$OMBI_OFF_FILE")"
+    _ombi_off_report > "$HOME/out"
+    t_contains "$(_ombi_lines)" "sudo box enable ombi|sudo box start ombi|"; t_nofile "$OMBI_OFF_FILE"
 }
 test_recovery_restores_nothing_when_a_newer_file_cannot_be_copied_aside() {
     _killed_and_used_again

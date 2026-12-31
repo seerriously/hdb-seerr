@@ -58,7 +58,7 @@ Options are switched with their key. Actions are chosen with the arrow keys or t
 | :--- | :--- |
 | **Install Seerr** | Builds the latest release. An install that is already there keeps its settings and database: it is updated. |
 | **Reinstall / Update** | Updates to the latest release, keeps your settings and repairs the service units. |
-| **Configure Subpath Proxy** | Shown only while `o` is **ON**. Sets the proxy up again, with its port and settings, without rebuilding Seerr. |
+| **Configure Subpath Proxy** | Shown only while `o` is **ON**. Sets the proxy up again, with its port and settings, without rebuilding Seerr. Both service units are brought up to date as well, and Seerr is restarted once when its unit was not. |
 | **Auto-Configure Apps Now** | Shown only while `a` is **ON** and Seerr is installed. Signs in to a Seerr that is not set up yet, then links the detected apps, without rebuilding Seerr. |
 | **Status / Help** | Checks the services, settings and proxy, says what is wrong and names the fix. It only looks: nothing is stopped, started or changed. |
 | **Restore Backup** | Shown once there is a backup. Puts back the settings and database from an earlier backup. |
@@ -142,6 +142,7 @@ Links Radarr, Sonarr and Tautulli into `~/.config/seerr/settings.json`.
 - A Seerr that somebody else set up while the script ran is not linked. The script says so and asks you to check who its administrator is.
 - A Seerr that is not set up and already holds links, as an earlier install that nobody signed in to can, has them taken out by **Install Seerr**, **Reinstall / Update** and **Auto-Configure Apps Now**. The script names the apps, and the settings as they were are in the backup, which is kept and is listed under **Restore Backup** with "+ the links to the apps". The apps are linked again once Seerr is set up, as the script links them: a quality profile or folder you had chosen in Seerr is in the backup alone.
 - Existing links that work are left as they are, and every change is listed.
+- A link works when the app answers at its address with its API key. A redirect is not followed, as the key would be sent on to wherever it leads: a link that answered only through one, such as a Radarr stored without its URL base, is repaired to the address the app's own config names.
 - An app that answers on every address (a bind address of `*` or `0.0.0.0`) is linked at your subnet IP when one is found, and at `127.0.0.1` when none is. An app that names an address of its own keeps it.
 - When the apps are linked to a Seerr that the script has just set up, it is also set to sign-in through your media server alone, with local sign-in turned off. A Seerr that you set up keeps its sign-in options.
 - Behind the subpath proxy, Seerr's proxy settings (`trustProxy` and the application URL) are set as well.
@@ -154,6 +155,7 @@ Links Radarr, Sonarr and Tautulli into `~/.config/seerr/settings.json`.
 - Your saved choices (`~/.config/seerr/install.conf`) are kept, and so is the port, unless something else has taken it: a free one is then picked and shown.
 - An install made by the original script is carried over to `~/.config/seerr`. See [Installs Made by the Original Script](#installs-made-by-the-original-script).
 - Once Seerr answers, a Seerr that is not set up is signed in to and set up, and only then are your apps linked. See [Media Server](#media-server).
+- The service units are written anew. They give Seerr and the proxy a umask of `0077`, so that what they write, `settings.json` with your API keys among it, stays readable by you alone. A Seerr or a proxy that stops with an error is started again after five seconds, not at once.
 
 > [!NOTE]
 > An existing install is never wiped. Install and Reinstall / Update find the Seerr that is already there and keep its settings and database. The one exception is your own choice: **Use the existing setup** not ticked on the Media Server screen sets the data aside, and keeps it.
@@ -204,7 +206,8 @@ A backup comes first. Before they change anything, these actions copy your data 
 - A first install takes no backup: there is nothing to back up yet.
 - Auto-Configure Apps takes no backup when it has nothing to change.
 - If the change leaves Seerr worse than it was, it is undone from that backup.
-- Older backups are cleared away over time; the newest three are always kept, and so are the backup of a setup that was set aside and the backup from before the links to your apps were taken out.
+- A change that was cut off half way, as when the run was killed, is undone from that backup by the next action you run. Files that Seerr saved in between are first copied to a `replaced-<time>` folder beside the backups, and the folder is named. Where the change is more than an hour old and Seerr runs and answers all the same, you are asked first; answer no and nothing is restored.
+- Older backups are cleared away over time; the newest three are always kept, and so are the backup of a setup that was set aside, the backup from before the links to your apps were taken out, and the newest backup that an uninstall took.
 
 **Restore Backup** puts back the settings and database from a backup you pick. Your current data is backed up first. It is refused while Seerr still keeps its data in `~/seerr/config`: run **Reinstall / Update** first, which carries the data over, and then restore.
 
@@ -225,7 +228,7 @@ Before it restores settings, the script reads whether anybody has signed in to t
 
 ## Uninstall
 
-**Uninstall Seerr** removes Seerr and keeps a backup of its settings and database. Only if no backup can be made does it ask whether to uninstall anyway, and a yes then removes Seerr without one. An older app folder that still holds data is kept too, and its new name is shown.
+**Uninstall Seerr** removes Seerr and keeps a backup of its settings and database. That backup is not cleared away by the backups of later changes: it stays until a later uninstall takes one in its place. Only if no backup can be made does it ask whether to uninstall anyway, and a yes then removes Seerr without one. An older app folder that still holds data is kept too, and its new name is shown.
 
 It opens with options for what else goes, all **OFF** until you press their key:
 

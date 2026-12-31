@@ -155,6 +155,30 @@ test_proxy_write_writes_the_files_and_starts_nothing() {
     _proxy_write "" 12345 /usr/bin/node > /dev/null 2>&1; t_eq 1 "$?"
     _proxy_write 5054 12345 "" > /dev/null 2>&1; t_eq 1 "$?"
 }
+# Seerr writes settings.json anew with whatever mode its umask leaves, and what a service makes it
+# makes with the umask of its unit: with the one systemd gives it, others on the host could read the
+# API keys in that file.
+test_both_units_keep_what_their_service_writes_private() {
+    fx_ours standalone; SEERR_NODE_BIN="$HOME/.fake/bin/node"
+    _service 12399 10.0.0.9 > /dev/null 2>&1; t_eq 0 "$?"
+    _proxy_write 5054 12399 /usr/bin/node > /dev/null 2>&1; t_eq 0 "$?"
+    t_unit_setting seerr UMask 0077; t_unit_setting seerr-proxy UMask 0077
+}
+# systemd starts a service that failed again after a tenth of a second unless told otherwise: a Seerr
+# that dies a few seconds into each start would be started without a pause, for good
+test_both_units_wait_before_they_start_a_service_that_failed_again() {
+    fx_ours standalone; SEERR_NODE_BIN="$HOME/.fake/bin/node"
+    _service 12399 10.0.0.9 > /dev/null 2>&1; t_eq 0 "$?"
+    _proxy_write 5054 12399 /usr/bin/node > /dev/null 2>&1; t_eq 0 "$?"
+    t_unit_setting seerr Restart on-failure; t_unit_setting seerr-proxy Restart on-failure
+    t_unit_setting seerr RestartSec 5; t_unit_setting seerr-proxy RestartSec 5
+}
+test_update_gives_the_units_of_an_install_that_is_there_the_umask() {
+    s_proxy; _t_running_ours proxy; fake_unit seerr-proxy.service active enabled 4300 0
+    t_eq "" "$(cat "$HOME"/.config/systemd/user/seerr*.service | grep '^UMask=' || true)"
+    _action_update 1 0 1 > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_unit_setting seerr UMask 0077; t_unit_setting seerr-proxy UMask 0077
+}
 # The unit names an address only when Seerr listens on another one than 127.0.0.1: the proxy then
 # connects there and listens there as well. Without one it is the unit as it always was.
 test_proxy_write_names_the_address_of_seerr_only_when_it_is_not_loopback() {
@@ -2919,6 +2943,36 @@ test_update_that_is_not_made_leaves_a_stopped_seerr_that_is_not_set_up_stopped()
     t_eq "" "$(grep -E 'Starting Seerr|Undoing the change|Seerr is running' <<< "$out" || true)"
     t_eq "0||0" "$SETTINGS_UNLINK_APPS|$FAIL_KEPT_CHANGE|$SETTINGS_LOGIN_DEFAULTS"
     t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"; t_boxes_stand_alone "$(cat "$HOME/out")"
+}
+
+# While the existing setup is to be set aside, the update is never "not made after all": data in the
+# app folder is a reason to build whatever the version, so "Reinstall anyway?" is not asked, and no
+# "no" can leave the links in a Seerr that is not set up. The build sets that setup aside, links and
+# all, and the new Seerr starts without one.
+test_update_of_the_installed_release_is_made_unasked_while_the_existing_setup_is_set_aside() {
+    s_actions; _t_running_base; _t_never_finished "$HOME/seerr/config"; _t_linked "$HOME/seerr/config/settings.json"
+    _t_seerr_starts; MEDIA_USE_EXISTING=0; LATEST_RELEASE_TAG=v3.5.2
+    _can_ask() { return 0; }
+    _action_update 0 0 0 < <(printf 'n\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    local out b; out="$(t_shown < "$HOME/out")"; b="$(_t_backup_of update)"
+    t_eq "" "$(grep -E 'Reinstall anyway|Skipping reinstall' <<< "$out" || true)"; t_called '^build'
+    # No key of an app is in the Seerr that runs now, and the setup with its links is in the backup
+    t_eq "" "$(_t_app_keys)"; _t_no_old_key_in "$(_t_settings)"
+    t_eq "$T_OLD_KEYS_JOINED" "$(_t_app_keys "$b/app-config/settings.json")" "the keys in the backup"
+    t_contains "$out" "The existing setup in $HOME/seerr/config was not used"
+    t_eq "1" "$(_t_app_count 'config.unused-*')"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+}
+# The same holds for every setup in the app folder, also one that is carried over: the links of a
+# Seerr that is not set up are taken out by the update itself
+test_update_of_the_installed_release_is_made_unasked_while_the_existing_setup_is_carried_over() {
+    s_actions; _t_running_base; _t_never_finished "$HOME/seerr/config"; _t_linked "$HOME/seerr/config/settings.json"
+    _t_seerr_starts; LATEST_RELEASE_TAG=v3.5.2
+    _can_ask() { return 0; }
+    _action_update 0 0 0 < <(printf 'n\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    local out; out="$(t_shown < "$HOME/out")"
+    t_eq "" "$(grep -E 'Reinstall anyway|Skipping reinstall' <<< "$out" || true)"; t_called '^build'
+    t_eq "" "$(_t_app_keys)"; _t_no_old_key_in "$(_t_settings)"
+    t_eq "1" "$(_t_app_count 'config.adopted-*')"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
 }
 
 # Without a terminal the answer is no as well

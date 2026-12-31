@@ -24,7 +24,7 @@ test_running_without_a_terminal_is_refused() {
 test_preflight_names_a_command_that_is_missing() {
     ( _preflight ) > /dev/null 2>&1; t_eq 0 "$?"
     local missing out
-    for missing in curl jq cmp find ln mktemp; do
+    for missing in curl jq cmp find ln mktemp timeout; do
         T_MISSING="$missing"
         # shellcheck disable=SC2329 # called by seerr.sh
         command() { [[ "${1:-}" != "-v" || "${2:-}" != "$T_MISSING" ]] || return 1; builtin command "$@"; }

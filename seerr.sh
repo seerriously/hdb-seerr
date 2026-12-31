@@ -11,6 +11,8 @@ readonly LOG_DIR="$HOME/.logs"
 readonly INSTALL_DIR="$HOME/.install"
 readonly LEDGER_FILE="$CONFIG_DIR/install.conf"
 readonly SEERR_NVM_REPO="nvm-sh/nvm"
+# Seconds that nvm's installer is given to install or update nvm
+NVM_INSTALL_LIMIT=300
 readonly SEERR_BUILD_CPUS="6"
 readonly SEERR_REPO="seerr-team/seerr"
 # Where the base script's installs keep their data: inside the app folder
@@ -18,6 +20,8 @@ readonly LEGACY_CONFIG_DIR="$SEERR_DIR/config"
 readonly BACKUP_ROOT="$HOME/.config/seerr-backups"
 readonly LOCK_FILE="$BACKUP_ROOT/.lock"
 readonly MARKER_FILE="$BACKUP_ROOT/.in-progress"
+# An unfinished change older than this many minutes is not undone unasked while Seerr works
+readonly RECOVER_ASK_MINUTES=60
 # Every temporary file this script makes in a data folder begins with this: a name that no user and
 # no Seerr gives a file. A clean-up removes files with this name and no others.
 readonly WORK_PREFIX=".seerr-work."
@@ -920,7 +924,7 @@ _repeat_char() {
 _preflight() {
 	local missing=()
 	local cmd
-	for cmd in curl jq tar ss systemctl awk sed grep comm seq shuf cmp find ln mktemp; do
+	for cmd in curl jq tar ss systemctl awk sed grep comm seq shuf cmp find ln mktemp timeout; do
 		if ! command -v "$cmd" > /dev/null 2>&1; then
 			missing+=("$cmd")
 		fi
@@ -1576,14 +1580,20 @@ _backup_list() {
 # Remove the backups that are no longer needed. Kept: the newest three of each kind, the newest full
 # one taken while the checks passed, all that hold data from a folder that was not in use, all that
 # hold a setup the user chose not to use, all from before the links to the apps were taken out of a
-# Seerr that is not set up, and the one taken last. A link, a renamed folder and a folder of a kind
-# this script does not know are left alone and not counted.
+# Seerr that is not set up, the newest one that an uninstall took, and the one taken last. An
+# uninstall leaves nothing of Seerr but its backup, which can be the only copy of the user's data: it
+# stays until a later uninstall takes one in its place. What made a backup is read from its manifest
+# (ACTION). A link, a renamed folder and a folder of a kind this script does not know are left alone
+# and not counted.
 _backup_prune() {
-	local dir keep full=0 settings=0 passed=0
+	local dir keep full=0 settings=0 passed=0 uninstall=0
 	while IFS= read -r dir; do
 		[[ -n $dir && ! -L $dir ]] || continue
 		_is_dated "$dir" || continue
 		keep=0
+		if [[ $uninstall -eq 0 && "$(_manifest_get "$dir" ACTION)" == "uninstall" ]]; then
+			uninstall=1 keep=1
+		fi
 		case "$(_manifest_get "$dir" KIND)" in
 			full)
 				full=$((full + 1))
@@ -2142,8 +2152,17 @@ _sqlite_ensure() {
 _load_nvm() {
 	NVM_DIR="$([ -z "${XDG_CONFIG_HOME-}" ] && printf %s "${HOME}/.nvm" || printf %s "${XDG_CONFIG_HOME}/nvm")"
 	export NVM_DIR
+	[[ -s "$NVM_DIR/nvm.sh" ]] || return 1
+	# nvm is not written for "set -u", and this script moves to each new release of it: an nvm.sh
+	# that reads an unset variable while it is loaded would end the script here, on every run. It
+	# has to be loaded into this shell, so "set -u" is switched off for the load and on again
+	# whatever the load came to.
+	local loaded=0
+	set +u
 	# shellcheck disable=SC1091
-	[[ -s "$NVM_DIR/nvm.sh" ]] && \. "$NVM_DIR/nvm.sh"
+	\. "$NVM_DIR/nvm.sh" || loaded=$?
+	set -u
+	return "$loaded"
 }
 
 # Print the version the loaded nvm says it is, without a "v". Nothing when it does not say.
@@ -2164,7 +2183,7 @@ _nvm_version() {
 # replaced by an older one.
 _nvm_ensure() {
 	local present=0 have="" kept="The nvm that is installed" tag="" latest="" now="" failed=""
-	local nvm_script latest_num SEMVER_NUM
+	local nvm_script latest_num SEMVER_NUM installer_rc=0
 	_load_nvm
 	if [[ -s "${NVM_DIR}/nvm.sh" ]]; then
 		present=1
@@ -2204,12 +2223,24 @@ _nvm_ensure() {
 		_step "Installing nvm ${latest}..."
 	fi
 	nvm_script="$(mktemp)"
-	if ! curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+	# Neither step may hold the run up for ever: the installer fetches with git, which can wait on a
+	# network that says nothing. --foreground leaves the installer in this run's process group, so
+	# that Ctrl-C still reaches it: bash runs its trap only once the command it waits for has ended.
+	if ! curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 60 \
 		"https://raw.githubusercontent.com/${SEERR_NVM_REPO}/${tag}/install.sh" \
 		-o "$nvm_script" >> "$log" 2>&1; then
 		failed="Failed to download nvm installer"
-	elif ! bash "$nvm_script" >> "$log" 2>&1; then
-		failed="nvm failed to install"
+	else
+		timeout --foreground -k 10 "$NVM_INSTALL_LIMIT" bash "$nvm_script" >> "$log" 2>&1 || installer_rc=$?
+		case "$installer_rc" in
+			0) ;;
+			# 124 is timeout's own word for "time was up", 137 the installer killed after that
+			124 | 137)
+				failed="The nvm installer did not finish within ${NVM_INSTALL_LIMIT} seconds"
+				printf '%s and was stopped.\n' "$failed" >> "$log"
+				;;
+			*) failed="nvm failed to install" ;;
+		esac
 	fi
 	rm -f "$nvm_script"
 	# Also after an update: until it is loaded again, nvm is still the old one in this shell
@@ -2705,9 +2736,30 @@ _ombi_off_report() {
 	rm -f "$OMBI_OFF_FILE" || _warn "Could not remove $OMBI_OFF_FILE"
 }
 
+# True when the unfinished change that the marker records is old and Seerr works all the same, with
+# somebody there to ask: the marker was written more than an hour ago, this account's seerr service
+# is running, and Seerr gives its status at the address in env.conf. Somebody may then have used
+# Seerr since, and a restore would take from them what it saved. Everything else is false: a change
+# of a moment ago, a Seerr that is down, starting or answers with anything but its status, an age
+# or a port that cannot be read, and a run that cannot ask. The address is read as _wait_for_seerr
+# reads it, and not by _detect, as the install may be half changed.
+_recover_seerr_used_since() {
+	local port host
+	_can_ask || return 1
+	[[ -n "$(find "$MARKER_FILE" -maxdepth 0 -mmin "+$RECOVER_ASK_MINUTES" 2> /dev/null)" ]] || return 1
+	[[ "$(systemctl --user is-active seerr 2> /dev/null)" == "active" ]] || return 1
+	port="$(_env_conf_get PORT)"
+	host="$(_env_conf_get HOST)"
+	[[ $port =~ ^[0-9]+$ ]] || return 1
+	_chk_fetch --noproxy '*' --max-time 5 "http://${host:-127.0.0.1}:${port}/api/v1/status"
+	[[ $HTTP_CODE == "200" ]] && _is_status_reply "$HTTP_BODY"
+}
+
 # Deal with a run that was killed outright, which leaves its marker. In phase "changing" the change
 # or its undoing was not finished, so the backup is restored, before anything reads the half-changed
-# install. In phase "started" the user may have used the new state since: it is kept when the critical
+# install. Only where that change is old and Seerr works all the same is the user asked first
+# (_recover_seerr_used_since), and a no leaves everything as it is, with the backup named. In phase
+# "started" the user may have used the new state since: it is kept when the critical
 # checks pass, and otherwise the user decides. Whenever the change is not kept, an Ombi that the
 # killed run turned off is named with the commands that turn it on again. Needs the lock.
 # $1 = 1 when the user has set the unfinished change aside: its marker is then left as it is, for
@@ -2750,6 +2802,24 @@ _recover_killed_run() {
 	when="$(_backup_time "$BACKUP_DIR")"
 
 	if [[ $phase != "started" ]]; then
+		if _recover_seerr_used_since; then
+			question="An earlier change ($action, $when) was interrupted and never finished, but Seerr runs and answers."
+			question+=" A restore puts back what was there before that change, and copies aside what Seerr has saved since."
+			question+=" Without it, Seerr stays as that change left it."
+			_ask_yes "$question Restore the backup from before it?"
+			case $? in
+				0) ;;
+				1)
+					_marker_clear || _warn "Could not remove $MARKER_FILE"
+					_info "Nothing was restored. The backup from before that change is in $BACKUP_DIR"
+					# What that run turned off of Ombi is recorded nowhere else by now. The run goes
+					# on and says it, unless Seerr works behind the proxy (_ombi_off_report).
+					[[ -z $ombi ]] || { mkdir -p "$BACKUP_ROOT" && printf '%s\n' "$ombi" > "$OMBI_OFF_FILE"; } 2> /dev/null
+					return 0
+					;;
+				*) _fail "An earlier change ($action, $when) was interrupted, and no answer could be read. Run this script again to decide about $BACKUP_DIR. Nothing was changed." ;;
+			esac
+		fi
 		_warn "An earlier change ($action) was interrupted: restoring the backup from $when"
 		_recover_restore
 		# Given up on: a build that was killed is then still in the app folder
@@ -4720,11 +4790,13 @@ _detect_installed_apps_label() {
 }
 
 # GET a Radarr/Sonarr API endpoint. The key goes to curl on stdin (-H @-), never on its command
-# line, so other users on the host cannot read it from the process list.
+# line, so other users on the host cannot read it from the process list. A redirect is not followed:
+# curl would repeat the key to whatever host it names. What comes back from one is no answer of the
+# app, and the callers take nothing but the JSON they asked for.
 _arr_api_get() {
 	local host="$1" url="$2" key="$3"
 	# Never through a proxy named in the environment: it would be sent the key
-	local opts=(-fsSL --noproxy '*' --max-time 5)
+	local opts=(-fsS --noproxy '*' --max-time 5)
 	# A loopback instance normally has a self-signed certificate; verify any other host
 	case "$host" in
 		127.0.0.1 | localhost | ::1 | "[::1]") opts+=(-k) ;;
@@ -4978,10 +5050,11 @@ _arr_answers() {
 }
 
 # True when Tautulli answers at the URL with the key. The key goes to curl on stdin, never on its
-# command line, so other users on the host cannot read it from the process list.
+# command line, so other users on the host cannot read it from the process list. A redirect is not
+# followed, as it would be sent the key: a Tautulli that answers with one does not answer here.
 # $1 = host  $2 = URL  $3 = key
 _tautulli_answers() {
-	local opts=(-fsSL --noproxy '*' --max-time 5 -G) reply
+	local opts=(-fsS --noproxy '*' --max-time 5 -G) reply
 	case "$1" in
 		127.0.0.1 | localhost | ::1 | "[::1]") opts+=(-k) ;;
 	esac
@@ -6395,6 +6468,12 @@ _check_linger() {
 }
 
 # Write seerr.service in this script's form  $1 = the node to run it with
+# UMask: Seerr writes settings.json, which holds API keys, anew with the mode its umask leaves, so
+# the 600 this script gives the file would not last under the umask systemd gives a service.
+# RestartSec: without it systemd starts a service that failed again after a tenth of a second, and a
+# Seerr that dies a few seconds into each start is started over and over without a pause. With the
+# pause such a service is "activating" between two starts, which _wait_for_seerr, the first sign-in
+# and Status / Help each read as not running yet.
 _write_seerr_unit() {
 	local node_bin="$1"
 	mkdir -p "$SYSTEMD_DIR" || return 1
@@ -6409,6 +6488,8 @@ EnvironmentFile=${SEERR_DIR}/env.conf
 Environment=NODE_ENV=production
 Type=exec
 Restart=on-failure
+RestartSec=5
+UMask=0077
 WorkingDirectory=${SEERR_DIR}
 ExecStart=${node_bin} dist/index.js
 StandardOutput=append:${LOG_DIR}/seerr-runtime.log
@@ -6417,6 +6498,18 @@ StandardError=append:${LOG_DIR}/seerr-runtime.log
 [Install]
 WantedBy=default.target
 EOF
+}
+
+# Bring seerr.service to the form this script writes today, for an action that builds nothing: what
+# a later version of the script adds to the unit reaches an install by it. Status 0 when the unit
+# was in that form already, 1 when it was written anew, which Seerr is given by its next start, and
+# 2 when it could not be written.  $1 = the node to run it with
+_seerr_unit_refresh() {
+	local file="$SYSTEMD_DIR/seerr.service" before=""
+	[[ ! -f $file ]] || before="$(cksum < "$file")"
+	_write_seerr_unit "$1" || return 2
+	[[ "$(cksum < "$file")" != "$before" ]] || return 0
+	return 1
 }
 
 # Write seerr.service and env.conf, then enable and restart Seerr. It does not wait for Seerr to
@@ -6518,6 +6611,8 @@ Environment=TARGET_PORT=${target_port}
 Environment=BASE_PATH=${OMBI_BASE_PATH}
 ${addresses}Type=exec
 Restart=on-failure
+RestartSec=5
+UMask=0077
 ExecStart=${node_bin} ${SEERR_DIR}/proxy.mjs
 StandardOutput=append:${LOG_DIR}/seerr-proxy.log
 StandardError=append:${LOG_DIR}/seerr-proxy.log
@@ -7116,10 +7211,13 @@ _action_update() {
 				# is not set up. They are taken out here, as a change of their own, where Seerr or
 				# its settings say so. Seerr is asked only where its settings hold a link. One that
 				# was not running is left stopped: nothing here tells anybody to sign in to it.
+				# No existing setup that is to be set aside is met here, which that change would set
+				# aside without a build: data in the app folder is built over unasked (the
+				# condition above), so the question was not put.
 				if [[ -n "$(_auto_config_links_held)" ]]; then
 					_media_existing_detect
 					_media_seerr_state 2
-					[[ $MEDIA_SEERR_SET_UP != "0" ]] || _media_replaces_existing || _auto_config_unlink_alone 1
+					[[ $MEDIA_SEERR_SET_UP != "0" ]] || _auto_config_unlink_alone 1
 				fi
 				_lock_release
 				return 0
@@ -7511,14 +7609,15 @@ _action_route_note() {
 }
 
 # Serve Seerr at the Ombi route: env.conf, settings.json, the proxy and its unit, as one change that
-# is undone when it leaves Seerr worse. An install made by the original script is taken over without
-# a build: its data is carried to ~/.config/seerr first. Ombi is turned off only after a yes at a
-# terminal, and only once nothing that is asked or checked can still end the action. Seerr is
-# restarted only when what it reads at its start has changed. Status 1 when Seerr does not answer
-# through the proxy afterwards.
+# is undone when it leaves Seerr worse. Seerr's own unit is brought to the form this script writes
+# today as well. An install made by the original script is taken over without a build: its data is
+# carried to ~/.config/seerr first. Ombi is turned off only after a yes at a terminal, and only once
+# nothing that is asked or checked can still end the action. Seerr is restarted only when what it
+# reads at its start, or its unit, has changed. Status 1 when Seerr does not answer through the
+# proxy afterwards.
 _action_proxy() {
 	local node_bin="" proxy_port="" target_port="" has_route=1 ombi_off=0 env_before="" restart=0
-	local host="127.0.0.1"
+	local host="127.0.0.1" why_stopped="Stopping Seerr, which is started again with its service unit brought up to date..."
 
 	_txn_prepare proxy 1
 	TXN_OMBI_TURNING_OFF=0
@@ -7584,13 +7683,24 @@ _action_proxy() {
 	fi
 	# The proxy connects to this address, also for an install that listened on every interface
 	_env_conf_set "$target_port" "$host" || _fail "Could not update $SEERR_DIR/env.conf"
-	[[ -f "$SEERR_DIR/env.conf" && "$(cksum < "$SEERR_DIR/env.conf")" == "$env_before" ]] || restart=1
+	if [[ ! -f "$SEERR_DIR/env.conf" || "$(cksum < "$SEERR_DIR/env.conf")" != "$env_before" ]]; then
+		restart=1
+		why_stopped="Stopping Seerr, which moves to ${host}:${target_port}..."
+	fi
+	# Seerr's own unit in today's form, as an update leaves it. systemd reads it with the proxy's
+	# unit (_proxy_write), before Seerr is started below.
+	_seerr_unit_refresh "$node_bin"
+	case $? in
+		0) ;;
+		1) restart=1 ;;
+		*) _fail "Could not write $SYSTEMD_DIR/seerr.service" ;;
+	esac
 
-	# Seerr reads env.conf only when it starts, so a new one takes a restart. It is stopped here and
-	# started below, once: _settings_apply would stop and start a running Seerr for its own write,
-	# only for it to be restarted again.
+	# Seerr reads env.conf only when it starts, and is given its unit then, so a new one of either
+	# takes a restart. It is stopped here and started below, once: _settings_apply would stop and
+	# start a running Seerr for its own write, only for it to be restarted again.
 	if [[ $restart -eq 1 ]] && ! _seerr_is_stopped; then
-		_step "Stopping Seerr, which moves to ${host}:${target_port}..."
+		_step "$why_stopped"
 		systemctl --user stop seerr 2> /dev/null
 		_seerr_is_stopped || _fail "Seerr could not be stopped"
 	fi

@@ -612,6 +612,51 @@ test_app_probes_never_go_through_a_proxy() {
     t_eq "" "$(grep '^curl ' "$HOME/.fake/calls" | grep -v -- '--noproxy \* ' || true)"
 }
 
+# curl repeats a key to whatever host a redirect names: a header it was given, and a query the
+# redirect keeps. So no redirect is followed where a key is sent, and an app that answers with one
+# does not answer there.
+test_radarr_that_answers_with_a_redirect_is_not_followed_with_the_key() {
+    fx_ours standalone
+    fake_http '127.0.0.1:7878/api/v3/system/status' 307 'http://other.test:7878/api/v3/system/status'
+    fake_http 'other.test:7878/api/v3/system/status' 200 '{"version":"5"}'
+    ! _arr_answers 127.0.0.1 http://127.0.0.1:7878 KEY1 || _t_die "took a redirect for an answer"
+    t_called '^curl .*http://127\.0\.0\.1:7878/api/v3/system/status$'
+    t_not_called 'other\.test'
+    t_eq 1 "$(grep -c 'X-Api-Key: KEY1' "$HOME/.fake/curl_stdin")"
+}
+
+test_tautulli_that_answers_with_a_redirect_is_not_followed_with_the_key() {
+    fx_ours standalone
+    fake_http '127.0.0.1:8181/api/v2' 302 'http://other.test:8181/api/v2'
+    fake_http 'other.test:8181/api/v2' 200 "$OK_REPLY"
+    ! _tautulli_answers 127.0.0.1 http://127.0.0.1:8181 TKEY || _t_die "took a redirect for an answer"
+    t_called '^curl .*http://127\.0\.0\.1:8181/api/v2$'
+    t_not_called 'other\.test'
+}
+
+# Radarr sends a request that lacks its URL base on to the same path under it, so a link stored
+# without the base answered only through that redirect. It now counts as one that does not answer,
+# and is repaired to the address the app's own config names.
+test_link_that_answers_only_through_a_redirect_is_repaired_to_the_apps_own_address() {
+    s_radarr; put_radarr "[$(jq -c '.hostname="127.0.0.1"|.port=7878|.useSsl=false|.baseUrl=""' <<< "$USER_LINK")]"
+    fake_http 'http://127.0.0.1:7878/api/v3/system/status' 307 "http://$ARR/system/status"
+    _settings_apply 0 1 > "$HOME/out"
+    t_contains "$(cat "$HOME/out")" "Radarr: connection repaired"
+    t_eq '127.0.0.1|7878|false|/u/radarr|KEY1' "$(jq -r '.radarr[0]|[.hostname,.port,.useSsl,.baseUrl,.apiKey]|map(tostring)|join("|")' "$(_t_settings)")"
+    t_not_called 'followed a redirect'
+}
+
+# The curl calls that do follow redirects are the downloads from GitHub, which carry no key and take
+# no redirect to anything but https
+test_only_the_downloads_follow_redirects() {
+    local line found=0
+    while IFS= read -r line; do
+        found=$((found + 1))
+        [[ "$line" == *"--proto-redir '=https'"* ]] || _t_die "follows redirects: $line"
+    done < <(grep -E 'curl |opts=' "$T_ROOT/seerr.sh" | grep -E -- '(^|[[:space:](])-[A-Za-z]*L[A-Za-z]*([[:space:])]|$)|--location')
+    ((found >= 3)) || _t_die "found only $found curl calls that follow redirects"
+}
+
 # --- Tautulli ---------------------------------------------------------------
 
 LOCAL_TAUTULLI=http://127.0.0.1:8181/u/tautulli/api/v2

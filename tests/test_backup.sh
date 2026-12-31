@@ -384,6 +384,45 @@ test_prune_keeps_the_backup_from_before_the_links_were_taken_out() {
     _backup_prune
     t_eq "20260101-000001-a 20260101-000004-a 20260101-000005-a 20260101-000006-a 20260102-000001-a 20260102-000004-a 20260102-000005-a 20260102-000006-a" "$(_backup_names)"
 }
+# The backup an uninstall keeps can be the only copy of the user's data, so the newest one is kept
+# however many backups follow it. It still counts as one of the full backups, and an older one behind
+# it goes by the rules for every backup.
+test_prune_keeps_the_newest_backup_of_an_uninstall() {
+    fx_ours standalone; mkdir -p "$BACKUP_ROOT"
+    local n
+    for n in 1 2; do
+        _fake_backup "20260101-00000$n-uninstall" full 0 0
+        echo 'ACTION=uninstall' >> "$BACKUP_ROOT/20260101-00000$n-uninstall/manifest"
+    done
+    for n in 3 4 5 6; do
+        _fake_backup "20260101-00000$n-update" full 0 0
+        echo 'ACTION=update' >> "$BACKUP_ROOT/20260101-00000$n-update/manifest"
+    done
+    BACKUP_DIR=""
+    _backup_prune
+    t_eq "20260101-000002-uninstall 20260101-000004-update 20260101-000005-update 20260101-000006-update" "$(_backup_names)"
+    # Again, as after every later change: it stays
+    _fake_backup 20260101-000007-update full 0 0; _fake_backup 20260101-000008-auto-config settings 0 0
+    _backup_prune
+    t_eq "20260101-000002-uninstall 20260101-000005-update 20260101-000006-update 20260101-000007-update 20260101-000008-auto-config" "$(_backup_names)"
+}
+# What made a backup is read from its manifest, as _backup_create writes it, not from its name
+test_prune_knows_the_backup_of_an_uninstall_by_its_manifest() {
+    fx_ours standalone; _detect; fake_clock
+    _backup_create uninstall full > /dev/null; t_eq 0 "$?"
+    local n kept="$BACKUP_DIR"
+    t_eq "uninstall" "$(_manifest_get "$kept" ACTION)"
+    for n in 1 2 3 4; do
+        fake_clock_step 60
+        _backup_create update full > /dev/null; t_eq 0 "$?" "backup $n"
+    done
+    _fake_backup 20200101-000001-uninstall full 0 0     # named like one, and made by another action
+    echo 'ACTION=update' >> "$BACKUP_ROOT/20200101-000001-uninstall/manifest"
+    BACKUP_DIR=""
+    _backup_prune
+    t_file "$kept/manifest"; t_nofile "$BACKUP_ROOT/20200101-000001-uninstall"
+    t_eq 4 "$(_backup_list | wc -l | tr -d ' ')"
+}
 test_backup_mark_adds_one_line_with_the_key_to_the_manifest() {
     fx_ours standalone; _detect; _backup_create update settings; t_eq 0 "$?"
     local before; before="$(< "$BACKUP_DIR/manifest")"

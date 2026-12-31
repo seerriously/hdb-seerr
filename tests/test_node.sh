@@ -228,6 +228,39 @@ test_deps_runs_every_nvm_command_under_nvms_own_rules() {
     t_eq "$HOME/.fake/bin/node" "$SEERR_NODE_BIN"
 }
 
+# The script brings nvm to each new release, and a later nvm.sh may read an unset variable while it is
+# loaded, as the commands of today's already do. Under "set -u" that would end the script.
+test_load_nvm_loads_an_nvm_that_reads_an_unset_variable() {
+    s_nvm
+    # shellcheck disable=SC2016 # the text of the nvm.sh that is written
+    printf '%s\n' ': "$S_NVM_NEVER_SET"' 'printf "nvm.sh loaded\n" >> "$HOME/.fake/calls"' > "$HOME/.nvm/nvm.sh"
+    # not in a subshell, so that what _load_nvm leaves behind can be seen
+    _load_nvm; t_eq 0 "$?"
+    t_called '^nvm\.sh loaded$'
+    [[ $- == *u* ]] || _t_die "set -u was left off"
+}
+
+test_load_nvm_switches_set_u_on_again_when_nvm_does_not_load() {
+    s_nvm
+    # shellcheck disable=SC2016 # the text of the nvm.sh that is written
+    printf '%s\n' ': "$S_NVM_NEVER_SET"' 'return 3' > "$HOME/.nvm/nvm.sh"
+    _load_nvm; t_eq 3 "$?"
+    [[ $- == *u* ]] || _t_die "set -u was left off"
+    rm -rf "$HOME/.nvm"
+    _load_nvm; t_eq 1 "$?"
+    [[ $- == *u* ]] || _t_die "set -u was left off"
+}
+
+test_deps_goes_on_with_an_nvm_that_reads_an_unset_variable_while_loading() {
+    fx_ours standalone; s_nvm 0.42.0; s_nvm_latest v0.42.0
+    # shellcheck disable=SC2016 # the text of the nvm.sh that is written
+    printf '%s\n' ': "$S_NVM_NEVER_SET"' > "$HOME/.nvm/nvm.sh"
+    REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
+    local out; out="$(_deps)"; t_eq 0 "$?"
+    t_contains "$out" "nvm 0.42.0 is the latest release"
+    t_called '^nvm install -b v22\.24\.0$'
+}
+
 test_deps_says_which_nvm_step_failed() {
     fx_ours standalone; s_nvm; REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
     local step out
@@ -482,6 +515,41 @@ test_deps_keeps_the_nvm_that_is_there_when_the_update_fails() {
     done
     t_contains "$(cat "$log")" "fatal: unable to access the repository"
     t_called '^nvm install -b v22\.24\.0$'
+}
+
+# nvm's installer fetches with git, which can wait for ever on a network that says nothing. The fake
+# installer is run by a real bash under the real timeout.
+test_deps_keeps_the_nvm_that_is_there_when_its_installer_does_not_end() {
+    fx_ours standalone; s_nvm 0.40.3; s_nvm_latest v0.42.0
+    s_nvm_installer v0.42.0 200 "exec sleep 20"
+    REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
+    # shellcheck disable=SC2034 # read by seerr.sh
+    NVM_INSTALL_LIMIT=1
+    local out; out="$(_deps)"; t_eq 0 "$?"
+    t_contains "$out" "nvm could not be updated to 0.42.0"
+    t_contains "$out" "see $log"
+    t_contains "$out" "nvm 0.40.3 is kept as it is"
+    [[ "$out" != *"nvm updated"* ]] || _t_die "called an update: $out"
+    t_contains "$(cat "$log")" "The nvm installer did not finish within 1 second"
+    t_called '^nvm install -b v22\.24\.0$'
+}
+
+test_deps_stops_when_there_is_no_nvm_and_its_installer_does_not_end() {
+    fx_ours standalone; s_nvm; rm -rf "$HOME/.nvm"; s_nvm_latest v0.42.0
+    s_nvm_installer v0.42.0 200 "exec sleep 20"
+    REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
+    # shellcheck disable=SC2034 # read by seerr.sh
+    NVM_INSTALL_LIMIT=1
+    local out; out="$( (_deps) 2>&1 )"; t_eq 1 "$?"
+    t_contains "$out" "The nvm installer did not finish within 1 second"
+    t_not_called '^nvm (install|use|which|ls-remote)'
+}
+
+test_deps_gives_the_download_of_the_nvm_installer_a_time_limit() {
+    fx_ours standalone; s_nvm 0.40.3; s_nvm_release v0.42.0
+    REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
+    _deps > /dev/null; t_eq 0 "$?"
+    t_called '^curl .*--max-time [1-9][0-9]* .*nvm-sh/nvm/v0\.42\.0/install\.sh'
 }
 
 # The installer ended well and nvm still says the old version: said as it is, not as an update

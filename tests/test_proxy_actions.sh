@@ -215,12 +215,48 @@ test_proxy_stops_ombi_when_it_holds_the_port_without_its_usual_process() {
 test_proxy_twice_restarts_nothing_the_second_time() {
     p_running_ours proxy
     _action_proxy > /dev/null 2>&1; t_eq 0 "$?"
-    local s e; s="$(p_sum "$(p_settings)")"; e="$(p_sum "$HOME/seerr/env.conf")"
+    local s e u; s="$(p_sum "$(p_settings)")"; e="$(p_sum "$HOME/seerr/env.conf")"
+    u="$(p_sum "$HOME/.config/systemd/user/seerr.service")"
     : > "$HOME/.fake/calls"; _action_proxy > "$HOME/out" 2>&1; t_eq 0 "$?"
     t_not_called '^systemctl --user (stop|start|restart) seerr$'; t_not_called '^sudo box'
     t_eq "$s" "$(p_sum "$(p_settings)")"; t_eq "$e" "$(p_sum "$HOME/seerr/env.conf")"
+    t_eq "$u" "$(p_sum "$HOME/.config/systemd/user/seerr.service")"
     t_contains "$(cat "$HOME/out")" "settings.json was not changed"; t_contains "$(cat "$HOME/out")" "Ready:"
     t_eq "settings" "$(_manifest_get "$(_backup_list | head -n1)" KIND)"
+}
+
+# Configure Subpath Proxy builds nothing, and still brings both units to the form the script writes
+# today: what a later version of the script adds to a unit reaches an install without a build. Seerr
+# is given its unit by a start, so it is restarted for that, once.
+test_proxy_gives_the_units_of_an_install_that_is_there_the_umask() {
+    p_running_ours proxy
+    t_eq "" "$(cat "$HOME"/.config/systemd/user/seerr*.service | grep '^UMask=' || true)"
+    _action_proxy > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_unit_setting seerr UMask 0077; t_unit_setting seerr-proxy UMask 0077
+    t_contains "$(cat "$HOME/.config/systemd/user/seerr.service")" "ExecStart=$HOME/.fake/bin/node dist/index.js"
+    # Again with nothing else left to change: the units of an earlier version alone are the reason
+    sed -i '/^UMask=/d' "$HOME"/.config/systemd/user/seerr*.service; : > "$HOME/.fake/calls"
+    _action_proxy > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_unit_setting seerr UMask 0077; t_unit_setting seerr-proxy UMask 0077
+    t_contains "$(cat "$HOME/out")" "settings.json was not changed"
+    t_eq 1 "$(p_count '^systemctl --user stop seerr$')"; t_eq 1 "$(p_count '^systemctl --user (start|restart) seerr$')"
+    # systemd reads the units before Seerr is started with them
+    local reload start
+    reload="$(grep -nE '^systemctl --user daemon-reload' "$HOME/.fake/calls" | tail -n 1 | cut -d: -f1)"
+    start="$(grep -nE -m1 '^systemctl --user restart seerr$' "$HOME/.fake/calls" | cut -d: -f1)"
+    ((reload < start)) || _t_die "expected the units to be read ($reload) before Seerr is started ($start)"
+    t_eq "active active" "$(systemctl --user is-active seerr) $(systemctl --user is-active seerr-proxy)"
+}
+# A change that is undone puts the unit back as it was
+test_proxy_that_is_undone_puts_seerrs_unit_back() {
+    p_running_ours proxy
+    local unit; unit="$(p_sum "$HOME/.config/systemd/user/seerr.service")"
+    systemctl() { [[ "$*" != "--user restart seerr-proxy" ]] || return 1; t_systemctl "$@"; }
+    ( _action_proxy ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "seerr-proxy.service could not be started"
+    t_contains "$(cat "$HOME/out")" "The change was undone"
+    t_eq "$unit" "$(p_sum "$HOME/.config/systemd/user/seerr.service")"
+    t_eq "active" "$(systemctl --user is-active seerr)"
 }
 
 # A new address and new settings together cost one restart, not one for each

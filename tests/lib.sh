@@ -765,7 +765,7 @@ _t_secret_env() {
 
 _t_curl() {
     _t_record "curl $*"
-    local url="" out="" format="" fail=0 stdin_header=0 stdin_data=0 method="GET" jar=""
+    local url="" out="" format="" fail=0 follow=0 stdin_header=0 stdin_data=0 method="GET" jar=""
     local arg opt val cluster
     # What curl was given in its environment that it must never have, as "curl:<names>" in
     # $HOME/.fake/env. Nothing is written for a call without one.
@@ -777,6 +777,7 @@ _t_curl() {
         opt="" val=""
         case "$arg" in
             --fail) fail=1 ;;
+            --location) follow=1 ;;
             --output | --write-out | --header | --max-time | --connect-timeout | --noproxy | --proto | --proto-redir | \
             --data | --data-raw | --data-binary | --request | --retry | --retry-delay | --user-agent | \
             --cookie | --cookie-jar)
@@ -792,6 +793,7 @@ _t_curl() {
                     cluster="${cluster:1}"
                     case "$opt" in
                         -f) fail=1 ;;
+                        -L) follow=1 ;;
                         -o | -w | -H | -X | -d | -m | -u | -A | -b | -c)
                             if [[ -n "$cluster" ]]; then
                                 val="$cluster"
@@ -830,34 +832,44 @@ _t_curl() {
         cat > "$HOME/.fake/sent/$sent/body"
     fi
 
-    local n=1 rule="" match
-    while [[ -d "$HOME/.fake/http/$n" ]]; do
-        match="$(< "$HOME/.fake/http/$n/match")"
-        n=$((n + 1))
-        if [[ "$match" =~ ^(GET|POST|PUT|DELETE)\ (.*)$ ]]; then
-            [[ "${BASH_REMATCH[1]}" == "$method" ]] || continue
-            match="${BASH_REMATCH[2]}"
-        fi
-        if [[ "$match" == *'$' ]]; then
-            [[ "$url" == *"${match%?}" ]] || continue
-        elif [[ "$url" != *"$match"* ]]; then
-            continue
-        fi
-        rule="$HOME/.fake/http/$((n - 1))"
-    done
-    # A rule with more replies than one gives them in turn
-    if [[ -n "$rule" && -d "$rule/then" ]]; then
-        local turn=0
-        [[ ! -f "$rule/turn" ]] || turn="$(< "$rule/turn")"
-        printf '%s' "$((turn + 1))" > "$rule/turn"
-        while ((turn > 0)) && [[ ! -d "$rule/then/$turn" ]]; do
-            turn=$((turn - 1))
+    local n rule match turn hops=0 status rc=0
+    while :; do
+        n=1 rule=""
+        while [[ -d "$HOME/.fake/http/$n" ]]; do
+            match="$(< "$HOME/.fake/http/$n/match")"
+            n=$((n + 1))
+            if [[ "$match" =~ ^(GET|POST|PUT|DELETE)\ (.*)$ ]]; then
+                [[ "${BASH_REMATCH[1]}" == "$method" ]] || continue
+                match="${BASH_REMATCH[2]}"
+            fi
+            if [[ "$match" == *'$' ]]; then
+                [[ "$url" == *"${match%?}" ]] || continue
+            elif [[ "$url" != *"$match"* ]]; then
+                continue
+            fi
+            rule="$HOME/.fake/http/$((n - 1))"
         done
-        ((turn == 0)) || rule="$rule/then/$turn"
-    fi
+        # A rule with more replies than one gives them in turn
+        if [[ -n "$rule" && -d "$rule/then" ]]; then
+            turn=0
+            [[ ! -f "$rule/turn" ]] || turn="$(< "$rule/turn")"
+            printf '%s' "$((turn + 1))" > "$rule/turn"
+            while ((turn > 0)) && [[ ! -d "$rule/then/$turn" ]]; do
+                turn=$((turn - 1))
+            done
+            ((turn == 0)) || rule="$rule/then/$turn"
+        fi
+        status="000"
+        [[ -z "$rule" ]] || status="$(< "$rule/status")"
+        # Told to follow redirects (-L), curl asks the address a redirect names next, and repeats to
+        # it the headers it was given, a key among them. That request is recorded as one of its own,
+        # and its answer is the answer.
+        [[ "$follow" -eq 1 && "$status" == 30[12378] && "$hops" -lt 5 ]] || break
+        url="$(< "$rule/body")"
+        hops=$((hops + 1))
+        _t_record "curl followed a redirect to $url"
+    done
 
-    local status="000" rc=0
-    [[ -z "$rule" ]] || status="$(< "$rule/status")"
     if [[ "$status" == "000" ]]; then
         rule="" rc=7
     else
@@ -1017,6 +1029,13 @@ t_contains() {
 
 t_called() {
     grep -Eq -- "$1" "$HOME/.fake/calls" 2>/dev/null || _t_die "expected a call matching $1"
+}
+
+# Fails unless the [Service] section of a user unit holds the setting once, with this value
+# $1 = unit name without .service  $2 = the setting  $3 = its value
+t_unit_setting() {
+    t_eq "$2=$3" "$(sed -n '/^\[Service\]$/,/^\[Install\]$/p' "$HOME/.config/systemd/user/$1.service" | grep "^$2=")" \
+        "$2 in $1.service"
 }
 
 # Print what was printed as a terminal shows it: without a row that was taken away again (the row
