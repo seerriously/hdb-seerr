@@ -61,12 +61,12 @@ test_takeover_reads_the_lock_again() {
     t_nofile "$LOCK_FILE.takeover"
 }
 
-test_stale_lock_is_taken_over() {                         # Review Focus 4
+test_stale_lock_is_taken_over() {
     mkdir -p "$BACKUP_ROOT"; echo "1 1" > "$LOCK_FILE"     # pid 1 is alive but did not write this lock
     _lock_acquire; t_eq 0 "$?"; t_eq "$$ 1000" "$(cat "$LOCK_FILE")"
 }
 
-test_lock_of_a_pid_now_used_by_another_program_is_stale() { # Review Focus 4
+test_lock_of_a_pid_now_used_by_another_program_is_stale() {
     _fake_process 900
     mkdir -p "$BACKUP_ROOT"; echo "4321 500" > "$LOCK_FILE"
     _lock_acquire; t_eq 0 "$?"; t_eq "$$ 1000" "$(cat "$LOCK_FILE")"

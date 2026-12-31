@@ -455,7 +455,7 @@ test_standalone_mode_changes_nothing() {
     _settings_apply 0 0 >/dev/null; t_eq "0" "$SETTINGS_CHANGED"       # the user's own URL and proxy setting are not undone
 }
 
-test_invalid_settings_are_never_merged_into() {             # Review Focus 3
+test_invalid_settings_are_never_merged_into() {
     s_radarr
     local bad
     for bad in '[]' 'null' '' '{broken'; do

@@ -1,14 +1,10 @@
 #!/bin/bash
 # Editing env.conf, and carrying the data of an older install from ~/seerr/config to ~/.config/seerr.
 
-# Make $2 a link to the folder $1. Git Bash copies on "ln -s", so a junction is used there.
+# Make $2 a link to the folder $1
 _link_folder() {
-    ln -s "$1" "$2" 2>/dev/null
-    [[ -L "$2" ]] && return 0
-    rm -rf "$2"
-    command -v cygpath >/dev/null 2>&1 || return 1
-    cmd /c "mklink /J $(cygpath -w "$2") $(cygpath -w "$1")" > /dev/null 2>&1
-    [[ -L "$2" ]]
+    ln -s "$1" "$2" || _t_die "could not make $2 a link to $1"
+    [[ -L "$2" ]] || _t_die "$2 is not a link"
 }
 
 # The name, size and checksum of every file below both data folders
@@ -91,7 +87,7 @@ test_env_conf_set_creates_a_missing_file() {
     _env_conf_set 2725 127.0.0.1; t_eq 0 "$?"
     t_eq "$(printf '# Specify on which port to listen\nPORT=2725\nCONFIG_DIRECTORY=%s\nHOST=127.0.0.1' "$HOME/.config/seerr")" \
         "$(cat "$HOME/seerr/env.conf")"
-    command -v cygpath >/dev/null 2>&1 || t_eq 600 "$(stat -c %a "$HOME/seerr/env.conf")"
+    t_eq 600 "$(stat -c %a "$HOME/seerr/env.conf")"
 }
 test_env_conf_set_failed_write_leaves_the_old_file() {
     fx_base; printf 'PORT=1\nA=b\n' > "$HOME/seerr/env.conf"
@@ -325,11 +321,26 @@ test_adopting_needs_a_node_for_the_unit() {
     local before; before="$(_data_files)"
     _adopt_legacy 0 "" > /dev/null; t_eq 1 "$?"; t_eq "$before" "$(_data_files)"
 }
+# The copies into ~/.config/seerr are compared with what they were copied from before anything that
+# lies there is removed. A copy that differs ends it: the data of both folders is as it was, and no
+# copy is left. Only that comparison fails here: the ones before it, of the data with its backup,
+# are real, so that this is where it ends.
 test_failed_comparison_removes_nothing() {
-    fx_base; _detect; _backup_create update full
+    fx_base_after_proxy; sed -i '/^CONFIG_DIRECTORY=/d' "$HOME/seerr/env.conf"
+    _detect; _backup_create update full
     # shellcheck disable=SC2329 # called by seerr.sh
-    cmp() { return 1; }
-    _adopt_legacy 0 /usr/bin/node; t_eq 1 "$?"; t_file "$HOME/seerr/config/db/db.sqlite3"
+    cmp() {
+        if [[ "${!#}" == *.adopt-tmp ]]; then
+            _t_record "cmp of a copy"
+            return 1
+        fi
+        command cmp "$@"
+    }
+    _expect_refused
+    t_called '^cmp of a copy$'
+    t_contains "$(cat "$HOME/out")" "Could not copy $HOME/seerr/config/"; t_contains "$(cat "$HOME/out")" ".adopt-tmp"
+    t_eq "" "$(find "$HOME/.config/seerr" "$HOME/seerr/config" -name '*.adopt-tmp')" "copies left behind"
+    t_file "$HOME/.config/seerr/db/db.sqlite3"; t_file "$HOME/seerr/config/db/db.sqlite3"
 }
 test_legacy_file_changed_since_the_backup() {
     fx_base_after_proxy; sed -i '/^CONFIG_DIRECTORY=/d' "$HOME/seerr/env.conf"
@@ -368,7 +379,7 @@ test_data_to_set_aside_must_be_in_the_backup() {
 }
 test_one_data_folder_linked_into_the_other_is_refused() {
     fx_base; rm -r "$HOME/.config/seerr/db" 2>/dev/null
-    _link_folder "$HOME/seerr/config/db" "$HOME/.config/seerr/db" || { echo "skip: cannot link folders here"; return 0; }
+    _link_folder "$HOME/seerr/config/db" "$HOME/.config/seerr/db"
     _detect; _backup_create update full; t_eq 0 "$?"
     _expect_refused
     t_file "$HOME/seerr/config/db/db.sqlite3"

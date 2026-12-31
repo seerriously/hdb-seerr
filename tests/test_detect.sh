@@ -217,18 +217,14 @@ test_detect_unit_folder_with_an_unknown_specifier() {
     _expect 1 other config 1
     t_eq "" "$DET_DATA_DIR"
 }
-# Make $2 a link to the folder $1. Git Bash copies on "ln -s", so a junction is used there.
+# Make $2 a link to the folder $1
 _link_dir() {
-    ln -s "$1" "$2" 2>/dev/null
-    [[ -L "$2" ]] && return 0
-    rm -rf "$2"
-    command -v cygpath >/dev/null 2>&1 || return 1
-    cmd /c "mklink /J $(cygpath -w "$2") $(cygpath -w "$1")" > /dev/null 2>&1
-    [[ -L "$2" ]]
+    ln -s "$1" "$2" || _t_die "could not make $2 a link to $1"
+    [[ -L "$2" ]] || _t_die "$2 is not a link"
 }
 test_detect_link_to_the_data_folder_is_not_a_second_folder() {
     fx_ours standalone
-    _link_dir "$HOME/.config/seerr" "$HOME/alias" || { echo "skip: cannot link folders here"; return 0; }
+    _link_dir "$HOME/.config/seerr" "$HOME/alias"
     sed -i "s|^CONFIG_DIRECTORY=.*|CONFIG_DIRECTORY=$HOME/alias|" "$HOME/seerr/env.conf"
     _expect 1 home config 0
 }
@@ -247,13 +243,13 @@ _expect_linked() {
 test_detect_legacy_linked_to_home() {
     fx_ours standalone
     rm -rf "$HOME/seerr/config"
-    _link_dir "$HOME/.config/seerr" "$HOME/seerr/config" || { echo "skip: cannot link folders here"; return 0; }
+    _link_dir "$HOME/.config/seerr" "$HOME/seerr/config"
     _expect_linked "$HOME/.config/seerr"
 }
 test_detect_home_linked_to_legacy() {
     fx_base
     rm -rf "$HOME/.config/seerr"
-    _link_dir "$HOME/seerr/config" "$HOME/.config/seerr" || { echo "skip: cannot link folders here"; return 0; }
+    _link_dir "$HOME/seerr/config" "$HOME/.config/seerr"
     _expect_linked "$HOME/seerr/config"
 }
 test_detect_legacy_data_only_on_disk() {
@@ -304,7 +300,7 @@ test_detect_dangling_database_folder_is_unreadable() {
     fx_base
     rm -rf "$HOME/seerr/config/db"
     mkdir -p "$HOME/.fake/gone"
-    _link_dir "$HOME/.fake/gone" "$HOME/seerr/config/db" || { echo "skip: cannot link folders here"; return 0; }
+    _link_dir "$HOME/.fake/gone" "$HOME/seerr/config/db"
     rmdir "$HOME/.fake/gone"
     _detect; t_eq 0 "$?"
     # settings.json can still be seen, so the folder is known to hold data
@@ -315,15 +311,15 @@ test_detect_two_unreadable_folders_names_the_first() {
     fx_ours standalone
     rm -rf "$HOME/.config/seerr/db" "$HOME/seerr/config/db"
     mkdir -p "$HOME/.fake/gone"
-    _link_dir "$HOME/.fake/gone" "$HOME/.config/seerr/db" || { echo "skip: cannot link folders here"; return 0; }
-    _link_dir "$HOME/.fake/gone" "$HOME/seerr/config/db" || { echo "skip: cannot link folders here"; return 0; }
+    _link_dir "$HOME/.fake/gone" "$HOME/.config/seerr/db"
+    _link_dir "$HOME/.fake/gone" "$HOME/seerr/config/db"
     rmdir "$HOME/.fake/gone"
     _detect
     _expect_unreadable_refusal "$CONFIG_DIR"
 }
 test_detect_locked_data_folder_is_unreadable() {
-    if command -v cygpath >/dev/null 2>&1 || [[ "$EUID" -eq 0 ]]; then
-        echo "skip: chmod 000 does not take away access here"
+    if [[ "$EUID" -eq 0 ]]; then
+        echo "skip: the tests run as root, from whom chmod takes no access away"
         return 0
     fi
     fx_base

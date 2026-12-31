@@ -47,7 +47,8 @@ _t_tree() {
 # Ombi's state.
 _t_no_state_change() {
     t_not_called '^systemctl( --user)? (start|stop|restart|enable|disable|daemon-reload|reload|reset-failed|mask|kill)( |$)'
-    t_not_called '^(pkill|kill) '
+    # Asking whether a process is there (kill -0) sends it nothing
+    t_eq "" "$(grep -E '^(pkill|kill) ' "$HOME/.fake/calls" 2> /dev/null | grep -v '^kill -0 ' || true)" "signals sent"
     t_not_called '^loginctl (enable|disable)'
     t_eq "" "$(grep '^sudo ' "$HOME/.fake/calls" | grep -v '^sudo -n box status ombi$' || true)"
 }

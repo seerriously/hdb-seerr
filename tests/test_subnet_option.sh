@@ -50,7 +50,11 @@ n_setup() {
     _can_ask() { return 0; }
     _confirm_ombi_disable() { :; }
     n_route
-    fake_http /api/v1/status 200 '{"version":"9.9.9"}'
+    # Seerr and the proxy answer where each listens, and nowhere else: the public address is the
+    # host's web server, which sends it to the proxy
+    fake_seerr_answers /api/v1/status 200 '{"version":"9.9.9"}'
+    fake_proxy_answers "$OMBI_BASE_PATH/api/v1/status" 200 '{"version":"9.9.9"}'
+    fake_http "https://host.test$OMBI_BASE_PATH/api/v1/status" 200 '{"version":"9.9.9"}'
     fake_http /api/v1/settings/public 200 '{"initialized":true}'
 }
 

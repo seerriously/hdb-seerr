@@ -372,7 +372,7 @@ test_chk_database_fix_without_a_backup() {
     t_eq "there is no backup to restore: make $file readable, then open Status / Help again" "${CHK_FIX[0]}"
 }
 
-test_chk_settings_rejects_empty_and_non_object() {        # Review Focus 3
+test_chk_settings_rejects_empty_and_non_object() {
     fx_ours standalone; _detect; CHK_MODE=0
     : > "$HOME/.config/seerr/settings.json"; _chk_reset; _chk_settings; t_eq "problem" "$(_chk_state settings)"
     echo '[]' > "$HOME/.config/seerr/settings.json"; _chk_reset; _chk_settings; t_eq "problem" "$(_chk_state settings)"

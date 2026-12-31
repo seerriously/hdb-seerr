@@ -1,36 +1,31 @@
 #!/bin/bash
 # Creating a backup: which files are copied where, and what the manifest records.
 
-# NTFS does not keep Unix modes, so on Windows there is nothing to compare
 _expect_mode() {
-    command -v cygpath >/dev/null 2>&1 || t_eq "$1" "$(stat -c %a "$2")" "mode of $2"
+    t_eq "$1" "$(stat -c %a "$2")" "mode of $2"
 }
 
 _backup_count() {
     find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d ' '
 }
 
-# Make $2 a link to the folder $1. Git Bash copies on "ln -s", so a junction is used there.
+# Make $2 a link to the folder $1
 _link_folder() {
-    ln -s "$1" "$2" 2>/dev/null
-    [[ -L "$2" ]] && return 0
-    rm -rf "$2"
-    command -v cygpath >/dev/null 2>&1 || return 1
-    cmd /c "mklink /J $(cygpath -w "$2") $(cygpath -w "$1")" > /dev/null 2>&1
-    [[ -L "$2" ]]
+    ln -s "$1" "$2" || _t_die "could not make $2 a link to $1"
+    [[ -L "$2" ]] || _t_die "$2 is not a link"
 }
 
 # Make $1 a link that leads nowhere
 _dangling_folder() {
     mkdir -p "$HOME/.fake/gone"
-    _link_folder "$HOME/.fake/gone" "$1" || return 1
+    _link_folder "$HOME/.fake/gone" "$1"
     rmdir "$HOME/.fake/gone"
-    [[ -L "$1" && ! -e "$1" ]]
+    [[ -L "$1" && ! -e "$1" ]] || _t_die "$1 is not a link that leads nowhere"
 }
 
-# chmod 000 takes no access away on Windows, nor from root
+# chmod takes no access away from root
 _can_lock() {
-    ! command -v cygpath >/dev/null 2>&1 && [[ "$EUID" -ne 0 ]]
+    [[ "$EUID" -ne 0 ]]
 }
 
 # A full backup that must fail, name $1 and leave nothing behind
@@ -83,7 +78,7 @@ test_backup_failure_leaves_nothing() {
     _backup_create update full; t_eq 1 "$?"; t_eq "" "$BACKUP_DIR"
     t_eq "0" "$(_backup_count)"
 }
-test_two_backups_in_one_second_get_distinct_names() {     # Review Focus 5
+test_two_backups_in_one_second_get_distinct_names() {
     fx_ours standalone; _detect
     # shellcheck disable=SC2329 # called by seerr.sh
     date() { echo "20261228-121500"; }
@@ -144,7 +139,7 @@ test_backup_that_cannot_write_its_manifest_leaves_nothing() {
 test_backup_of_linked_folders_stores_them_once() {
     fx_ours standalone
     rm -rf "$HOME/seerr/config"
-    _link_folder "$HOME/.config/seerr" "$HOME/seerr/config" || { echo "skip: cannot link folders here"; return 0; }
+    _link_folder "$HOME/.config/seerr" "$HOME/seerr/config"
     _detect; t_eq linked "$DET_DATA_KIND"
     _backup_create update full; t_eq 0 "$?"
     t_file "$BACKUP_DIR/config-home/db/db.sqlite3"; t_nofile "$BACKUP_DIR/app-config"
@@ -153,8 +148,7 @@ test_backup_of_linked_folders_stores_them_once() {
 test_backup_copies_the_file_a_link_points_to() {
     fx_ours standalone
     mv "$HOME/seerr/env.conf" "$HOME/real-env.conf"
-    ln -s "$HOME/real-env.conf" "$HOME/seerr/env.conf" 2>/dev/null
-    [[ -L "$HOME/seerr/env.conf" ]] || { echo "skip: cannot link files here"; return 0; }
+    ln -s "$HOME/real-env.conf" "$HOME/seerr/env.conf" || _t_die "could not link env.conf"
     _detect; _backup_create update full; t_eq 0 "$?"
     t_same "$HOME/real-env.conf" "$BACKUP_DIR/app/env.conf"
     [[ ! -L "$BACKUP_DIR/app/env.conf" ]] || _t_die "the backup holds a link, not the file"
@@ -191,23 +185,23 @@ test_leftover_partial_backup_is_removed() {
 test_backup_with_a_dangling_database_folder_fails() {
     fx_ours standalone; _detect
     rm -rf "$HOME/.config/seerr/db"
-    _dangling_folder "$HOME/.config/seerr/db" || { echo "skip: cannot make a dangling link here"; return 0; }
+    _dangling_folder "$HOME/.config/seerr/db"
     _expect_unreadable "$HOME/.config/seerr/db/db.sqlite3"
 }
 test_backup_with_a_dangling_unused_data_folder_fails() {
     fx_ours standalone; _detect
     rm -rf "$HOME/seerr/config"
-    _dangling_folder "$HOME/seerr/config" || { echo "skip: cannot make a dangling link here"; return 0; }
+    _dangling_folder "$HOME/seerr/config"
     _expect_unreadable "$HOME/seerr/config/settings.json"
 }
 test_backup_with_an_unsearchable_database_folder_fails() {
-    _can_lock || { echo "skip: chmod 000 does not take away access here"; return 0; }
+    _can_lock || { echo "skip: the tests run as root, from whom chmod takes no access away"; return 0; }
     fx_ours standalone; _detect
     chmod 000 "$HOME/.config/seerr/db"
     _expect_unreadable "$HOME/.config/seerr/db/db.sqlite3"
 }
 test_backup_with_an_unsearchable_unused_data_folder_fails() {
-    _can_lock || { echo "skip: chmod 000 does not take away access here"; return 0; }
+    _can_lock || { echo "skip: the tests run as root, from whom chmod takes no access away"; return 0; }
     fx_base_after_proxy; _detect
     chmod 000 "$HOME/seerr/config"
     _expect_unreadable "$HOME/seerr/config/settings.json"
@@ -288,7 +282,7 @@ test_path_state_of_a_name_that_is_listed_but_not_reachable() {
     _path_state "$HOME/.config/seerr/db/db.sqlite3"; t_eq 2 "$?" "a folder that cannot be listed"
 }
 test_path_state_below_a_folder_that_cannot_be_listed() {
-    _can_lock || { echo "skip: chmod cannot take away access here"; return 0; }
+    _can_lock || { echo "skip: the tests run as root, from whom chmod takes no access away"; return 0; }
     fx_ours standalone
     chmod 111 "$HOME/.config/seerr"
     _path_state "$HOME/.config/seerr/settings.old.json"
@@ -328,7 +322,7 @@ test_restore_data_from_the_unused_set() {
     t_same "$b/app-config/settings.json" "$HOME/.config/seerr/settings.json"
     t_eq "$env_before" "$(cat "$HOME/seerr/env.conf")"
 }
-test_list_skips_folders_without_a_manifest() {            # Review Focus 5
+test_list_skips_folders_without_a_manifest() {
     fx_ours standalone; _detect; _backup_create a settings; mkdir -p "$BACKUP_ROOT/20200101-000000-junk"
     t_eq "$BACKUP_DIR" "$(_backup_list)"
 }
@@ -794,7 +788,7 @@ test_restore_never_moves_a_file_into_a_folder() {
 test_restore_all_refuses_two_parts_for_one_linked_folder() {
     fx_base_after_proxy; _detect; _backup_create proxy full; local b="$BACKUP_DIR"
     rm -rf "$HOME/seerr/config"
-    _link_folder "$HOME/.config/seerr" "$HOME/seerr/config" || { echo "skip: cannot link folders here"; return 0; }
+    _link_folder "$HOME/.config/seerr" "$HOME/seerr/config"
     local before
     before="$(_snapshot "$HOME/.config/seerr")"
     _backup_restore_all "$b" > "$HOME/out"; t_eq 1 "$?"
@@ -828,7 +822,7 @@ test_restore_data_from_a_part_that_holds_nothing_fails() {
     t_eq "$before" "$(_snapshot "$HOME/.config/seerr")"
 }
 test_restore_of_an_unreadable_stored_folder_fails() {
-    _can_lock || { echo "skip: chmod 000 does not take away access here"; return 0; }
+    _can_lock || { echo "skip: the tests run as root, from whom chmod takes no access away"; return 0; }
     fx_ours standalone; _detect; _backup_create update full; local b="$BACKUP_DIR"
     _change_data
     chmod 000 "$b/config-home/db"
@@ -872,7 +866,7 @@ test_prune_leaves_links_and_unknown_kinds() {
     _fake_backup 20250101-000000-odd other 0 0
     BACKUP_DIR=""
     mkdir -p "$HOME/kept"; cp "$BACKUP_ROOT/20260101-000001-a/manifest" "$HOME/kept"
-    _link_folder "$HOME/kept" "$BACKUP_ROOT/20270101-000000-link" || { echo "skip: cannot link folders here"; return 0; }
+    _link_folder "$HOME/kept" "$BACKUP_ROOT/20270101-000000-link"
     _backup_prune
     t_file "$HOME/kept/manifest"
     t_eq "20250101-000000-odd 20260101-000002-a 20260101-000003-a 20260101-000004-a 20270101-000000-link" "$(_backup_names)"

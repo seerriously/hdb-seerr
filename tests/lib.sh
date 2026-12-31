@@ -19,20 +19,15 @@ t_sandbox() {
     # The home folder the tests were started from, where a real Node may be installed (t_real_node)
     T_REAL_HOME="${T_REAL_HOME:-$HOME}"
     T_STARTED=()
-    local home="$T_TMP"
-    # jq.exe on Git Bash cannot open /tmp/... paths, so use the C:/... form there
-    if command -v cygpath >/dev/null 2>&1; then
-        home="$(cygpath -m "$T_TMP")"
-        # The native jq.exe writes CRLF unless told to write binary
-        jq() { command jq -b "$@"; }
-    fi
-    export HOME="$home"
-    export MSYS2_ARG_CONV_EXCL='*'
-    export MSYS_NO_PATHCONV=1
+    export HOME="$T_TMP"
+    # Every temporary file of a test lies in its sandbox and goes with it: what seerr.sh and the
+    # programs it starts make with mktemp, or under ${TMPDIR:-/tmp}
+    export TMPDIR="$HOME/.fake/tmp"
+
     unset XDG_CONFIG_HOME NVM_DIR
     # shellcheck disable=SC2034 # read by seerr.sh in place of /proc
     SEERR_PROC_ROOT="$HOME/.fake/proc"
-    mkdir -p "$HOME/.fake/units" "$HOME/.fake/http" "$SEERR_PROC_ROOT"
+    mkdir -p "$HOME/.fake/units" "$HOME/.fake/http" "$SEERR_PROC_ROOT" "$TMPDIR"
     # The run lock holds the pid of the run and when that process started
     fake_proc_stat "$$" 1000
     trap 'rm -rf "$T_TMP"' EXIT
@@ -82,12 +77,12 @@ t_background() {
 _t_stop_started() {
     local pid i
     for pid in ${T_STARTED[@]+"${T_STARTED[@]}"}; do
-        kill "$pid" 2>/dev/null || continue
+        builtin kill "$pid" 2>/dev/null || continue
         for ((i = 0; i < 60; i++)); do
-            kill -0 "$pid" 2>/dev/null || break
+            builtin kill -0 "$pid" 2>/dev/null || break
             command sleep 0.05
         done
-        kill -KILL "$pid" 2>/dev/null
+        builtin kill -KILL "$pid" 2>/dev/null
         wait "$pid" 2>/dev/null
     done
     T_STARTED=()
@@ -133,6 +128,16 @@ _t_fakes() {
     sudo() { _t_sudo "$@"; }
     pgrep() { _t_pgrep "$@"; }
     pkill() { _t_pkill "$@"; }
+    # The real one is run, as what the script asks of a process is real, and what it asks is
+    # recorded: a test can say that nothing was sent a signal
+    kill() { _t_record "kill $*"; builtin kill "$@"; }
+    # The real one too. Its command line is recorded where seerr.sh calls it, and not where a test
+    # does: what is on a command line can be read by every account of a host, so no secret may be
+    # there. A filter of several lines is one line of the record.
+    jq() {
+        [[ "${BASH_SOURCE[1]:-}" != */seerr.sh ]] || _t_record "jq ${*//$'\n'/ }"
+        command jq "$@"
+    }
     ss() { _t_ss "$@"; }
     sqlite3() { _t_sqlite3 "$@"; }
     curl() { _t_curl "$@"; }
@@ -665,7 +670,9 @@ _t_sqlite3() {
 
 # --- curl --------------------------------------------------------------------
 
-# An address that answers. The last rule whose text is in the address counts.
+# An address that answers, whoever listens there: for what is not this user's Seerr or proxy, and
+# for a test of one request. The last rule whose text is in the address counts. For the Seerr and
+# the proxy of an action that is run whole, see fake_seerr_answers and fake_proxy_answers.
 # $1 = text in the address. Behind "GET ", "POST ", "PUT " or "DELETE " it counts for requests of
 #      that method only, and with "$" at its end the address has to end with it.
 # $2 = status, 000 for no answer  $3 = body; for a redirect (301, 302, 303, 307, 308) the address it
@@ -679,6 +686,96 @@ fake_http() {
     printf '%s' "$1" > "$HOME/.fake/http/$n/match"
     printf '%s' "$2" > "$HOME/.fake/http/$n/status"
     printf '%s' "$3" > "$HOME/.fake/http/$n/body"
+}
+
+# The rule made last stands for a program of this user, and answers only where that program listens
+# $1 = seerr | proxy
+_t_http_stands_for() {
+    local n=1
+    [[ -d "$HOME/.fake/http/1" ]] || _t_die "there is no rule yet"
+    while [[ -d "$HOME/.fake/http/$((n + 1))" ]]; do
+        n=$((n + 1))
+    done
+    printf '%s' "$1" > "$HOME/.fake/http/$n/stands_for"
+}
+
+# An address at which this user's Seerr answers: a rule as fake_http makes it, which answers only
+# where that Seerr listens. That is while its unit runs, on the port its process was started with,
+# and at the address it was given, or at every address when it was given none: what the fake
+# systemctl wrote into the environment of the process from env.conf as it started the unit, or what
+# fake_proc_env says of it. For a unit that a fixture declared running without either, it is what
+# env.conf says now. A request to another port or address gets no answer from this rule, as on a
+# host: a unit, a check or a link with the wrong port does not end well.
+# $1, $2, $3 as fake_http
+fake_seerr_answers() {
+    fake_http "$@"
+    _t_http_stands_for seerr
+}
+
+# The same for the subpath proxy: the rule answers only while the proxy's unit runs, on the port its
+# unit names (PROXY_PORT), at 127.0.0.1 and at the address the unit has it listen on beside that
+# (LISTEN_HOST), and only while the address the unit sends to (TARGET_HOST, TARGET_PORT) is one at
+# which this user's Seerr listens. Without that the real proxy has nothing of Seerr's to pass on.
+# $1, $2, $3 as fake_http
+fake_proxy_answers() {
+    fake_http "$@"
+    _t_http_stands_for proxy
+}
+
+# Print the value a unit file gives a variable in an Environment= line  $1 = unit file  $2 = name
+_t_unit_env() {
+    grep -m1 -oP "^Environment=$2=\\K.*" "$1" 2>/dev/null
+}
+
+# True when this user's Seerr listens at an address  $1 = host  $2 = port
+_t_seerr_listens_at() {
+    local host="$1" port="$2" at_port="" at_host="" line environ
+    _t_unit_read seerr || return 1
+    [[ "$U_ACTIVE" == "active" ]] || return 1
+    environ="$SEERR_PROC_ROOT/$U_PID/environ"
+    if [[ -f "$environ" ]]; then
+        while IFS= read -r -d '' line; do
+            case "$line" in
+                PORT=*) at_port="${line#PORT=}" ;;
+                HOST=*) at_host="${line#HOST=}" ;;
+            esac
+        done < "$environ"
+    else
+        at_port="$(grep -m1 -oP '^PORT=\K[0-9]+' "$HOME/seerr/env.conf" 2>/dev/null)"
+        at_host="$(grep -m1 -oP '^HOST=\K\S+' "$HOME/seerr/env.conf" 2>/dev/null)"
+    fi
+    [[ "$port" == "${at_port:-5055}" ]] || return 1
+    [[ -z "$at_host" || "$at_host" == "0.0.0.0" || "$at_host" == "::" || "$host" == "$at_host" ]]
+}
+
+# True when this user's proxy listens at an address and has a Seerr to send to  $1 = host  $2 = port
+_t_proxy_listens_at() {
+    local host="$1" port="$2" unit="$HOME/.config/systemd/user/seerr-proxy.service"
+    local at_port listen target_host target_port
+    _t_unit_read seerr-proxy || return 1
+    [[ "$U_ACTIVE" == "active" && -f "$unit" ]] || return 1
+    at_port="$(_t_unit_env "$unit" PROXY_PORT)"
+    listen="$(_t_unit_env "$unit" LISTEN_HOST)"
+    target_host="$(_t_unit_env "$unit" TARGET_HOST)"
+    target_port="$(_t_unit_env "$unit" TARGET_PORT)"
+    [[ "$port" == "${at_port:-5054}" ]] || return 1
+    [[ "$host" == "127.0.0.1" || ( -n "$listen" && "$host" == "$listen" ) ]] || return 1
+    _t_seerr_listens_at "${target_host:-127.0.0.1}" "${target_port:-5055}"
+}
+
+# True when the program a rule stands for listens where a request goes. An address without a port
+# is not one of theirs.  $1 = seerr | proxy  $2 = the address asked
+_t_listens_at() {
+    local host port
+    [[ "$2" =~ ^http://(\[[^]]+\]|[^/:]+):([0-9]+)(/|$) ]] || return 1
+    host="${BASH_REMATCH[1]}" port="${BASH_REMATCH[2]}"
+    host="${host#[}"
+    host="${host%]}"
+    case "$1" in
+        seerr) _t_seerr_listens_at "$host" "$port" ;;
+        proxy) _t_proxy_listens_at "$host" "$port" ;;
+        *) _t_die "a rule stands for [$1]" ;;
+    esac
 }
 
 # One more reply of the rule made last, for the replies of a sequence: the first request the rule
@@ -847,6 +944,10 @@ _t_curl() {
             elif [[ "$url" != *"$match"* ]]; then
                 continue
             fi
+            # A rule that stands for Seerr or the proxy answers only where that one listens
+            if [[ -f "$HOME/.fake/http/$((n - 1))/stands_for" ]]; then
+                _t_listens_at "$(< "$HOME/.fake/http/$((n - 1))/stands_for")" "$url" || continue
+            fi
             rule="$HOME/.fake/http/$((n - 1))"
         done
         # A rule with more replies than one gives them in turn
@@ -915,8 +1016,10 @@ _t_fx_app() {
     printf '%s\n' '{"engines":{"node":"^22.19.0"},"packageManager":"pnpm@10.24.0"}' > "$HOME/seerr/package.json"
     : > "$HOME/seerr/config/db/.gitkeep"
     : > "$HOME/seerr/config/logs/.gitkeep"
-    # shellcheck disable=SC2016 # $1 belongs to the script being written
-    printf '%s\n' '#!/bin/sh' 'if [ "$1" = "-v" ]; then echo v22.24.0; fi' 'exit 0' > "$HOME/.fake/bin/node"
+    # The Node the unit names is a file, which the script runs by its path: it records each run as
+    # the function node does, so that a test can say that Node was not run
+    # shellcheck disable=SC2016 # the variables belong to the script being written
+    printf '%s\n' '#!/bin/sh' 'echo "node $*" >> "$HOME/.fake/calls"' 'if [ "$1" = "-v" ]; then echo v22.24.0; fi' 'exit 0' > "$HOME/.fake/bin/node"
     chmod +x "$HOME/.fake/bin/node"
     cat > "$HOME/.config/systemd/user/seerr.service" << EOF
 [Unit]

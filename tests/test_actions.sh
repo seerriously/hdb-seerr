@@ -29,7 +29,9 @@ s_actions() {
         rm -f "$BUILD_FLAG"
     }
     _resolve_subnet_ip() { SUBNET_IP=10.0.0.5; }
-    fake_http /api/v1/status 200 '{"version":"9.9.9"}'
+    # Seerr answers where it listens, and nowhere else: a unit, a check or a proxy with another port
+    # or address gets no answer, and the action does not end in "Ready"
+    fake_seerr_answers /api/v1/status 200 '{"version":"9.9.9"}'
     fake_http /api/v1/settings/public 200 '{"initialized":true}'
     # While its unit runs, Seerr is the program on its port: only then is its word on its setup taken
     fake_seerr_listens
@@ -45,7 +47,13 @@ s_proxy() {
         _t_record "ombi route"
         mkdir -p "$HOME/.install"; echo 'OMBIPORT=5054' > "$HOME/.install/.ombi.lock"
     }
-    fake_http "127.0.0.1:5054$OMBI_BASE_PATH/api/v1/status" 200 '{"version":"9.9.9"}'
+    s_proxy_answers
+}
+# The proxy answers at the path of the route, where its unit has it listen and while it has a Seerr
+# to send to. The host's web server sends the public address there.
+s_proxy_answers() {
+    fake_proxy_answers "$OMBI_BASE_PATH/api/v1/status" 200 '{"version":"9.9.9"}'
+    fake_http "https://host.test$OMBI_BASE_PATH/api/v1/status" 200 '{"version":"9.9.9"}'
 }
 
 # At a terminal, with Ombi installed, enabled and running. Nothing of Ombi is replaced: the action
@@ -56,7 +64,7 @@ s_ombi_on() {
     _confirm_ombi_disable() { _t_record "confirm ombi"; }
     mkdir -p "$HOME/.install"; echo 'OMBIPORT=5054' > "$HOME/.install/.ombi.lock"
     fake_ombi_unit active enabled; fake_ombi 1
-    fake_http "127.0.0.1:5054$OMBI_BASE_PATH/api/v1/status" 200 '{"version":"9.9.9"}'
+    s_proxy_answers
 }
 
 _t_running_base() {
@@ -388,7 +396,7 @@ test_update_behind_the_proxy_asks_again_when_ombi_is_back_on() {
 }
 _t_running_behind_the_proxy() {
     _t_running_ours proxy; fake_unit seerr-proxy.service active enabled 4300 0
-    fake_http "127.0.0.1:5054$OMBI_BASE_PATH/api/v1/status" 200 '{"version":"9.9.9"}'
+    s_proxy_answers
 }
 # An install recorded as behind the proxy whose route for Ombi is gone, for instance because Ombi was
 # removed in the host's panel. The update would have Ombi installed again and then turn it off, so
@@ -842,7 +850,7 @@ test_first_install_that_ends_says_that_the_ombi_it_had_installed_was_left() {
 }
 # One that ends in place, behind the proxy, uses the route: nothing is said of a leftover
 test_first_install_that_is_in_place_says_nothing_of_the_ombi_it_had_installed() {
-    s_actions; fx_none; _can_ask() { return 0; }; _t_box_makes_the_route 'OMBIPORT=5054'
+    s_actions; fx_none; _can_ask() { return 0; }; _t_box_makes_the_route 'OMBIPORT=5054'; s_proxy_answers
     ( trap _cleanup EXIT; _action_install 1 0 < <(printf 'y\n') ) > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 20 "$HOME/out")"
     t_called '^sudo box install ombi'; t_contains "$(cat "$HOME/out")" "Ready:"
     t_eq "" "$(grep -E 'had the host install Ombi|sudo box remove ombi' "$HOME/out" || true)"
@@ -1117,7 +1125,7 @@ test_first_install_behind_the_proxy_goes_on_once_the_previous_folder_is_cleared(
 # time Ombi is reached it is turned off only, which is less than was accepted: the action goes on.
 test_update_goes_on_when_the_route_is_there_after_a_yes_that_named_an_install() {
     s_actions; _t_running_ours; fake_ombi_unit active enabled; fake_ombi 1; _can_ask() { return 0; }
-    fake_http "127.0.0.1:5054$OMBI_BASE_PATH/api/v1/status" 200 '{"version":"9.9.9"}'
+    s_proxy_answers
     _t_while_downloading "mkdir -p $HOME/.install; echo OMBIPORT=5054 > $HOME/.install/.ombi.lock"
     _action_update 1 0 1 < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?"
     t_contains "$(cat "$HOME/out")" "Accept that Ombi will be installed and then disabled, and proceed? [y/N]: "
@@ -1132,7 +1140,7 @@ test_update_goes_on_when_the_route_is_there_after_a_yes_that_named_an_install() 
 # Ombi runs on port 5000 and says so on its command line alone; the proxy answers there once it listens
 _t_only_the_ombi_process_shows_its_port() {
     echo 'OMBI=installed' > "$HOME/.install/.ombi.lock"
-    fake_http "127.0.0.1:5000$OMBI_BASE_PATH/api/v1/status" 200 '{"version":"9.9.9"}'
+    s_proxy_answers
     t_eq "5000" "$(_detect_ombi_port)" "while Ombi runs"
 }
 _t_the_proxy_has_the_port_ombi_ran_on() {
@@ -1202,7 +1210,7 @@ test_first_install_does_not_use_a_port_that_an_earlier_action_knew() {
 # installed with it, at the moment before it is stopped. The port read there is the proxy's.
 _t_the_route_is_made_without_a_port() {
     _can_ask() { return 0; }; _t_box_makes_the_route 'OMBI=installed'
-    fake_http "127.0.0.1:5000$OMBI_BASE_PATH/api/v1/status" 200 '{"version":"9.9.9"}'
+    s_proxy_answers
     t_nofile "$HOME/.install/.ombi.lock"; t_eq "" "$(_detect_ombi_port)" "no port is known at the start"
 }
 test_update_gives_the_proxy_the_port_ombi_ran_on_when_the_route_it_had_made_names_none() {
@@ -1224,7 +1232,7 @@ test_first_install_gives_the_proxy_the_port_ombi_ran_on_when_the_route_it_had_ma
 # the Ombi process showed
 _t_the_route_is_made_with_a_port() {
     _can_ask() { return 0; }; _t_box_makes_the_route 'OMBIPORT=5054'
-    fake_http "127.0.0.1:5054$OMBI_BASE_PATH/api/v1/status" 200 '{"version":"9.9.9"}'
+    s_proxy_answers
 }
 _t_the_proxy_has_the_port_of_the_route() {
     t_called '^sudo box install ombi'; t_called '^sudo box disable ombi'; t_contains "$(cat "$HOME/out")" "Ready:"
@@ -1868,11 +1876,23 @@ test_first_install_behind_a_proxy_that_does_not_answer_is_not_called_ready() {
     t_eq "" "$(grep Ready "$HOME/out" || true)"; t_contains "$(cat "$HOME/out")" "does not answer at $OMBI_BASE_PATH"
     t_nofile "$LOCK_FILE"
 }
+# The proxy's unit is started and has failed by the time anything looks, as one whose port is taken.
+# No rule says what it would answer: only a proxy that runs answers (s_proxy), so that the proxy does
+# not run is all that keeps the install from being called ready.
 test_first_install_whose_proxy_does_not_run_is_not_called_ready() {
     s_proxy; fx_none
-    systemctl() { [[ "$*" != "--user restart seerr-proxy" ]] || return 0; t_systemctl "$@"; }    # it never starts
-    fake_http "127.0.0.1:5054$OMBI_BASE_PATH/api/v1/status" 502 'Bad Gateway'
-    _action_install 1 0 > "$HOME/out" 2>&1; t_eq 1 "$?"
+    systemctl() {
+        local rc=0
+        t_systemctl "$@" || rc=$?
+        if [[ " $* " == *" seerr-proxy"* ]] && _t_unit_read seerr-proxy && [[ "$U_ACTIVE" == "active" ]]; then
+            _t_record "the proxy started and failed"
+            U_ACTIVE=failed U_PID=0
+            _t_unit_write seerr-proxy
+        fi
+        return "$rc"
+    }
+    _action_install 1 0 > "$HOME/out" 2>&1; t_eq 1 "$?" "$(tail -n 20 "$HOME/out")"
+    t_called '^the proxy started and failed$'
     t_eq "" "$(grep Ready "$HOME/out" || true)"; t_contains "$(cat "$HOME/out")" "does not answer at $OMBI_BASE_PATH"
     t_nofile "$LOCK_FILE"
 }

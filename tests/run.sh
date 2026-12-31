@@ -4,9 +4,6 @@
 set -uo pipefail
 
 T_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || exit 1
-if command -v cygpath >/dev/null 2>&1; then
-    T_ROOT="$(cygpath -m "$T_ROOT")"
-fi
 export T_ROOT
 
 # shellcheck source=tests/lib.sh
@@ -16,18 +13,25 @@ filter="${1:-}"
 passed=0
 failed=0
 skipped=0
+# Everything a run makes lies in one folder of its own, which goes with the run: the marker below,
+# and the sandbox of each test, which holds that test's temporary files (t_sandbox)
+run_tmp="$(mktemp -d)" || exit 1
+trap 'rm -rf "$run_tmp"' EXIT
+export TMPDIR="$run_tmp"
 # Written by a test that reaches its end: an early "exit 0" must not count as a pass
-done_marker="$(mktemp)" || exit 1
-trap 'rm -f "$done_marker"' EXIT
+done_marker="$run_tmp/done"
 
 for file in "$T_ROOT"/tests/test_*.sh; do
     name="${file##*/}"
     # shellcheck source=/dev/null
-    if ! tests="$(source "$file" && compgen -A function test_)"; then
-        printf 'FAIL %s\n  cannot be loaded, or has no test_ function\n' "$name"
+    # A file that ends the run as it is loaded ("exit 0" outside a function) would leave no test to
+    # run and no failure: the list is whole only when the line after it was reached
+    if ! tests="$(source "$file" && compgen -A function test_ && printf 'listed\n')" || [[ "$tests" != *$'\n'listed ]]; then
+        printf 'FAIL %s\n  cannot be loaded, has no test_ function, or ends the run as it is loaded\n' "$name"
         failed=$((failed + 1))
         continue
     fi
+    tests="${tests%listed}"
     for test in $tests; do
         if [[ "$name::$test" != *"$filter"* ]]; then
             continue

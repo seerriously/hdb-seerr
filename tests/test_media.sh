@@ -243,8 +243,8 @@ test_media_plex_token_file_missing() {
 test_media_plex_token_file_unreadable() {
     _plex_preferences 'PlexOnlineToken="abcdefghij0123456789"'
     chmod 000 "$HOME/.plex/config/Preferences.xml"
-    if [[ "$EUID" -eq 0 || -r "$HOME/.plex/config/Preferences.xml" ]]; then
-        echo "skip: chmod 000 does not take away access here"
+    if [[ "$EUID" -eq 0 ]]; then
+        echo "skip: the tests run as root, from whom chmod takes no access away"
         return 0
     fi
     local out
@@ -2731,7 +2731,7 @@ test_signin_name_and_password_arrive_as_typed() {
 test_signin_token_is_never_interpreted() {
     _signin_plex
     _seerr_answers plex 1
-    t_eq "file" "$(type -t jq)" "the real jq"
+    t_eq "jq-" "$(jq --version | cut -c1-3)" "the real jq"
     # shellcheck disable=SC2016 # the token is these characters, not what they stand for
     T_TOKEN='to"k\en$(id)`id` $HOME'"'"' {"x":1}'
     # shellcheck disable=SC2329 # called by seerr.sh
@@ -4345,7 +4345,7 @@ test_signin_shows_nothing_of_a_reply_without_a_message() {
 test_signin_shows_no_character_that_steers_a_terminal() {
     _signin_plex
     _seerr_answers plex 1
-    t_eq "file" "$(type -t jq)" "the real jq"
+    t_eq "jq-" "$(jq --version | cut -c1-3)" "the real jq"
     # U+009B begins a command to a terminal as Esc [ does, U+202E turns the text that follows
     # around, and U+200B is not seen at all
     fake_http 'POST /api/v1/auth/plex$' 500 '{"message":"\u0007 one\u009b31mtwo\u202ethree\u200b\u0007 \r\nfour\u200f\n"}'
@@ -4615,7 +4615,7 @@ _finish() {
     }
     # shellcheck disable=SC2034 # read by seerr.sh
     GAP_OPEN=0
-    _media_finish 0 "$2" ${3:+"$3"} > "$HOME/.fake/said" 2>&1 || RC=$?
+    _media_finish "$2" ${3:+"$3"} > "$HOME/.fake/said" 2>&1 || RC=$?
 }
 
 # Check how it ended: its status, the boxes it drew, and that it let go of the lock

@@ -3822,24 +3822,28 @@ _seerr_build() {
 	_ok "Built Seerr ${tag} successfully"
 }
 
+# Print a port of the range that nothing listens on, picked at random among them, and never the one
+# to leave out. Status 1 when there is none. A list of listeners that cannot be read names no port
+# as taken, so a port of the range is given all the same.
+# $1 = first port  $2 = last port  $3 = a port that is never given (optional)
 _port() {
 	local low_bound="$1"
 	local upper_bound="$2"
 	local exclude_port="${3:-}"
 	local candidate=""
 
-	while [[ -z $candidate || $candidate == "$exclude_port" ]]; do
-		candidate="$(
-			LC_ALL=C comm -23 \
-				<(seq "$low_bound" "$upper_bound" | LC_ALL=C sort) \
-				<(ss -Htan | awk '{print $4}' | awk -F':' '{print $NF}' | LC_ALL=C sort -u) \
-				| shuf -n 1
-		)"
-		# Called inside $(...), where exit would only end the subshell: report failure to the caller
-		if [[ -z $candidate ]]; then
-			return 1
-		fi
-	done
+	# The port to leave out is taken away before one is picked: picking again until another comes
+	# would never end where it is the only one that is free
+	candidate="$(
+		LC_ALL=C comm -23 \
+			<(seq "$low_bound" "$upper_bound" | awk -v skip="$exclude_port" '$0 != skip' | LC_ALL=C sort) \
+			<(ss -Htan | awk '{print $4}' | awk -F':' '{print $NF}' | LC_ALL=C sort -u) \
+			| shuf -n 1
+	)"
+	# Called inside $(...), where exit would only end the subshell: report failure to the caller
+	if [[ -z $candidate ]]; then
+		return 1
+	fi
 	printf '%s\n' "$candidate"
 }
 
@@ -5520,8 +5524,10 @@ _json_same() {
 
 # Print one line for each value that differs, secrets masked: a key by all but its last four
 # characters, and every text among the notification settings whole, as a password there can be
-# short and an address can hold a token in any place. So is every text of the proxy among the
-# network settings, whose name is as much a secret as its password.  $1 = old file  $2 = new file
+# short and an address can hold a token in any place. So are the name and the password of the proxy
+# among the network settings: the name is as much a secret as the password. Where that proxy is and
+# what goes past it (hostname, port, bypassFilter) are shown as any other setting.
+# $1 = old file  $2 = new file
 _settings_diff_report() {
 	local report
 	report="$(jq -r -s "$JQ_PATH_NAME"'
@@ -5543,7 +5549,8 @@ _settings_diff_report() {
         ($b + ($a - $b))[] as $p |
         ($p | tojson) as $id |
         ($p | secret) as $hidden |
-        ($p[0] == "notifications" or $p[0:2] == ["network", "proxy"]) as $whole |
+        ($p[0] == "notifications"
+            or ($p[0:2] == ["network", "proxy"] and ($p[2] == "user" or $p[2] == "password"))) as $whole |
         (try ($old | getpath($p)) catch null) as $was |
         (try ($new | getpath($p)) catch null) as $is |
         # A container that gained or lost its content is reported by what is inside it
@@ -7682,7 +7689,7 @@ _install_first() {
 	# The install is in place. What follows takes the lock itself. This Seerr is new: nobody but this
 	# run can have set it up rightly.
 	_lock_release
-	_media_finish "$use_proxy" "$auto_apps" 1
+	_media_finish "$auto_apps" 1
 	_print_ready "$use_proxy"
 	_check_linger
 }
@@ -7908,7 +7915,7 @@ _action_update() {
 	# that is not set up is signed in to, or the user is told to sign in now. The links are left for
 	# a run that ends well.
 	if [[ $use_proxy -eq 1 && "$(_chk_state proxy_answers)" != "pass" ]]; then
-		_media_finish "$use_proxy" 0 "$before"
+		_media_finish 0 "$before"
 		_warn "Seerr does not answer at ${OMBI_BASE_PATH} through the proxy. What is wrong, and its fix, is listed above."
 		return 1
 	fi
@@ -7916,7 +7923,7 @@ _action_update() {
 	# written again. Only a Seerr that was set up before the change and stays in use may say "set up"
 	# when it is first asked: for any other, nobody but this run can have completed the setup rightly.
 	[[ $links -ne 1 ]] || auto_apps=0
-	_media_finish "$use_proxy" "$auto_apps" "$before"
+	_media_finish "$auto_apps" "$before"
 	_print_ready "$use_proxy"
 }
 
@@ -9275,10 +9282,25 @@ _restore_refuse() {
 		|| _fail "Seerr still keeps its data in $LEGACY_CONFIG_DIR, and a restore puts data into $CONFIG_DIR. Run \"Reinstall / Update\" first, which moves the data there, and then restore the backup."
 }
 
-# True when a settings.json says that Seerr was not set up, in the field Seerr answers with at
-# /api/v1/settings/public. A file that is missing or cannot be read says nothing.  $1 = file
+# What a settings.json says of Seerr's setup, in the field Seerr answers with at
+# /api/v1/settings/public. The one place that reads it from a file. Status 0 when it says that
+# Seerr is set up, 1 when it says that it is not, and 2 when it says nothing: a file that is
+# missing or cannot be read.  $1 = file
+_settings_set_up() {
+	[[ -f $1 ]] || return 2
+	jq -e '.public.initialized == true' "$1" > /dev/null 2>&1
+	case $? in
+		0) return 0 ;;
+		1) return 1 ;;
+		*) return 2 ;;
+	esac
+}
+
+# True when a settings.json says that Seerr was not set up. A file that is missing or cannot be
+# read says nothing.  $1 = file
 _settings_not_set_up() {
-	[[ -f $1 ]] && jq -e '.public.initialized != true' "$1" > /dev/null 2>&1
+	_settings_set_up "$1"
+	[[ $? -eq 1 ]]
 }
 
 # Print the name under which sqlite3 opens a database as a file that nobody changes: it then takes
@@ -9566,7 +9588,7 @@ _action_restore() {
 	# Seerr makes that sign-in without the proxy of its network settings where this restore switched
 	# it off: the sign-in is told, so that it names the proxy where Seerr does not reach the server
 	[[ $proxy != "1" ]] || MEDIA_PROXY_SWITCHED_OFF=1
-	_media_finish "$TXN_MODE" "$tick" 1
+	_media_finish "$tick" 1
 	MEDIA_PROXY_SWITCHED_OFF=""
 }
 
@@ -10264,7 +10286,7 @@ _media_existing_detect() {
 	else
 		MEDIA_USE_EXISTING=1
 	fi
-	if _settings_valid "$file" && jq -e '.public.initialized == true' "$file" > /dev/null 2>&1; then
+	if _settings_valid "$file" && _settings_set_up "$file"; then
 		MEDIA_EXISTING_SET_UP=1
 	fi
 	return 0
@@ -10331,7 +10353,7 @@ _media_seerr_state() {
 		MEDIA_SEERR_SET_UP=0
 	elif _settings_valid "$file"; then
 		MEDIA_SEERR_SET_UP=0
-		! jq -e '.public.initialized == true' "$file" > /dev/null 2>&1 || MEDIA_SEERR_SET_UP=1
+		! _settings_set_up "$file" || MEDIA_SEERR_SET_UP=1
 		MEDIA_SEERR_SERVER="$(_media_server_of_type "$(jq -r '.main.mediaServerType // empty' "$file" 2> /dev/null)")"
 	fi
 	return 0
@@ -11436,13 +11458,14 @@ _media_set_up_unread_before() {
 # first asked, and is told that, not that somebody else set it up. Nothing here ends the run but a
 # lock that another copy holds and what _action_auto_config and _auto_config_unlink_alone end it
 # for: a sign-in that fails keeps the install, and has said why. Always status 0.
-# $1 = proxy mode (0|1), which the links take from the install itself  $2 = the tick for the apps
-# (0|1): 0 as well where the links were written already, so nothing is said of them here
-# $3 = what is known of this Seerr as it started. 0 (default): it was set up before and stays in
+# The mode is not passed: the links take it from the install itself.
+# $1 = the tick for the apps (0|1): 0 as well where the links were written already, so nothing is
+# said of them here
+# $2 = what is known of this Seerr as it started. 0 (default): it was set up before and stays in
 # use. 1: it was not set up, as after a first install, in place of a setup that was set aside, or
 # after an update of one that said so. 2: an update kept it, and its setup could not be read before.
 _media_finish() {
-	local auto_apps="${2:-0}" new_seerr="${3:-0}" apps="" first="" wanted=0 may_link=0
+	local auto_apps="${1:-0}" new_seerr="${2:-0}" apps="" first="" wanted=0 may_link=0
 	MEDIA_BOOTSTRAPPED=0
 	_action_lock
 	_detect

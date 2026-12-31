@@ -58,13 +58,12 @@ EOF
 
 # The archive of the release as its folder is now
 s_pack() {
-    # tar reads "C:/..." after -f as a remote host, so write through the shell
-    tar -czf - -C "$HOME/src" seerr-3.5.2 > "$HOME/rel.tgz"
+    tar -czf "$HOME/rel.tgz" -C "$HOME/src" seerr-3.5.2
 }
 
 # A downloaded release whose package.json is $1
 s_release() {
-    # in the /tmp form: tar reads "C:/..." as a remote host
+    # A folder of their own for what is downloaded, so that what is left of a download is seen
     mkdir -p "$HOME/src/seerr-3.5.2" "$T_TMP/downloads"
     export TMPDIR="$T_TMP/downloads"
     printf '%s\n' "$1" > "$HOME/src/seerr-3.5.2/package.json"

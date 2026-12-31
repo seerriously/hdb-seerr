@@ -951,7 +951,7 @@ test_restore_as_not_set_up_asks_for_the_sign_in_in_one_way() {
     _detect_installed_apps_label() { printf 'Radarr\n'; }
     sed -i 's/^AUTO_CONFIG_APPS=.*/AUTO_CONFIG_APPS=1/' "$HOME/.config/seerr/install.conf"
     _action_restore "$T_BACKUP" config-home < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
-    t_eq "media finish 0 1 1" "$(grep '^media finish' "$HOME/.fake/calls")"
+    t_eq "media finish 1 1" "$(grep '^media finish' "$HOME/.fake/calls")"
 }
 
 # --- A backup with its database, of a Seerr that nobody has signed in to ------------
@@ -1143,7 +1143,7 @@ test_restore_of_a_backup_whose_database_has_no_user_asks_for_the_sign_in_in_the_
     _detect_installed_apps_label() { printf 'Radarr\n'; }
     sed -i 's/^AUTO_CONFIG_APPS=.*/AUTO_CONFIG_APPS=1/' "$HOME/.config/seerr/install.conf"
     _action_restore "$T_BACKUP" config-home < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
-    t_eq "media finish 0 1 1" "$(grep '^media finish' "$HOME/.fake/calls")"
+    t_eq "media finish 1 1" "$(grep '^media finish' "$HOME/.fake/calls")"
 }
 
 test_restore_of_a_backup_whose_database_has_no_user_makes_no_sign_in_to_a_seerr_that_is_stopped() {
@@ -1530,14 +1530,41 @@ test_restore_that_is_whole_leaves_the_name_and_the_password_of_the_proxy_in() {
 }
 
 # The lines of a change show the name and the password of the proxy as they show a notification
-# text: never a part of either
+# text: never a part of either. Where the proxy is and what goes past it are no secrets, and are
+# shown as any other setting is.
 test_settings_diff_report_shows_no_part_of_the_name_and_the_password_of_the_proxy() {
     local old="$HOME/old.json" new="$HOME/new.json" report
     jq -n --argjson proxy "$T_PROXY" '{network: {proxy: $proxy}}' > "$old"
-    jq '.network.proxy |= (.user = "OTHERUSER0123456789" | .password = "pw" | .hostname = "other.test" | .port = 8080)' "$old" > "$new"
+    jq '.network.proxy |= (.user = "OTHERUSER0123456789" | .password = "pw" | .hostname = "other.test" | .port = 8080 | .bypassFilter = "*.test")' "$old" > "$new"
     report="$(_settings_diff_report "$old" "$new")"; t_eq 0 "$?"
-    t_eq "$(printf '%s\n' 'network.proxy.hostname: **** → ****' 'network.proxy.password: **** → ****' 'network.proxy.port: 3128 → 8080' 'network.proxy.user: **** → ****')" \
+    t_eq "$(printf '%s\n' 'network.proxy.bypassFilter: *.lan → *.test' 'network.proxy.hostname: proxy.test → other.test' 'network.proxy.password: **** → ****' 'network.proxy.port: 3128 → 8080' 'network.proxy.user: **** → ****')" \
         "$(sort <<< "$report")"
+    # A name or a password that is taken out, or put in, is masked on the side that holds it
+    jq '.network.proxy |= (.user = "" | .password = "")' "$old" > "$new"
+    report="$(_settings_diff_report "$old" "$new")"
+    t_eq "$(printf '%s\n' 'network.proxy.password: **** → ""' 'network.proxy.user: **** → ""')" "$(sort <<< "$report")"
+    # Whatever else the proxy holds beside the two is shown too, also a text this script does not know
+    jq '.network.proxy.note = "by hand"' "$old" > "$new"
+    t_eq 'network.proxy.note: (not set) → by hand' "$(_settings_diff_report "$old" "$new")"
+}
+# What a settings file says of the setup is read in one place, with one answer for each of the three
+# things it can say
+test_settings_set_up_tells_set_up_from_not_set_up_from_nothing_said() {
+    local file="$HOME/s.json"
+    echo '{"public":{"initialized":true}}' > "$file"; _settings_set_up "$file"; t_eq 0 "$?" "set up"
+    ! _settings_not_set_up "$file" || _t_die "set up was read as not set up"
+    local doc
+    for doc in '{"public":{"initialized":false}}' '{"public":{}}' '{}' '{"public":{"initialized":"true"}}'; do
+        echo "$doc" > "$file"; _settings_set_up "$file"; t_eq 1 "$?" "not set up: $doc"
+        _settings_not_set_up "$file" || _t_die "not read as not set up: $doc"
+    done
+    for doc in '' '{"public":' '[]' '"text"'; do
+        printf '%s' "$doc" > "$file"; _settings_set_up "$file"; t_eq 2 "$?" "says nothing: [$doc]"
+        ! _settings_not_set_up "$file" || _t_die "read as not set up: [$doc]"
+    done
+    rm -f "$file"; _settings_set_up "$file"; t_eq 2 "$?" "no file"
+    ! _settings_not_set_up "$file" || _t_die "a missing file was read as not set up"
+    mkdir "$file"; _settings_set_up "$file"; t_eq 2 "$?" "a folder"
 }
 
 # --- An unfinished earlier change --------------------------------------------
@@ -1823,9 +1850,8 @@ test_uninstall_keeps_an_older_app_folder_with_only_a_database_or_only_settings()
 
 # What cannot be read may be data, so that folder is kept as well
 test_uninstall_keeps_an_older_app_folder_that_cannot_be_read() {
-    # chmod 000 takes no access away on Windows, nor from root
-    if command -v cygpath >/dev/null 2>&1 || [[ "$EUID" -eq 0 ]]; then
-        echo "skip: chmod 000 does not take away access here"; return 0
+    if [[ "$EUID" -eq 0 ]]; then
+        echo "skip: the tests run as root, from whom chmod takes no access away"; return 0
     fi
     fx_ours standalone; _confirm_uninstall() { return 0; }
     _t_old_app "$HOME/seerr.previous"

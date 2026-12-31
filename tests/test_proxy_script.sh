@@ -585,7 +585,7 @@ test_proxy_reads_the_listeners_again_after_a_refused_connection() {
 # this account, and the same list with another owner for that one socket is refused
 test_proxy_finds_the_listener_in_the_kernels_own_list() {
     s_proxy_written || { echo "$S_NO_NODE"; return 0; }
-    [[ -r /proc/net/tcp ]] || { echo "skip: /proc/net/tcp cannot be read here"; return 0; }
+    [[ -r /proc/net/tcp ]] || _t_die "/proc/net/tcp cannot be read"
     s_proxy_up
     t_contains "$(s_get /plain)" "body: upstream saw /plain"
     t_eq 1 "$(wc -l < "$HOME/proxy.log")" "$(cat "$HOME/proxy.log")"
