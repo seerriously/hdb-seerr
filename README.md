@@ -69,6 +69,8 @@ When an action is done, Enter brings the menu back, so you can go on to the next
 
 The menu and every action are shown on a screen of their own, which the script leaves when it ends: your terminal is then as it was before, with nothing of the menu or of a finished action in it. Read what an action says before you press Enter: where it said more than fits in the window, you can scroll through it with the arrow keys or the mouse wheel first. Only what an action that failed or was interrupted had said is printed in your terminal, so that it is still there afterwards. What the host's `box` command printed is not part of that, so when `box` fails the script asks you to read what it said before it goes on.
 
+While an action runs, what you type is not shown and is thrown away, and so is what the mouse wheel sends: it prints nothing between the action's lines and answers no question that comes later. What you type is shown only at a question of the script. While the host's `box` command runs it is not shown either: should `box` ask you something, your answer is taken as you type it, without being shown.
+
 Messages that need your attention are drawn in a box with a title: **INFO**, **TIP**, **NOTICE**, **WARNING** or **ERROR**. The lines of a step in progress are plain lines.
 
 > [!NOTE]

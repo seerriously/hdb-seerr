@@ -292,11 +292,17 @@ _screen_record_print() {
 # Run the host's box command. It can ask for a password and draw as it likes, so where what an
 # action prints is recorded, box still has the terminal itself as its output: it runs as it does
 # without a record, and nothing of it is in one. Output that the caller sent elsewhere stays there.
+# The terminal's echo stays off while box runs, as it is for the rest of an action: box can run for
+# minutes, and what a mouse wheel sends would be printed between its lines. sudo asks for a password
+# without echo anyway; a question of box's own is answered unseen. What was typed before box started
+# is no answer to it and is thrown away, in the foreground only: reading the terminal from the
+# background would stop the run, as while a run that was stopped there undoes its change.
 # $1... = what box is told
 _host_box() {
 	local out=1 err=2 rc=0
 	! _screen_recorded 1 || out="$SCREEN_FD"
 	! _screen_recorded 2 || err="$SCREEN_FD"
+	! _tty_in_foreground || _discard_typed
 	sudo box "$@" 1>&"$out" 2>&"$err" || rc=$?
 	[[ $rc -eq 0 || $out == 1 || $err == 2 ]] || _host_box_said
 	return "$rc"
@@ -342,6 +348,44 @@ _tty_in_foreground() {
 	local pgid="" tpgid=""
 	read -r pgid tpgid < <(ps -o pgid=,tpgid= -p "$BASHPID" 2> /dev/null) || return 0
 	[[ -z $pgid || -z $tpgid || $pgid == "$tpgid" ]]
+}
+
+# While an action runs nothing reads the keyboard, and a terminal that echoes prints what is typed
+# then between the action's lines: stray keys, and on the alternate screen the arrow keys a mouse
+# wheel is sent as, by the hundred. So the run keeps the terminal's echo off from its start to its
+# end, and only a question (_read_answer) has the terminal as it was: not the host's box command
+# either (_host_box). A key is read without echo by bash itself, so the menu, the options and the
+# pager are as they were. What was typed unseen waits until the next screen or question throws it
+# away (_discard_typed). Ctrl-C does not depend on the echo and ends the run as before.
+
+# 1 while this run keeps the terminal from showing what is typed
+TTY_SILENT=0
+
+# Turn the terminal's echo off. Not where its modes could not be read, as they could not be put
+# back then, and never from the background, as they are not put back from there either.
+_tty_silence() {
+	[[ -n $TTY_MODES ]] || return 0
+	_tty_in_foreground || return 0
+	(
+		trap '' TTOU
+		stty -echo
+	) 2> /dev/null || return 0
+	TTY_SILENT=1
+}
+
+# Let the terminal show what is typed again, with its modes as they were when the run started.
+# Nothing where the run does not keep the echo off.
+_tty_show_typed() {
+	[[ $TTY_SILENT -eq 1 ]] || return 0
+	TTY_SILENT=0
+	_tty_restore
+}
+
+# A run that was stopped (Ctrl-Z) and is brought back finds the terminal as the user's shell has it,
+# which shows what is typed: the echo is turned off again, unless a question is being answered.
+# shellcheck disable=SC2329 # Invoked indirectly via trap
+_tty_resumed() {
+	[[ $TTY_SILENT -ne 1 ]] || _tty_silence
 }
 
 # --- Keys ----------------------------------------------------------------------
@@ -490,8 +534,8 @@ _cleanup() {
 	# fails, and must not end this before it has undone and let go
 	trap '' PIPE
 	# At a terminal an interrupt leaves "^C" in the row the cursor is in, which is then no blank row
-	# any more: what is said next starts below it
-	[[ $rc -ne 130 ]] || ! _style_rich 1 || GAP_OPEN=0
+	# any more: what is said next starts below it. Not while the run keeps the terminal's echo off.
+	[[ $rc -ne 130 ]] || ! _style_rich 1 || [[ $TTY_SILENT -eq 1 ]] || GAP_OPEN=0
 	# The terminal's own screen comes back, and with it the row above the cursor as it was, since
 	# the "^C" went with the alternate screen. What an action that ended badly had said went with it
 	# too, and is printed here.
@@ -529,12 +573,17 @@ _cleanup() {
 	# to another copy that is still running.
 	[[ ${LOCK_HELD:-0} -ne 1 ]] || ! _lock_names_this_run || _txn_drop_work_files
 	_lock_release
+	# What was typed unseen while the run kept the echo off is not left for the user's shell, which
+	# would take it for a command, and the arrow keys of a mouse wheel for a walk through its history.
+	# Not from the background, where reading the terminal would stop this.
+	[[ $TTY_SILENT -ne 1 ]] || ! _tty_in_foreground || _discard_typed
 	_tty_restore
 }
 trap _cleanup EXIT
 # Exit on Ctrl-C / SIGTERM (the EXIT trap then runs _cleanup) instead of carrying on with the next step
 trap 'exit 130' INT
 trap 'exit 143' TERM
+trap _tty_resumed CONT
 
 mkdir -p "$LOG_DIR"
 chmod 700 "$LOG_DIR" 2> /dev/null || true
@@ -8247,17 +8296,23 @@ _action_lock() {
 # it. A single key would leave the Enter typed after it to answer the next question. Status 1 at the
 # end of the input, with ANSWER empty: a line that was not ended with Enter is no answer.
 _read_answer() {
+	local silent="$TTY_SILENT"
 	ANSWER=""
 	# The question was printed on the row above
 	GAP_OPEN=0
+	# An answer is shown as it is typed, in a run that keeps the terminal's echo off too: the echo is
+	# back before what was typed ahead is thrown away, so that nothing is typed unseen in between
+	_tty_show_typed
 	# What was typed before the question was asked is no answer to it
 	_discard_typed
 	if ! read -r ANSWER; then
 		ANSWER=""
 		# The prompt's line was not ended by an Enter
 		echo ""
+		[[ $silent -eq 0 ]] || _tty_silence
 		return 1
 	fi
+	[[ $silent -eq 0 ]] || _tty_silence
 	# The terminal showed what was typed, and the Enter ended the row of the question. Neither came
 	# through the pipe to the record, so both are written to it here.
 	[[ $SCREEN_RECORDED -ne 1 || -z $SCREEN_RECORD ]] || printf '%s\n' "$ANSWER" >> "$SCREEN_RECORD"
@@ -11315,6 +11370,7 @@ _action_process() {
 	trap _cleanup EXIT
 	trap 'exit 130' INT
 	trap 'exit 143' TERM
+	trap _tty_resumed CONT
 	if [[ -n $SCREEN_PIPE ]]; then
 		# What is printed from here on goes through the pipe to the record. Errors go the same way
 		# where they were shown on the same terminal, so that the record has them in their place.
@@ -11397,6 +11453,9 @@ _action_shown() {
 	fi
 	# However the action ended: a password that was refused in it is not kept here either
 	_media_refused_read
+	# The process of the action put the terminal's modes back as it ended. After one that ended well
+	# the run goes on, with the echo off as before.
+	[[ $rc -ne 0 || $TTY_SILENT -ne 1 ]] || _tty_silence
 	return "$rc"
 }
 
@@ -11407,6 +11466,8 @@ _main() {
 	fi
 
 	_tty_save
+	# From here to the end of the run the terminal shows what is typed only where it is asked for
+	_tty_silence
 	_preflight
 	# At a terminal what an action prints is recorded: this is the terminal itself, for what is
 	# drawn on it and is no part of the record

@@ -1488,6 +1488,158 @@ test_the_modes_of_the_terminal_are_put_back_last_and_only_in_the_foreground() {
     t_not_called '^stty'
 }
 
+# The calls of stty so far, in their order
+s_stty_calls() {
+    grep '^stty' "$HOME/.fake/calls" 2> /dev/null | paste -sd,
+}
+
+# A terminal whose modes read "saved", with the run in its foreground
+s_tty() {
+    stty() { _t_record "stty $*"; [[ "${1:-}" != "-g" ]] || echo "saved"; }
+    _tty_in_foreground() { return 0; }
+    rm -f "$HOME/.fake/calls"
+}
+
+# While an action runs nothing reads the keyboard, and a terminal that echoes prints what is typed
+# between the action's lines: on the alternate screen a mouse wheel is arrow keys by the hundred.
+# So the run turns the echo off as it starts, for all of it. The process of an action puts the
+# modes back as it ends, as every process of the run does, so the echo is turned off again for the
+# menu that follows; the run puts them back as it ends.
+test_a_run_keeps_the_terminal_from_showing_what_is_typed() {
+    fx_none
+    s_tty
+    S_MENU=(restore)
+    _action_restore() { echo "$TTY_SILENT $(s_stty_calls)" > "$HOME/in-the-action"; }
+    s_run_actions < <(printf '\n'); t_eq 0 "$?"
+    t_eq "1 stty -g,stty -echo" "$(cat "$HOME/in-the-action")"
+    t_eq "stty -g,stty -echo,stty saved,stty -echo,stty saved" "$(s_stty_calls)"
+    # An action that fails ends the run: the modes are put back, and the echo is not turned off again
+    rm -f "$HOME/.fake/calls"
+    _action_restore() { return 0; }
+    _action_proxy() { return 1; }
+    S_MENU=(proxy)
+    s_run_actions < /dev/null; t_eq 1 "$?"
+    t_eq "stty -g,stty -echo,stty saved,stty saved" "$(s_stty_calls)"
+    # A terminal whose modes cannot be read is left alone
+    stty() { _t_record "stty $*"; return 1; }
+    rm -f "$HOME/.fake/calls"
+    S_MENU=(restore)
+    s_run_actions < <(printf '\n'); t_eq 0 "$?"
+    t_eq "stty -g" "$(s_stty_calls)"
+}
+
+# In the background the terminal is the user's shell's: nothing of it is changed from there, and
+# stty would stop the run
+test_the_echo_is_not_turned_off_from_the_background() {
+    fx_none
+    s_tty
+    _tty_in_foreground() { return 1; }
+    # shellcheck disable=SC2034 # read by seerr.sh
+    TTY_MODES="saved"
+    _tty_silence
+    t_eq "0|" "$TTY_SILENT|$(s_stty_calls)"
+    # Nor where the modes could not be read
+    _tty_in_foreground() { return 0; }
+    # shellcheck disable=SC2034 # read by seerr.sh
+    TTY_MODES=""
+    _tty_silence
+    t_eq "0|" "$TTY_SILENT|$(s_stty_calls)"
+    # shellcheck disable=SC2034 # read by seerr.sh
+    TTY_MODES="saved"
+    _tty_silence
+    t_eq "1|stty -echo" "$TTY_SILENT|$(s_stty_calls)"
+}
+
+# A question is answered with the terminal as it was when the run started: what is typed is shown.
+# The modes are put back before what was typed ahead is thrown away, so that nothing is typed unseen
+# in between, and the echo is off again once the answer is read, also when none could be.
+test_a_question_shows_what_is_typed_and_only_a_question() {
+    fx_none
+    s_tty
+    _discard_typed() { _t_record "stty: typed ahead thrown away"; }
+    # shellcheck disable=SC2162 # read is given the options of its caller
+    read() { _t_record "stty: read"; builtin read "$@"; }
+    # shellcheck disable=SC2034 # read by seerr.sh
+    TTY_MODES="saved" TTY_SILENT=1
+    _read_answer <<< "yes" > "$HOME/out"; t_eq 0 "$?"
+    t_eq "yes 1" "$ANSWER $TTY_SILENT"
+    t_eq "stty saved,stty: typed ahead thrown away,stty: read,stty -echo" "$(s_stty_calls)"
+    rm -f "$HOME/.fake/calls"
+    _read_answer < /dev/null > "$HOME/out"; t_eq 1 "$?"
+    t_eq "1 stty saved,stty: typed ahead thrown away,stty: read,stty -echo" "$TTY_SILENT $(s_stty_calls)"
+    # A run that does not keep the echo off changes nothing for a question
+    rm -f "$HOME/.fake/calls"
+    TTY_SILENT=0
+    _read_answer <<< "yes" > "$HOME/out"; t_eq 0 "$?"
+    t_eq "0 stty: typed ahead thrown away,stty: read" "$TTY_SILENT $(s_stty_calls)"
+}
+
+# The host's box command can run for minutes, and a mouse wheel prints between its lines as between
+# an action's: the echo stays off while it runs. sudo asks for a password without echo anyway. What
+# was typed before box started does not answer what it asks: that is thrown away, in the foreground
+# only, as reading the terminal from the background would stop the run.
+test_the_box_command_of_the_host_runs_with_the_echo_off() {
+    fx_none
+    s_tty
+    sudo() { _t_record "stty: sudo $* [$TTY_SILENT]"; return 3; }
+    _discard_typed() { _t_record "stty: typed ahead thrown away"; }
+    # shellcheck disable=SC2034 # read by seerr.sh
+    TTY_MODES="saved" TTY_SILENT=1
+    _host_box remove ombi > "$HOME/out" 2>&1; t_eq 3 "$?"
+    t_eq "stty: typed ahead thrown away,stty: sudo box remove ombi [1]" "$(s_stty_calls)"
+    t_eq 1 "$TTY_SILENT"
+    rm -f "$HOME/.fake/calls"
+    TTY_SILENT=0
+    _host_box stop ombi > "$HOME/out" 2>&1; t_eq 3 "$?"
+    t_eq "stty: typed ahead thrown away,stty: sudo box stop ombi [0]" "$(s_stty_calls)"
+    rm -f "$HOME/.fake/calls"
+    _tty_in_foreground() { return 1; }
+    _host_box stop ombi > "$HOME/out" 2>&1; t_eq 3 "$?"
+    t_eq "stty: sudo box stop ombi [0]" "$(s_stty_calls)"
+}
+
+# What was typed unseen while the run kept the echo off is thrown away as the run ends, before the
+# modes are put back: the user's shell would take it for a command, and the arrow keys of a mouse
+# wheel for a walk through its history. In the foreground only, and not where the run did not keep
+# the echo off, nor at a question, where what is typed was shown.
+test_what_was_typed_unseen_is_not_left_for_the_shell() {
+    fx_none
+    s_tty
+    _discard_typed() { _t_record "stty: typed ahead thrown away"; }
+    # shellcheck disable=SC2034 # read by seerr.sh
+    ( trap _cleanup EXIT; TTY_MODES="saved" TTY_SILENT=1; exit 1 ) > "$HOME/out" 2>&1
+    t_eq "stty: typed ahead thrown away,stty saved" "$(s_stty_calls)"
+    rm -f "$HOME/.fake/calls"
+    # shellcheck disable=SC2034 # read by seerr.sh
+    ( trap _cleanup EXIT; TTY_MODES="saved" TTY_SILENT=0; exit 1 ) > "$HOME/out" 2>&1
+    t_eq "stty saved" "$(s_stty_calls)"
+    rm -f "$HOME/.fake/calls"
+    _tty_in_foreground() { return 1; }
+    # shellcheck disable=SC2034 # read by seerr.sh
+    ( trap _cleanup EXIT; TTY_MODES="saved" TTY_SILENT=1; exit 1 ) > "$HOME/out" 2>&1
+    t_eq "" "$(s_stty_calls)"
+}
+
+# A run that was stopped (Ctrl-Z) and is brought back finds the terminal as the user's shell has
+# it, which shows what is typed: the echo is turned off again, unless a question is being answered.
+# Every process of the run does so, the one of an action too.
+test_a_run_that_is_brought_back_turns_the_echo_off_again() {
+    fx_none
+    s_tty
+    # shellcheck disable=SC2034 # read by seerr.sh
+    TTY_MODES="saved" TTY_SILENT=0
+    _tty_resumed
+    t_eq "" "$(s_stty_calls)" "at a question, or in a run that does not keep the echo off"
+    TTY_SILENT=1
+    _tty_resumed
+    t_eq "stty -echo" "$(s_stty_calls)"
+    t_contains "$(trap -p CONT)" "_tty_resumed"
+    S_MENU=(restore)
+    _action_restore() { trap -p CONT > "$HOME/trap"; }
+    s_run_actions < <(printf '\n'); t_eq 0 "$?"
+    t_contains "$(cat "$HOME/trap")" "_tty_resumed"
+}
+
 # A run that ends while the alternate screen is shown (Ctrl-C at the menu) leaves it first: the
 # terminal's own screen is back, with the cursor. A run that ends anywhere else does not switch,
 # which would move the cursor to where an earlier switch had found it.

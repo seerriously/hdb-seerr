@@ -501,7 +501,11 @@ test_what_is_said_after_an_interrupt_at_a_terminal_starts_below_the_row_of_the_i
     a_rich 80
     t_contains "$(a_shown s_ends_after_a_box 130)" "$rule"$'\n\n\n'"$next"
     t_contains "$(a_shown s_ends_after_a_box 143)" "$rule"$'\n\n'"$next"
+    # While the run keeps the terminal's echo off, an interrupt leaves no "^C" there
     # shellcheck disable=SC2034 # read by seerr.sh
-    STYLE_RICH=0
+    TTY_SILENT=1
+    t_contains "$(a_shown s_ends_after_a_box 130)" "$rule"$'\n\n'"$next"
+    # shellcheck disable=SC2034 # read by seerr.sh
+    TTY_SILENT=0 STYLE_RICH=0
     t_contains "$(a_shown s_ends_after_a_box 130)" "$rule"$'\n\n'"$next"
 }
