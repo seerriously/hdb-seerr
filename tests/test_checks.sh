@@ -576,6 +576,42 @@ test_chk_answers() {
     t_called '^curl .*--max-time 5 .*http://10.0.0.5:12345/api/v1/status'
 }
 
+# While Seerr is down another account of the host can listen on its port. ss names no process for
+# such a listener. What answers there is not Seerr: the row says whose the port is and what moves
+# Seerr off it, and that program is asked nothing.
+test_chk_answers_names_a_port_that_another_account_holds() {
+    _t_start
+    fake_unit seerr.service inactive enabled; fake_http /api/v1/status 200 '{"version":"3.5.2"}'
+    fake_listen 12345 - 1 10.0.0.5
+    _t_check answers problem
+    t_eq "port 12345 is held by a program of another account" "${CHK_DETAIL[0]}"
+    t_eq "Another account's program answers where Seerr is expected, so Seerr cannot listen there and nobody reaches it." "${CHK_WHY[0]}"
+    t_eq 'run "Reinstall / Update", which moves Seerr to a port that is free' "${CHK_FIX[0]}"
+    t_eq 1 "${CHK_CRITICAL[0]}"; t_not_called '^curl '
+    # On every address, where a request to Seerr arrives as well
+    rm "$HOME/.fake/listen"; fake_listen 12345 - 1 '*'
+    _t_check answers problem; t_contains "${CHK_DETAIL[0]}" "another account"
+}
+# A listener of another account that takes nothing from Seerr is no problem: one at another address,
+# and one beside this account's own listener, as on IPv6 alone
+test_chk_answers_goes_by_what_a_request_to_seerr_reaches() {
+    _t_start
+    fake_http /api/v1/status 200 '{"version":"3.5.2"}'
+    fake_listen 12345 - 1 10.0.0.6
+    _t_check answers pass
+    fake_listen 12345 - 1 '[::]'
+    _t_check answers pass; t_eq "http://10.0.0.5:12345/api/v1/status" "${CHK_DETAIL[0]}"
+    t_called '^curl .*http://10.0.0.5:12345/api/v1/status'
+}
+# Where the listeners cannot be read, nothing says whose the port is, and Seerr is asked as before
+test_chk_answers_asks_as_before_where_the_listeners_cannot_be_read() {
+    _t_start
+    fake_http /api/v1/status 200 '{"version":"3.5.2"}'
+    # shellcheck disable=SC2329 # called by seerr.sh
+    ss() { return 1; }
+    _t_check answers pass
+}
+
 test_chk_answers_without_a_port() {
     _t_start
     fake_http /api/v1/status 200 '{}'
@@ -1152,13 +1188,16 @@ test_port_holder_unknown() {
     _ombi_is_back; t_eq 1 "$?" "unknown does not say that Ombi is back"
 }
 
+# ss names no process for a listener of another account. One on the proxy's port, with no proxy of
+# this account there, is where the web server sends every request for Seerr: a problem, and not
+# something the script could not tell.
 test_chk_port_owner_hidden_and_unknown() {
     _t_proxy
     fake_listen 5054 -
-    _t_check port_owner unknown
-    t_eq "port 5054 is held by a process of another account" "${CHK_DETAIL[0]}"
-    t_eq "The proxy cannot use a port that another account holds." "${CHK_WHY[0]}"
-    t_eq "if the proxy does not start, contact the host's support" "${CHK_FIX[0]}"
+    _t_check port_owner problem
+    t_eq "port 5054 is held by a program of another account" "${CHK_DETAIL[0]}"
+    t_eq "Another account's program answers where the proxy is expected: what the web server sends to $OMBI_BASE_PATH goes to that program, not to Seerr." "${CHK_WHY[0]}"
+    t_eq "run \"Configure Subpath Proxy\" once that port is free. If it stays held: $OMBI_ROUTE_REMAKE" "${CHK_FIX[0]}"
     t_eq 0 "${CHK_CRITICAL[0]}"
     _ombi_is_back; t_eq 1 "$?" "hidden does not say that Ombi is back"
     _t_check ombi_stopped pass

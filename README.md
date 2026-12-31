@@ -156,6 +156,7 @@ Links Radarr, Sonarr and Tautulli into `~/.config/seerr/settings.json`.
 - An install made by the original script is carried over to `~/.config/seerr`. See [Installs Made by the Original Script](#installs-made-by-the-original-script).
 - Once Seerr answers, a Seerr that is not set up is signed in to and set up, and only then are your apps linked. See [Media Server](#media-server).
 - The service units are written anew. They give Seerr and the proxy a umask of `0077`, so that what they write, `settings.json` with your API keys among it, stays readable by you alone. A Seerr or a proxy that stops with an error is started again after five seconds, not at once.
+- Behind the subpath proxy, the proxy keeps running while Seerr is stopped and built, so its port is not left free for another account of the host to listen on. Until Seerr is back, a browser gets a short page that says Seerr is being installed or updated (HTTP 503). The proxy is started again, which takes a moment, only when its own files change. A first install starts it as soon as Ombi has made way, before the build, and takes it away again if the install fails.
 
 > [!NOTE]
 > An existing install is never wiped. Install and Reinstall / Update find the Seerr that is already there and keep its settings and database. The one exception is your own choice: **Use the existing setup** not ticked on the Media Server screen sets the data aside, and keeps it.
@@ -165,6 +166,8 @@ Links Radarr, Sonarr and Tautulli into `~/.config/seerr/settings.json`.
 Checks every part of the install and lists each with a mark: the app, the data folder, the settings, the database, the service, Node.js, and behind the subpath proxy the Ombi route, the proxy and the public address. A problem comes with why it matters and how to fix it.
 
 Whether Seerr is set up is asked only of your own `seerr` service. Where the program on Seerr's port is not known to be that service, or Seerr is not running, the row says "could not tell" and nothing is asked of it.
+
+While Seerr or the proxy is down, as during a build, another account of the host can listen on its port. Status / Help names that as a problem: a port of Seerr's that another account holds is left by **Reinstall / Update**, which moves Seerr to a free one, and the proxy's port has to be free again before **Configure Subpath Proxy** can start the proxy on it. The proxy itself looks at who listens on Seerr's port before it forwards anything: a program of another account is sent nothing, neither a request nor your session cookie, and your browser gets a short page saying that Seerr is not running.
 
 Behind the subpath proxy, the page first states what is configured, then the checks:
 
@@ -239,6 +242,9 @@ It opens with options for what else goes, all **OFF** until you press their key:
 | `m` | **Ombi** | Ombi itself (`sudo box remove ombi`, `~/Apps/Ombi`, `~/.config/ombi`). Offered while `o` is **ON**, when Seerr is installed behind the subpath proxy, or when `~/.install/.ombi.lock` is there. |
 
 `a` turns all of them on or off, Enter goes on and `q` cancels. A box then lists exactly what this uninstall removes, every backup and folder by name, and what it keeps. Nothing is removed before you answer it with `y`.
+
+> [!WARNING]
+> Behind the subpath proxy, an uninstall that keeps Ombi leaves the host's route for it in place: the web server still sends `/<user>/ombi` to the proxy's port, where nothing of yours listens any more, and where another account of the host could. The uninstall says so at its end. Turn Ombi on again (`sudo box enable ombi`, `sudo box start ombi`), or run **Uninstall Seerr** again with **Ombi** ticked. The same is said after a **Reinstall / Update** that takes Seerr from behind the proxy to standalone.
 
 > [!CAUTION]
 > With **Backups** and **Leftover files** on, nothing of Seerr's settings, database or app folders is kept.

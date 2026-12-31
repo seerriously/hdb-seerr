@@ -463,6 +463,17 @@ test_status_says_that_a_seerr_which_keeps_stopping_is_starting() {
     t_not_called '^curl .*/api/v1/settings/public'
 }
 
+# The same port is named as a problem of its own: Seerr is not what answers there
+test_status_names_the_port_of_seerr_that_another_account_holds() {
+    s_healthy_standalone
+    fake_unit seerr.service inactive enabled; fake_listen 12345 - 1 10.0.0.5
+    local out; out="$(_action_status)"
+    t_contains "$out" "port 12345 is held by a program of another account"
+    t_contains "$out" "Why:  Another account's program answers where Seerr is expected"
+    t_contains "$out" 'Fix:  run "Reinstall / Update", which moves Seerr to a port that is free'
+    t_not_called '^curl .*/api/v1/status'
+}
+
 test_status_without_an_install_says_so_in_one_line() {
     fx_none
     local out; out="$(_action_status)"
@@ -501,11 +512,20 @@ test_quick_problem_for_the_menu() {
     t_not_called '^node '
 }
 
+# The proxy's port in the hands of another account is a reason for the menu's notice
+test_quick_problem_counts_a_proxy_port_that_another_account_holds() {
+    s_healthy_proxy
+    : > "$HOME/.fake/listen"; fake_listen 5054 -
+    _status_quick_problem; t_eq 0 "$?"
+    t_eq problem "$(_chk_state port_owner)"; t_not_called '^curl '
+}
+
 # A check that could not tell is no reason for the menu's notice
 test_quick_problem_does_not_count_unknown() {
     s_healthy_proxy
-    # The proxy's port is held by a process ss names no owner of
-    : > "$HOME/.fake/listen"; fake_listen 5054 -
+    # Who holds the proxy's port cannot be read
+    # shellcheck disable=SC2329 # called by seerr.sh
+    ss() { return 1; }
     _status_quick_problem; t_eq 1 "$?"
     t_eq unknown "$(_chk_state port_owner)"
     local i states=""

@@ -583,14 +583,26 @@ test_commit_keeps_a_change_after_which_the_program_on_the_port_is_not_known_to_b
     t_not_called '^curl .*/api/v1/settings/public'
 }
 # Nor does its "set up" stand in for Seerr's: a Seerr that was not set up before is not said to be
+# The port was that program's before the change as well, so the change took nothing from Seerr.
 test_commit_does_not_take_the_word_of_another_program_that_seerr_is_set_up() {
     fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering
-    t_begin auto-config 0 settings 0; TXN_BASELINE+=$'\nanswers=pass\ninitialized=na'
+    t_begin auto-config 0 settings 0; TXN_BASELINE+=$'\nanswers=problem\ninitialized=na'
     fake_listen 12345 - 1 10.0.0.5
     fake_http /api/v1/settings/public 200 '{"initialized":true}'
     _txn_commit > "$HOME/out" 2>&1; t_eq 0 "$?"
     t_eq "unknown" "$(_chk_state initialized)"; t_not_called '^curl .*/api/v1/settings/public'
     t_nofile "$MARKER_FILE"
+}
+# A program of another account that holds Seerr's port after the change is no Seerr that answers,
+# whatever it answers: Seerr answered before, so the change is undone
+test_commit_rolls_back_a_change_after_which_another_account_holds_the_port_of_seerr() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering
+    t_begin auto-config 0 settings 0; TXN_BASELINE+=$'\nanswers=pass\ninitialized=na'
+    fake_listen 12345 - 1 10.0.0.5
+    ( _txn_commit ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "Undoing the change: these checks failed after the change: answers"
+    t_contains "$(cat "$HOME/out")" "port 12345 is held by a program of another account"
+    _drop_transaction
 }
 test_commit_that_cannot_record_the_start_rolls_back() {
     fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering; t_begin auto-config 0 settings 0
@@ -955,12 +967,26 @@ test_rollback_does_not_restore_over_a_running_seerr() {
     t_eq "BROKEN" "$(cat "$HOME/.config/seerr/settings.json")"; _expect_not_stopped
     _drop_transaction
 }
-test_rollback_does_not_restore_while_the_proxy_runs() {
-    fx_ours proxy; fake_unit seerr.service active enabled 4242 0; fake_unit seerr-proxy.service active enabled 4300 0
-    _answering; t_begin auto-config 1 settings 0
+# A proxy that the change started is stopped before anything is put back, as Seerr is: one that
+# cannot be stopped ends the restore
+test_rollback_does_not_restore_while_a_proxy_that_the_change_started_runs() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering; t_begin proxy 1 settings 0
+    echo unit > "$HOME/.config/systemd/user/seerr-proxy.service"; fake_unit seerr-proxy.service active enabled 4300 0
     echo BROKEN > "$HOME/.config/seerr/settings.json"; _stop_fails seerr-proxy
     ( _rollback "test" ) > "$HOME/out" 2>&1; t_eq 1 "$?"
     t_eq "BROKEN" "$(cat "$HOME/.config/seerr/settings.json")"; _expect_not_stopped
+    _drop_transaction
+}
+# One that ran before the change is not stopped for the restore: it writes nothing that is put back,
+# and holds its port meanwhile
+test_rollback_restores_while_a_proxy_that_ran_before_the_change_runs_on() {
+    fx_ours proxy; fake_unit seerr.service active enabled 4242 0; fake_unit seerr-proxy.service active enabled 4300 0
+    _answering; t_begin auto-config 1 settings 0
+    local good; good="$(cat "$HOME/.config/seerr/settings.json")"
+    echo BROKEN > "$HOME/.config/seerr/settings.json"; _stop_fails seerr-proxy
+    ( _rollback "test" ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_eq "$good" "$(cat "$HOME/.config/seerr/settings.json")"; t_contains "$(cat "$HOME/out")" "The change was undone"
+    t_eq "active active" "$(_states)"; t_not_called '^systemctl --user stop seerr-proxy'
     _drop_transaction
 }
 test_rollback_does_not_swap_the_app_under_a_running_seerr() {
@@ -1380,13 +1406,15 @@ _killed_during_the_backup() {
     _killed
     rm "$HOME/.fake/calls"
 }
+# Seerr alone is stopped for a backup, so it alone is written down and started again: the proxy ran on
 test_a_run_killed_during_the_backup_gets_its_services_started_again() {
     fx_ours proxy; fake_unit seerr.service active enabled 4242 0; fake_unit seerr-proxy.service active enabled 4300 0
     _answering; _killed_during_the_backup 1
-    t_eq "inactive inactive" "$(_states)"; t_file "$STOPPED_FILE"
+    t_eq "inactive active" "$(_states)"; t_eq "seerr" "$(cat "$STOPPED_FILE")"
     _recover_killed_run > "$HOME/out"
     t_eq "active active" "$(_states)"; t_nofile "$STOPPED_FILE"
-    t_contains "$(cat "$HOME/out")" "killed while it had seerr seerr-proxy stopped"
+    t_contains "$(cat "$HOME/out")" "killed while it had seerr stopped"
+    t_not_called '^systemctl --user (start|restart) seerr-proxy'
     _called_before '^systemctl --user reset-failed' '^systemctl --user start '
     t_called '^curl .*api/v1/status'
 }
@@ -1605,13 +1633,15 @@ test_a_copy_aside_that_fails_says_what_is_stopped() {
     # shellcheck disable=SC2329 # a fake, called by seerr.sh
     cp() { [[ "${*: -1}" != */replaced-*/config-home/db/db.sqlite3 ]] || return 1; command cp "$@"; }
     ( _recover_killed_run ) > "$HOME/out" 2>&1; t_eq 1 "$?"
-    t_eq "seerr seerr-proxy " "$(_units_to_start)"
+    # The proxy ran before the change and was not stopped for the restore
+    t_eq "seerr " "$(_units_to_start)"; t_eq "active" "$(systemctl --user is-active seerr-proxy)"
 }
+# The proxy ran before the change, so it was not stopped, and Seerr could not be: nothing is down
 test_a_service_that_cannot_be_stopped_names_only_what_was_stopped() {
     fx_ours proxy; fake_unit seerr.service active enabled 4242 0; fake_unit seerr-proxy.service active enabled 4300 0
     _answering; t_begin auto-config 1 settings 0; _stop_fails seerr
     ( _rollback "test" ) > "$HOME/out" 2>&1; t_eq 1 "$?"
-    t_eq "seerr-proxy " "$(_units_to_start)"
+    t_eq "" "$(_units_to_start)"; t_eq "active active" "$(_states)"
     _drop_transaction
 }
 test_a_proxy_the_change_started_is_named_when_the_rollback_stopped_it() {
@@ -1637,7 +1667,8 @@ test_giving_up_in_a_rollback_says_what_is_stopped_and_where_the_app_is() {
     _answering; t_begin update 1 full 1
     cp -R "$HOME/seerr" "$HOME/seerr.previous"; rm "$BACKUP_DIR/config-home/settings.json"
     ( _rollback "test" ) > "$HOME/out" 2>&1; t_eq 1 "$?"
-    t_eq "seerr seerr-proxy " "$(_units_to_start)"
+    # Seerr was stopped for the backup. The proxy never was.
+    t_eq "seerr " "$(_units_to_start)"; t_eq "active" "$(systemctl --user is-active seerr-proxy)"
     t_contains "$(cat "$HOME/out")" "$HOME/seerr.previous"; t_file "$HOME/seerr.previous/dist/index.js"
     _drop_transaction
 }
@@ -1696,7 +1727,7 @@ test_an_interrupt_while_recovery_starts_the_units_keeps_the_record() {
     fx_ours proxy; fake_unit seerr.service active enabled 4242 0; fake_unit seerr-proxy.service active enabled 4300 0
     _answering; _killed_during_the_backup 1
     ( trap _cleanup EXIT; _term_after_seerr_starts; _txn_prepare update 1 ) > "$HOME/out" 2>&1; t_eq 143 "$?"
-    t_eq "active inactive" "$(_states)"; t_file "$STOPPED_FILE"
+    t_eq "active active" "$(_states)"; t_file "$STOPPED_FILE"
     _recover_killed_run > /dev/null
     t_eq "active active" "$(_states)"; t_nofile "$STOPPED_FILE"
 }
@@ -1711,7 +1742,7 @@ test_an_interrupt_while_a_failed_backup_restarts_the_units_keeps_the_record() {
         _term_after_seerr_starts
         _txn_begin full 0
     ) > "$HOME/out" 2>&1; t_eq 143 "$?"
-    t_eq "active inactive" "$(_states)"; t_file "$STOPPED_FILE"
+    t_eq "active active" "$(_states)"; t_file "$STOPPED_FILE"
     _recover_killed_run > /dev/null
     t_eq "active active" "$(_states)"; t_nofile "$STOPPED_FILE"
 }
@@ -1822,4 +1853,122 @@ test_no_change_is_made_to_an_unfinished_build_that_could_not_be_put_back() {
     _txn_begin full 1 > /dev/null
     t_file "$HOME"/seerr.previous.kept-*/config/db/db.sqlite3
     _drop_transaction
+}
+
+# --- The proxy stays up through a change ---------------------------------------
+# The proxy holds the port to which the host's web server sends Seerr's address. While nothing of
+# this account listens there, another account of the host can. So a change stops Seerr alone for
+# its backup, undoing a change leaves a proxy that ran before it running, and the proxy is started
+# again only where the script or the unit it runs from is no longer what it was started from.
+
+_t_proxy_pid() {
+    systemctl --user show --property=MainPID --value seerr-proxy
+}
+# An install behind the proxy, whose proxy runs from the files as they are
+_t_behind_a_proxy_that_runs() {
+    fx_ours proxy; echo '// the proxy as it was' > "$HOME/seerr/proxy.mjs"
+    fake_unit seerr.service active enabled 4242 0; fake_unit seerr-proxy.service active enabled 4300 0
+    _answering
+}
+_t_the_proxy_was_never_stopped() {
+    t_not_called '^systemctl --user (stop|disable)( [^ ]+)* seerr-proxy'
+}
+
+test_a_backup_stops_seerr_and_leaves_the_proxy_running() {
+    _t_behind_a_proxy_that_runs; t_begin update 1 full 0 > /dev/null
+    t_eq "inactive active" "$(_states)"; t_eq 4300 "$(_t_proxy_pid)"; _t_the_proxy_was_never_stopped
+    t_not_called '^systemctl --user restart seerr-proxy'
+    t_eq "1 1" "$(_manifest_get "$BACKUP_DIR" SEERR_ACTIVE) $(_manifest_get "$BACKUP_DIR" PROXY_ACTIVE)"
+    _drop_transaction
+}
+
+test_undoing_a_change_leaves_a_proxy_running_whose_files_it_did_not_change() {
+    _t_behind_a_proxy_that_runs; t_begin update 1 full 0 > /dev/null
+    ( _rollback "a step failed" ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_eq "active active" "$(_states)"; t_eq 4300 "$(_t_proxy_pid)"; _t_the_proxy_was_never_stopped
+    t_not_called '^systemctl --user restart seerr-proxy'
+    _drop_transaction
+}
+
+# The change had started the proxy again from files of its own. They go, and the proxy is started
+# again from the ones that are put back, without a stop in between.
+test_undoing_a_change_starts_the_proxy_again_from_the_files_that_are_put_back() {
+    _t_behind_a_proxy_that_runs; t_begin update 1 full 0 > /dev/null
+    local unit="$HOME/.config/systemd/user/seerr-proxy.service" before changed
+    before="$(cat "$unit")"
+    echo '// the proxy of the change' > "$HOME/seerr/proxy.mjs"; echo "Environment=TARGET_PORT=1" >> "$unit"
+    _proxy_up; t_eq 0 "$?"
+    changed="$(_t_proxy_pid)"; [[ "$changed" != 4300 ]] || _t_die "the change did not start the proxy again"
+    rm "$HOME/.fake/calls"
+    ( _rollback "a step failed" ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_eq "$before" "$(cat "$unit")"; t_eq '// the proxy as it was' "$(cat "$HOME/seerr/proxy.mjs")"
+    t_eq "active active" "$(_states)"; _t_the_proxy_was_never_stopped
+    [[ "$(_t_proxy_pid)" != "$changed" ]] || _t_die "the proxy still runs from the files of the change"
+    _called_before '^systemctl --user daemon-reload' '^systemctl --user restart seerr-proxy'
+    _drop_transaction
+}
+
+# A proxy that did not run before the change is stopped when the change is undone, before Seerr is
+# started, and its files go
+test_undoing_a_change_stops_a_proxy_that_did_not_run_before_it() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering
+    t_begin update 1 full 0 > /dev/null
+    _proxy_write 5054 12345 /usr/bin/node > /dev/null 2>&1; t_eq 0 "$?"
+    systemctl --user enable seerr-proxy; _proxy_up; t_eq 0 "$?"
+    t_eq "inactive active" "$(_states)"
+    ( _rollback "a step failed" ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_nofile "$HOME/.config/systemd/user/seerr-proxy.service"; t_nofile "$HOME/seerr/proxy.mjs"
+    t_eq "active inactive" "$(_states)"
+    _called_before '^systemctl --user stop seerr-proxy' '^systemctl --user start seerr'
+    _drop_transaction
+}
+
+# A run that was killed cannot say what its proxy runs from, so the next one starts the proxy again
+# from the files it puts back. It is not stopped for the restore.
+test_a_killed_change_is_undone_with_the_proxy_started_again_and_never_stopped() {
+    _t_behind_a_proxy_that_runs; t_begin update 1 full 0 > /dev/null; _killed
+    rm "$HOME/.fake/calls"
+    _recover_killed_run > "$HOME/out" 2>&1
+    t_eq "active active" "$(_states)"; _t_the_proxy_was_never_stopped; t_nofile "$MARKER_FILE"
+    t_called '^systemctl --user restart seerr-proxy'
+}
+
+test_the_proxy_is_started_again_only_where_it_does_not_run_from_the_files_as_they_are() {
+    _t_behind_a_proxy_that_runs
+    local pid unit="$HOME/.config/systemd/user/seerr-proxy.service"
+    # Nothing is known of what it runs from
+    PROXY_RUNS_FROM=""; _proxy_up; t_eq 0 "$?"
+    pid="$(_t_proxy_pid)"; [[ "$pid" != 4300 ]] || _t_die "a proxy of which nothing is known was left running"
+    # Now it is known, and the files are the same
+    rm "$HOME/.fake/calls"; _proxy_up; t_eq 0 "$?"
+    t_eq "$pid" "$(_t_proxy_pid)"; t_not_called '^systemctl --user (restart|start|stop) '
+    # Its script changed
+    echo '// another' > "$HOME/seerr/proxy.mjs"; _proxy_up; t_eq 0 "$?"
+    [[ "$(_t_proxy_pid)" != "$pid" ]] || _t_die "a new script did not start the proxy again"; pid="$(_t_proxy_pid)"
+    # Its unit changed
+    echo '# changed' >> "$unit"; _proxy_up; t_eq 0 "$?"
+    [[ "$(_t_proxy_pid)" != "$pid" ]] || _t_die "a new unit did not start the proxy again"; pid="$(_t_proxy_pid)"
+    _proxy_up; t_eq "$pid" "$(_t_proxy_pid)"
+    # It does not run
+    systemctl --user stop seerr-proxy; _proxy_up; t_eq 0 "$?"; t_eq "active" "$(systemctl --user is-active seerr-proxy)"
+    # One that crashed over and over is refused a start until systemd forgets that
+    fake_unit seerr-proxy.service failed enabled; rm "$HOME/.fake/calls"; _proxy_up; t_eq 0 "$?"
+    _called_before '^systemctl --user reset-failed seerr-proxy' '^systemctl --user restart seerr-proxy'
+}
+test_a_proxy_that_systemd_does_not_start_again_is_said_to_the_caller() {
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    systemctl() { [[ "$*" != "--user restart seerr-proxy" ]] || return 1; t_systemctl "$@"; }
+    _t_behind_a_proxy_that_runs; _proxy_note_running
+    echo '// another' > "$HOME/seerr/proxy.mjs"; _proxy_up; t_eq 1 "$?"
+    # Nothing is noted of it, so the next call tries again
+    _proxy_up; t_eq 1 "$?"
+}
+
+test_what_the_proxy_runs_from_is_noted_only_of_a_proxy_that_runs() {
+    _t_behind_a_proxy_that_runs
+    _proxy_note_running; [[ -n "$PROXY_RUNS_FROM" ]] || _t_die "nothing was noted of a proxy that runs"
+    fake_unit seerr-proxy.service activating enabled 0
+    _proxy_note_running; t_eq "" "$PROXY_RUNS_FROM" "a proxy that is starting over and over"
+    fake_unit seerr-proxy.service active enabled 4300 0; rm "$HOME/seerr/proxy.mjs"
+    _proxy_note_running; t_eq "" "$PROXY_RUNS_FROM" "a proxy whose script is gone"
 }

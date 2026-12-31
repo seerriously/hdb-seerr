@@ -2251,6 +2251,68 @@ test_uninstall_leaves_ombi_alone_without_its_option() {
     t_file "$HOME/.install/.ombi.lock"; t_nofile "$HOME/seerr"; t_nofile "$BACKUP_ROOT"
 }
 
+# An uninstall behind the proxy that keeps Ombi leaves the host's route for it where it was: the web
+# server still sends that address to the proxy's port, where nothing of this account listens now,
+# and where another account of the host can. That is said last, with both ways to close it.
+test_uninstall_behind_the_proxy_that_keeps_ombi_says_where_its_route_still_leads() {
+    _t_terminal
+    fx_ours proxy; fake_ombi_unit inactive disabled; fake_ombi 0
+    _t_tick 0 0
+    local out; out="$(_action_uninstall < <(printf 'y\n') 2>&1)"; t_eq 0 "$?"
+    t_contains "$out" "Seerr uninstalled"
+    t_contains "$out" "The host still sends $OMBI_BASE_PATH to port 5054, where nothing of yours listens now"
+    t_contains "$out" "another account of this host can listen on it"
+    t_contains "$out" "sudo box enable ombi"; t_contains "$out" "sudo box start ombi"
+    t_contains "$out" 'run "Uninstall Seerr" again and tick Ombi (key m)'
+    # After everything else the uninstall says
+    [[ "${out##*Backup kept at}" == *"The host still sends"* ]] || _t_die "the route was not named last: $out"
+    t_boxes_stand_alone "$out"
+    t_not_called '^(sudo|pkill) '
+}
+# The same whatever else was ticked, as long as Ombi was not
+test_uninstall_with_everything_but_ombi_says_where_its_route_still_leads() {
+    _t_terminal
+    fx_ours proxy; fake_ombi_unit inactive disabled; fake_ombi 0
+    _t_tick 1 1
+    local out; out="$(_action_uninstall < <(printf 'y\n') 2>&1)"; t_eq 0 "$?"
+    t_contains "$out" "The host still sends $OMBI_BASE_PATH to port 5054"
+}
+# A port that nothing names any more is not made up
+test_uninstall_names_no_port_of_a_route_that_names_none() {
+    _t_terminal
+    fx_ours proxy; fake_ombi_unit inactive disabled; fake_ombi 0
+    : > "$HOME/.install/.ombi.lock"; rm -f "$LEDGER_FILE" "$HOME/.config/systemd/user/seerr-proxy.service"
+    printf 'USE_OMBI_PROXY=1\n' > "$LEDGER_FILE"
+    _t_tick 0 0
+    local out; out="$(_action_uninstall < <(printf 'y\n') 2>&1)"; t_eq 0 "$?"
+    t_contains "$out" "The host still sends $OMBI_BASE_PATH to the port of its route for Ombi, where nothing of yours listens now"
+}
+# Nothing of the kind is said where the route leads to something or is gone
+test_uninstall_says_nothing_of_the_route_where_it_does_not_lead_to_a_free_port() {
+    _t_terminal
+    local out
+    # Ombi runs, and holds its port itself
+    fx_ours proxy; fake_ombi_unit active enabled; fake_ombi 1; _t_tick 0 0
+    out="$(_action_uninstall < <(printf 'y\n') 2>&1)"; t_eq 0 "$?"
+    t_eq "" "$(grep 'still sends' <<< "$out" || true)" "Ombi runs"
+    # Ombi was removed with Seerr, and its route with it
+    fx_ours proxy; fake_ombi_unit inactive disabled; fake_ombi 0; _t_tick 0 0 1
+    out="$(_action_uninstall < <(printf 'y\n') 2>&1)"; t_eq 0 "$?"
+    t_nofile "$HOME/.install/.ombi.lock"; t_eq "" "$(grep 'still sends' <<< "$out" || true)" "Ombi was removed"
+    # Seerr was not behind the proxy: the route never led to it
+    fx_ours standalone; printf 'OMBIPORT=5054\n' > "$HOME/.install/.ombi.lock"
+    fake_ombi_unit inactive disabled; fake_ombi 0; _t_tick 0 0
+    out="$(_action_uninstall < <(printf 'y\n') 2>&1)"; t_eq 0 "$?"
+    t_contains "$out" "Seerr uninstalled"; t_eq "" "$(grep 'still sends' <<< "$out" || true)" "standalone"
+}
+# An uninstall that was not carried out has changed nothing about the port
+test_uninstall_that_is_not_carried_out_says_nothing_of_the_route() {
+    _t_terminal
+    fx_ours proxy; fake_ombi_unit inactive disabled; fake_ombi 0; _t_tick 0 0
+    local out; out="$(_action_uninstall < <(printf 'n\n') 2>&1)"; t_eq 0 "$?"
+    t_file "$HOME/seerr/env.conf"; t_eq "" "$(grep 'still sends' <<< "$out" || true)"
+}
+
 # The host's own removal of Ombi can take long. An interrupt there finds nothing of Seerr removed:
 # what was stopped for the backup is started again, and the record that has the next run start it
 # after a kill is still there while the host works

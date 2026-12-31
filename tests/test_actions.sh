@@ -23,12 +23,10 @@ s_actions() {
     _deps() { SEERR_NODE_BIN="$T_NODE"; }
     _seerr_build() {
         _t_record "build"
-        if [[ -d "$SEERR_DIR" ]]; then
-            rm -rf "$SEERR_PREVIOUS_DIR"
-            mv -T "$SEERR_DIR" "$SEERR_PREVIOUS_DIR"
-        fi
+        _build_make_way
         mkdir -p "$SEERR_DIR/dist" "$SEERR_DIR/config/db" "$SEERR_DIR/config/logs"
         echo '{"commitTag":"v9.9.9"}' > "$SEERR_DIR/committag.json"
+        rm -f "$BUILD_FLAG"
     }
     _resolve_subnet_ip() { SUBNET_IP=10.0.0.5; }
     fake_http /api/v1/status 200 '{"version":"9.9.9"}'
@@ -154,6 +152,14 @@ test_proxy_write_writes_the_files_and_starts_nothing() {
     t_called '^systemctl --user daemon-reload'; t_not_called ' (start|restart|enable|stop)( |$)'
     _proxy_write "" 12345 /usr/bin/node > /dev/null 2>&1; t_eq 1 "$?"
     _proxy_write 5054 12345 "" > /dev/null 2>&1; t_eq 1 "$?"
+}
+# The proxy is told which files say that the script is changing the install: the record of a change
+# in progress and the word of a build that is not finished. While one of them is there and Seerr does
+# not answer, it says that Seerr is being updated.
+test_proxy_write_names_the_files_that_say_a_change_is_in_progress() {
+    fx_ours standalone
+    _proxy_write 5054 12345 /usr/bin/node > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_contains "$(cat "$HOME/.config/systemd/user/seerr-proxy.service")" "$(printf '\nEnvironment=CHANGE_FILES=%s:%s\n' "$MARKER_FILE" "$BUILD_FLAG")"
 }
 # Seerr writes settings.json anew with whatever mode its umask leaves, and what a service makes it
 # makes with the umask of its unit: with the one systemd gives it, others on the host could read the
@@ -843,18 +849,20 @@ _t_keep_the_record_of_the_change_undone() {
     eval "t_real_restore_backup() $(declare -f _txn_restore_backup | tail -n +2)"
     _txn_restore_backup() { cp "$MARKER_FILE" "$HOME/marker-then"; t_real_restore_backup "$@"; }
 }
-# A proxy that is slow to let go of its port: once it is stopped, the listening ports still show its
-# process the first times they are read, and not after that  $1 = how many times
-_t_proxy_holds_its_port_after_the_stop() {
+# A process of the proxy from before it was last started again, slow to let go of the port. Until
+# Seerr is stopped the listening ports show the proxy as systemd knows it. From then they show that
+# older process the first times they are read, and nothing after that.  $1 = how many times
+_t_an_earlier_proxy_process_holds_the_port() {
     fake_listen 5054 node 4300; T_HELD_READS="$1"; echo 0 > "$HOME/reads"
     ss() {
         local state="" reads
-        read -r state _ < "$HOME/.fake/units/seerr-proxy"
+        read -r state _ < "$HOME/.fake/units/seerr"
         if [[ "$state" != "active" && -f "$HOME/reads" ]]; then
             reads="$(< "$HOME/reads")"
             if ((reads >= T_HELD_READS)); then
                 rm -f "$HOME/.fake/listen" "$HOME/reads"
             else
+                echo "5054 node 4299 127.0.0.1" > "$HOME/.fake/listen"
                 echo $((reads + 1)) > "$HOME/reads"
             fi
         fi
@@ -908,11 +916,12 @@ test_update_ends_when_the_route_is_gone_after_a_yes_that_named_no_install() {
     # that is undone names nothing that would turn on again an Ombi this run never turned off
     t_eq "OMBI_OFF=" "$(grep '^OMBI_OFF=' "$HOME/marker-then")"
 }
-# The proxy's own process is still listed on the route's port for a moment after the proxy is
-# stopped. That is not Ombi coming back: the port is read again, and the update goes on once it is free.
-test_update_goes_on_when_the_stopped_proxy_lets_go_of_its_port_in_time() {
+# A process of the proxy is still listed on the route's port for a moment after the proxy was started
+# again or stopped. That is not Ombi coming back: the port is read again, and the update goes on once
+# that process is gone.
+test_update_goes_on_when_an_earlier_process_of_the_proxy_lets_go_of_its_port_in_time() {
     s_actions; _t_running_behind_the_proxy; fake_ombi_unit inactive disabled; fake_ombi 0
-    _t_proxy_holds_its_port_after_the_stop 2                      # listed twice, gone at the third read
+    _t_an_earlier_proxy_process_holds_the_port 2                  # listed twice, gone at the third read
     _action_update 1 0 1 <<< "n" > "$HOME/out" 2>&1; t_eq 0 "$?"
     t_contains "$(cat "$HOME/out")" "Ready:"; t_eq '{"commitTag":"v9.9.9"}' "$(cat "$HOME/seerr/committag.json")"
     t_boxes_stand_alone "$(cat "$HOME/out")"
@@ -922,7 +931,7 @@ test_update_goes_on_when_the_stopped_proxy_lets_go_of_its_port_in_time() {
 # A port that stays held ends the update as before: after 5 more reads, each a second after the last
 test_update_ends_when_the_port_of_the_route_is_still_held_after_5_seconds() {
     s_actions; _t_running_behind_the_proxy; fake_ombi_unit inactive disabled; fake_ombi 0
-    _t_proxy_holds_its_port_after_the_stop 99; _t_keep_the_record_of_the_change_undone
+    _t_an_earlier_proxy_process_holds_the_port 99; _t_keep_the_record_of_the_change_undone
     ( _action_update 1 0 1 <<< "y" ) > "$HOME/out" 2>&1; t_eq 1 "$?"
     _t_ombi_changed_and_was_left_alone
     t_contains "$(cat "$HOME/out")" "now node listens on the port of its route"; t_contains "$(cat "$HOME/out")" "The change was undone"
@@ -935,7 +944,7 @@ test_update_ends_when_the_port_of_the_route_is_still_held_after_5_seconds() {
 # The wait is for the port alone. An Ombi that is turned on meanwhile ends the update at once.
 test_update_ends_at_once_when_ombi_is_turned_on_while_the_port_is_waited_for() {
     s_actions; _t_running_behind_the_proxy; fake_ombi_unit inactive disabled; fake_ombi 0
-    _t_proxy_holds_its_port_after_the_stop 3
+    _t_an_earlier_proxy_process_holds_the_port 3
     sleep() { _t_record "sleep $*"; _t_pass "${1:-0}"; fake_ombi_unit inactive enabled; }
     ( _action_update 1 0 1 <<< "y" ) > "$HOME/out" 2>&1; t_eq 1 "$?"
     _t_ombi_changed_and_was_left_alone
@@ -1814,7 +1823,10 @@ test_first_install_stops_units_left_running_before_it_builds() {
     s_actions; fx_none
     fake_unit seerr.service active enabled 4242 0; fake_unit seerr-proxy.service active enabled 4300 0
     _action_install 0 0 > "$HOME/out" 2>&1; t_eq 0 "$?"
-    _called_in_order '^systemctl --user stop seerr-proxy.service seerr.service' '^build'
+    _called_in_order '^systemctl --user stop seerr.service' '^build'
+    # Without the proxy there is no use for one that was left behind
+    _called_in_order '^systemctl --user stop seerr-proxy.service' '^build'
+    t_eq "inactive" "$(systemctl --user is-active seerr-proxy)"; t_eq 0 "$(_t_proxy_starts)"
     t_contains "$(cat "$HOME/out")" "Ready:"
 }
 test_first_install_that_does_not_answer_is_not_ready() {
@@ -3124,4 +3136,260 @@ test_update_is_kept_when_the_program_on_the_port_of_seerr_cannot_be_confirmed_af
     t_not_called '^curl .*/api/v1/settings/public'
     t_eq '{"commitTag":"v9.9.9"}' "$(cat "$HOME/seerr/committag.json")"; t_contains "$out" "Ready:"
     t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+}
+
+# --- The proxy stays up through a build ---------------------------------------
+# Behind the proxy, the host's web server sends Seerr's address to the proxy's port. While nothing of
+# this account listens there, as through a build of several minutes, another account of the host can.
+# So the proxy runs through the build and says that Seerr is being updated: it is started before the
+# build where it does not run or its files change, and is left alone where they are the same.
+
+_t_pid_of_the_proxy() {
+    systemctl --user show --property=MainPID --value seerr-proxy
+}
+_t_proxy_starts() {
+    grep -c '^systemctl --user restart seerr-proxy' "$HOME/.fake/calls" || true
+}
+_t_the_proxy_was_not_stopped() {
+    t_not_called '^systemctl --user (stop|disable)( [^ ]+)* seerr-proxy'
+}
+# An install behind the proxy, whose proxy runs from the files as this script writes them today
+_t_running_behind_todays_proxy() {
+    s_proxy; _t_running_ours proxy
+    _proxy_write 5054 12345 "$T_NODE" > /dev/null 2>&1 || _t_die "the proxy's files could not be written"
+    fake_unit seerr-proxy.service active enabled 4300 0
+    : > "$HOME/.fake/calls"
+}
+
+test_update_leaves_a_proxy_running_whose_files_stay_the_same() {
+    _t_running_behind_todays_proxy
+    _action_update 1 0 1 > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_called '^build'; t_file "$HOME/seerr/proxy.mjs"
+    t_eq "active active" "$(systemctl --user is-active seerr) $(systemctl --user is-active seerr-proxy)"
+    t_eq 4300 "$(_t_pid_of_the_proxy)"; t_eq 0 "$(_t_proxy_starts)"; _t_the_proxy_was_not_stopped
+}
+
+# The unit of an earlier version of the script: the proxy is started again once, before the build,
+# after Seerr was stopped, and not again after the build, which leaves the same files
+test_update_starts_a_proxy_whose_files_change_again_before_the_build() {
+    s_proxy; _t_running_ours proxy; fake_unit seerr-proxy.service active enabled 4300 0
+    _action_update 1 0 1 > "$HOME/out" 2>&1; t_eq 0 "$?"
+    _called_in_order '^systemctl --user stop seerr$' '^systemctl --user restart seerr-proxy'
+    _called_in_order '^systemctl --user daemon-reload' '^systemctl --user restart seerr-proxy'
+    _called_in_order '^systemctl --user restart seerr-proxy' '^build'
+    t_eq 1 "$(_t_proxy_starts)"; _t_the_proxy_was_not_stopped
+    t_eq "active" "$(systemctl --user is-active seerr-proxy)"
+}
+
+# Seerr is stopped while the proxy is started: its unit must not have systemd start Seerr with it
+test_the_unit_of_the_proxy_does_not_start_seerr_with_it() {
+    fx_ours standalone
+    _proxy_write 5054 12345 /usr/bin/node > /dev/null 2>&1; t_eq 0 "$?"
+    local unit; unit="$(cat "$HOME/.config/systemd/user/seerr-proxy.service")"
+    t_contains "$unit" "After=seerr.service"
+    [[ "$unit" != *"Wants="* && "$unit" != *"Requires="* && "$unit" != *"BindsTo="* ]] || _t_die "the proxy's unit pulls a unit in: $unit"
+}
+
+# A change to the proxy makes the route, which leaves the port free: the proxy takes it before the build
+test_update_to_the_proxy_starts_the_proxy_before_the_build() {
+    s_proxy; _t_running_ours
+    _action_update 1 0 1 > "$HOME/out" 2>&1; t_eq 0 "$?"
+    _called_in_order '^ombi route' '^systemctl --user restart seerr-proxy'
+    _called_in_order '^systemctl --user restart seerr-proxy' '^build'
+    t_eq 1 "$(_t_proxy_starts)"
+    t_eq "$(_env_conf_get PORT)" "$(grep -oP '^Environment=TARGET_PORT=\K[0-9]+' "$HOME/.config/systemd/user/seerr-proxy.service")"
+}
+
+# Seerr's port was taken while Seerr was stopped: the proxy is started for the port Seerr moves to,
+# and that port is kept after the build while it is still free
+test_update_tells_the_proxy_the_port_seerr_moves_to_once() {
+    _t_running_behind_todays_proxy; fake_listen 12345 -
+    _action_update 1 0 1 > "$HOME/out" 2>&1; t_eq 0 "$?"
+    local port; port="$(_env_conf_get PORT)"
+    [[ "$port" =~ ^[0-9]+$ && "$port" != 12345 ]] || _t_die "Seerr kept a port that is taken: [$port]"
+    t_eq "$port" "$(grep -oP '^Environment=TARGET_PORT=\K[0-9]+' "$HOME/.config/systemd/user/seerr-proxy.service")"
+    t_eq 1 "$(_t_proxy_starts)"; _called_in_order '^systemctl --user restart seerr-proxy' '^build'
+    t_eq 1 "$(grep -c "so Seerr moves to port" "$HOME/out")" "$(cat "$HOME/out")"
+}
+
+test_update_whose_build_fails_leaves_the_proxy_that_ran_running() {
+    _t_running_behind_todays_proxy
+    ( _seerr_build() { _fail "Failed to build Seerr"; }; _action_update 1 0 1 ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "The change was undone"
+    t_eq "active active" "$(systemctl --user is-active seerr) $(systemctl --user is-active seerr-proxy)"
+    t_eq 4300 "$(_t_pid_of_the_proxy)"; t_eq 0 "$(_t_proxy_starts)"; _t_the_proxy_was_not_stopped
+}
+
+# The same where the update had started the proxy again from new files: the old ones are put back,
+# and the proxy runs from them, without having been stopped
+test_update_whose_build_fails_starts_the_proxy_again_from_the_files_of_before() {
+    s_proxy; _t_running_ours proxy; fake_unit seerr-proxy.service active enabled 4300 0
+    local unit="$HOME/.config/systemd/user/seerr-proxy.service" before
+    before="$(cat "$unit")"
+    ( _seerr_build() { _fail "Failed to build Seerr"; }; _action_update 1 0 1 ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_eq "$before" "$(cat "$unit")"; t_nofile "$HOME/seerr/proxy.mjs"
+    t_eq "active active" "$(systemctl --user is-active seerr) $(systemctl --user is-active seerr-proxy)"
+    t_eq 2 "$(_t_proxy_starts)"; _t_the_proxy_was_not_stopped
+}
+
+# An update that was to put Seerr behind the proxy: the proxy it had started goes again with its files
+test_update_to_the_proxy_whose_build_fails_stops_the_proxy_it_had_started() {
+    s_proxy; _t_running_ours
+    ( _seerr_build() { _fail "Failed to build Seerr"; }; _action_update 1 0 1 ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_eq 1 "$(_t_proxy_starts)"
+    t_nofile "$HOME/.config/systemd/user/seerr-proxy.service"; t_nofile "$HOME/seerr/proxy.mjs"
+    t_eq "active inactive" "$(systemctl --user is-active seerr) $(systemctl --user is-active seerr-proxy)"
+}
+
+# A first install: from the moment Ombi has made way, its port is free. The proxy takes it before
+# the build, for the port that Seerr is then given.
+test_a_first_install_starts_the_proxy_as_soon_as_ombi_has_made_way() {
+    s_ombi_on; fx_none
+    _action_install 1 0 > "$HOME/out" 2>&1; t_eq 0 "$?"
+    _called_in_order '^sudo box disable ombi' '^systemctl --user restart seerr-proxy'
+    _called_in_order '^systemctl --user restart seerr-proxy' '^build'
+    t_eq 1 "$(_t_proxy_starts)"; _t_the_proxy_was_not_stopped
+    t_eq "$(_env_conf_get PORT)" "$(grep -oP '^Environment=TARGET_PORT=\K[0-9]+' "$HOME/.config/systemd/user/seerr-proxy.service")"
+    t_eq "active active" "$(systemctl --user is-active seerr) $(systemctl --user is-active seerr-proxy)"
+    t_nofile "$BUILD_FLAG"; t_nofile "$SEERR_PREVIOUS_DIR"
+}
+
+# Nothing is installed for that proxy to serve when the build fails, and Ombi could not be turned
+# on again while it held Ombi's port: it goes before the commands for Ombi are named
+test_a_first_install_whose_build_fails_takes_its_proxy_away_again() {
+    s_ombi_on; fx_none
+    ( trap _cleanup EXIT; _seerr_build() { _fail "Failed to build Seerr"; }; _action_install 1 0 ) > "$HOME/out" 2>&1
+    t_eq 1 "$?"; t_eq 1 "$(_t_proxy_starts)"
+    t_nofile "$HOME/.config/systemd/user/seerr-proxy.service"; t_nofile "$HOME/seerr/proxy.mjs"
+    t_eq "inactive" "$(systemctl --user is-active seerr-proxy)"
+    # The folder that was made for the proxy alone goes with it: nothing was built in it
+    t_nofile "$HOME/seerr"
+    _t_error_is_followed_by_the_ombi_commands "Failed to build Seerr"
+    # The same for a run that is interrupted there
+    fake_ombi_unit active enabled; fake_ombi 1
+    ( trap _cleanup EXIT; _seerr_build() { exit 143; }; _action_install 1 0 ) > "$HOME/out" 2>&1; t_eq 143 "$?"
+    t_nofile "$HOME/.config/systemd/user/seerr-proxy.service"; t_eq "inactive" "$(systemctl --user is-active seerr-proxy)"
+}
+
+# Killed outright, that run takes nothing away. The next run does, before it says how Ombi is
+# turned on again.
+test_a_first_install_that_was_killed_has_its_proxy_taken_away_by_the_next_run() {
+    s_ombi_on; fx_none
+    ( _seerr_build() { command kill -KILL "$BASHPID"; }; _action_install 1 0 ) > /dev/null 2>&1; t_eq 137 "$?"
+    t_file "$HOME/.config/systemd/user/seerr-proxy.service"; t_eq "active" "$(systemctl --user is-active seerr-proxy)"
+    _txn_prepare install 1 > "$HOME/out" 2>&1
+    t_nofile "$HOME/.config/systemd/user/seerr-proxy.service"; t_eq "inactive" "$(systemctl --user is-active seerr-proxy)"
+    t_contains "$(cat "$HOME/out")" "The subpath proxy that the unfinished install had started was stopped and removed"
+    t_contains "$(cat "$HOME/out")" "sudo box enable ombi"
+    # The folder that was made for the proxy alone goes too, and is not called a build
+    t_nofile "$HOME/seerr"; t_eq "" "$(grep 'was not finished' "$HOME/out" || true)"
+}
+# A build that had begun in that folder is left as every unfinished build is
+test_a_first_install_that_was_killed_in_its_build_keeps_what_was_built() {
+    s_ombi_on; fx_none
+    ( _seerr_build() { _build_make_way; echo half > "$SEERR_DIR/package.json"; command kill -KILL "$BASHPID"; }
+      _action_install 1 0 ) > /dev/null 2>&1; t_eq 137 "$?"
+    _txn_prepare install 1 > "$HOME/out" 2>&1
+    t_nofile "$HOME/.config/systemd/user/seerr-proxy.service"; t_eq "inactive" "$(systemctl --user is-active seerr-proxy)"
+    t_file "$HOME/seerr/package.json"; t_contains "$(cat "$HOME/out")" "that was not finished"
+}
+# A folder that holds anything else is never removed for holding little
+test_only_a_folder_made_for_the_proxy_alone_is_removed() {
+    mkdir -p "$SEERR_DIR"; : > "$BUILD_FLAG"; echo x > "$SEERR_DIR/proxy.mjs"; echo x > "$SEERR_DIR/env.conf"
+    _app_drop_if_only_the_proxy; t_eq 0 "$?"; t_file "$SEERR_DIR/env.conf"; t_file "$SEERR_DIR/proxy.mjs"
+    rm "$SEERR_DIR/env.conf"; rm "$BUILD_FLAG"
+    # Without the word that a build is not finished it is an app folder like any other
+    _app_drop_if_only_the_proxy; t_eq 0 "$?"; t_file "$SEERR_DIR/proxy.mjs"
+    : > "$BUILD_FLAG"
+    _app_drop_if_only_the_proxy; t_eq 0 "$?"; t_nofile "$SEERR_DIR"
+}
+
+# An install that is there keeps its proxy when a build of it was killed: only where nothing is
+# installed is the proxy of an unfinished build taken away
+test_an_unfinished_build_of_an_install_that_is_there_keeps_its_proxy() {
+    _t_running_behind_todays_proxy; : > "$BUILD_FLAG"
+    _recover_interrupted_install > "$HOME/out" 2>&1
+    t_file "$HOME/.config/systemd/user/seerr-proxy.service"; _t_the_proxy_was_not_stopped
+}
+
+
+# The first step of a build. An install is moved aside, and the proxy's script goes into the new
+# folder with it, where systemd finds it should the proxy stop during the build.
+test_a_build_takes_the_script_of_the_proxy_into_the_new_folder() {
+    fx_ours proxy; echo '// the proxy' > "$HOME/seerr/proxy.mjs"; REL_TAG=v9.9.9
+    _build_make_way > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_file "$SEERR_PREVIOUS_DIR/env.conf"; t_eq '// the proxy' "$(cat "$SEERR_DIR/proxy.mjs")"
+    t_contains "$(cat "$BUILD_FLAG")" "TAG=v9.9.9"
+    t_eq "$(printf '%s\n' "${BUILD_FLAG##*/}" proxy.mjs)" "$(cd "$SEERR_DIR" && find . -mindepth 1 -printf '%P\n' | sort)"
+}
+test_a_build_of_an_install_without_a_proxy_starts_with_an_empty_folder() {
+    fx_ours standalone; REL_TAG=v9.9.9
+    _build_make_way > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_eq "${BUILD_FLAG##*/}" "$(cd "$SEERR_DIR" && find . -mindepth 1 -printf '%P\n')"
+}
+# A folder that was made for the proxy alone, as before a first install, is not an install to keep:
+# the build is made in it
+test_a_build_is_made_in_a_folder_that_holds_only_the_script_of_the_proxy() {
+    mkdir -p "$SEERR_DIR"; : > "$BUILD_FLAG"; echo '// the proxy' > "$SEERR_DIR/proxy.mjs"; REL_TAG=v9.9.9
+    _build_make_way > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_nofile "$SEERR_PREVIOUS_DIR"; t_eq '// the proxy' "$(cat "$SEERR_DIR/proxy.mjs")"
+    t_contains "$(cat "$BUILD_FLAG")" "TAG=v9.9.9"
+    # Anything else in it makes it a folder to keep
+    echo x > "$SEERR_DIR/package.json"
+    _build_make_way > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_file "$SEERR_PREVIOUS_DIR/package.json"; t_nofile "$SEERR_DIR/package.json"
+}
+
+# The port that was chosen before the build is kept after it while it is free
+test_pick_port_keeps_the_port_chosen_before_the_build() {
+    fx_ours standalone; _detect
+    _action_pick_port 5054 15000 > "$HOME/out" 2>&1; t_eq 0 "$?"; t_eq 15000 "$ACTION_PORT"; t_eq "" "$(cat "$HOME/out")"
+    # Taken meanwhile: the port Seerr had is looked at again
+    fake_listen 15000 -
+    _action_pick_port 5054 15000 > "$HOME/out" 2>&1; t_eq 0 "$?"; t_eq 12345 "$ACTION_PORT"
+    # Never the proxy's own
+    _action_pick_port 5054 5054 > "$HOME/out" 2>&1; t_eq 0 "$?"; t_eq 12345 "$ACTION_PORT"
+}
+
+# --- The route for Ombi after Seerr has left the proxy ------------------------
+# An update that takes Seerr from behind the proxy to standalone removes the proxy. The host's route
+# for Ombi stays, and leads to a port on which nothing of this account listens any more.
+
+test_update_from_the_proxy_to_standalone_says_where_the_route_for_ombi_still_leads() {
+    s_actions; _t_running_ours proxy; fake_unit seerr-proxy.service active enabled 4300 0
+    fake_ombi_unit inactive disabled; fake_ombi 0
+    _action_update 0 0 1 > "$HOME/out" 2>&1; t_eq 0 "$?"
+    local out; out="$(cat "$HOME/out")"
+    t_nofile "$HOME/.config/systemd/user/seerr-proxy.service"; t_contains "$out" "Seerr is running"
+    t_contains "$out" "The host still sends $OMBI_BASE_PATH to port 5054, where nothing of yours listens now"
+    t_contains "$out" "sudo box enable ombi"; t_contains "$out" "sudo box start ombi"
+    # Seerr stays, so the uninstall is not the way to have Ombi removed
+    t_contains "$out" "sudo box remove ombi"; t_eq "" "$(grep 'Uninstall Seerr' <<< "$out" || true)"
+    t_boxes_stand_alone "$out"; t_not_called '^sudo '
+}
+test_update_says_nothing_of_the_route_where_it_does_not_lead_to_a_free_port() {
+    # Ombi was turned on again meanwhile, and holds its port
+    s_actions; _t_running_ours proxy; fake_unit seerr-proxy.service active enabled 4300 0
+    fake_ombi_unit active enabled; fake_ombi 1
+    _action_update 0 0 1 > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_eq "" "$(grep 'still sends' "$HOME/out" || true)" "Ombi runs"
+}
+test_update_that_stays_standalone_says_nothing_of_a_route_for_ombi() {
+    s_actions; _t_running_ours; printf 'OMBIPORT=5054\n' > "$HOME/.install/.ombi.lock"
+    fake_ombi_unit inactive disabled; fake_ombi 0
+    _action_update 0 0 1 > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_eq "" "$(grep 'still sends' "$HOME/out" || true)"
+}
+test_update_that_stays_behind_the_proxy_says_nothing_of_the_route() {
+    _t_running_behind_todays_proxy; fake_ombi_unit inactive disabled; fake_ombi 0
+    _action_update 1 0 1 > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_eq "" "$(grep 'still sends' "$HOME/out" || true)"
+}
+# An update to standalone that is undone has put the proxy back
+test_update_to_standalone_that_is_undone_says_nothing_of_the_route() {
+    s_actions; _t_running_ours proxy; fake_unit seerr-proxy.service active enabled 4300 0
+    fake_ombi_unit inactive disabled; fake_ombi 0
+    ( _seerr_build() { _fail "Failed to build Seerr"; }; _action_update 0 0 1 ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "The change was undone"; t_eq "" "$(grep 'still sends' "$HOME/out" || true)"
+    t_eq "active" "$(systemctl --user is-active seerr-proxy)"
 }
