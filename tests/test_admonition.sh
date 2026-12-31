@@ -200,7 +200,7 @@ s_two_boxes() {
 test_two_boxes_have_one_blank_row_between_them() {
     fx_none
     local out; out="$(a_shown s_two_boxes)"
-    t_eq "  ${G_DIAMOND}  Before"$'\n\n'"  ${G_TL}${G_HZ} ${G_WARN}  WARNING"$'\n'"  ${G_VT}  First"$'\n'"  ${G_BL}$(a_rule 70)"$'\n\n'"  ${G_TL}${G_HZ} ${G_INFO}  INFO"$'\n'"  ${G_VT}  Second"$'\n'"  ${G_BL}$(a_rule 70)"$'\n\n'"  ${G_CHECK}  After"$'\nEND' "$out"
+    t_eq "  ${G_DIAMOND}  Before"$'\n\n'"  ${G_TL}${G_HZ} ${G_WARN}  WARNING"$'\n'"  ${G_VT}  First"$'\n'"  ${G_BL}$(a_rule 70)"$'\n\n'"  ${G_TL}${G_HZ} ${G_INFO}  INFO"$'\n'"  ${G_VT}  Second"$'\n'"  ${G_BL}$(a_rule 70)"$'\n\n'"  ${G_DIAMOND}  After"$'\nEND' "$out"
 }
 
 s_box_between_gaps() {

@@ -644,9 +644,33 @@ _say() {
 	GAP_OPEN=0
 }
 
+# Every line of a step has one mark, the diamond, and its colour says what the line is. The mark
+# and its colours are set here and nowhere else: a new kind of line is one more row below.
+# $1 = step (a step that begins) | ok (a step that went well)   REPLY = the colour of its mark
+_step_colour() {
+	case "$1" in
+		ok) REPLY="$C_GREEN" ;;
+		*) REPLY="$C_ACCENT" ;;
+	esac
+}
+
+# One line of a step: the mark, and the text in the colour of every text  $1 = step | ok  $2 = text
+_step_line() {
+	_step_colour "$1"
+	_say "$REPLY" "$G_DIAMOND" "$C_TEXT" "$2"
+}
+
+# A heading of a step: the mark and the heading in one colour, and what follows printed as it is
+# $1 = step | ok  $2 = the heading  $3 = what follows it (optional)
+_step_head() {
+	_step_colour "$1"
+	printf '  %b%s  %s%b%s\n' "$REPLY" "$G_DIAMOND" "$2" "$C_RESET" "${3:-}"
+	GAP_OPEN=0
+}
+
 # A step that begins, a step that went well, and a detail of either
-_step() { _say "$C_ACCENT" "$G_DIAMOND" "$C_TEXT" "$1"; }
-_ok() { _say "$C_GREEN" "$G_CHECK" "$C_TEXT" "$1"; }
+_step() { _step_line step "$1"; }
+_ok() { _step_line ok "$1"; }
 _info() {
 	_style_text "$1" "$C_MUTED" 5
 	printf '     %b%s%b\n' "$C_MUTED" "$REPLY" "$C_RESET"
@@ -6362,8 +6386,7 @@ _print_ready() {
 		address="http://${host:-$(hostname -f)}:$(_env_conf_get PORT)"
 	fi
 	_gap
-	printf '  %b%s  Ready:%b %b%s%b\n' "$C_GREEN" "$G_CHECK" "$C_RESET" "$C_URL" "$address" "$C_RESET"
-	GAP_OPEN=0
+	_step_head ok "Ready:" " ${C_URL}${address}${C_RESET}"
 	_gap
 }
 
@@ -7324,8 +7347,7 @@ _action_ask_proxy_port() {
 	local route detected
 	ACTION_PROXY_PORT=""
 	_gap
-	printf '  %b%s  Subpath Reverse Proxy Setup%b\n' "$C_ACCENT" "$G_DIAMOND" "$C_RESET"
-	GAP_OPEN=0
+	_step_head step "Subpath Reverse Proxy Setup"
 	_info "Subpath: ${OMBI_BASE_PATH}"
 	route="$(_ombi_route_port)"
 	if [[ -n $route ]]; then

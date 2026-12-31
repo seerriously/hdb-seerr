@@ -1201,8 +1201,8 @@ test_an_action_is_shown_on_the_alternate_screen() {
         s_run_actions < <(printf '\n'); t_eq 0 "$?" "$action"
         t_eq "1 1" "$(s_count "$S_ALT_ON") $(s_count "$S_ALT_OFF")" "$action"
         t_eq "x" "$(s_own_screen; printf x)" "$action: what was printed on the terminal's own screen"
-        t_contains "$(cat "$HOME/out")" $'\033[2J\033[H\033[K\n'"  ${C_GREEN}${G_CHECK}"
-        t_eq $'\n'"  ${G_CHECK}  Done"$'\n\n'"  Press Enter to return to the menu" \
+        t_contains "$(cat "$HOME/out")" $'\033[2J\033[H\033[K\n'"  ${C_GREEN}${G_DIAMOND}"
+        t_eq $'\n'"  ${G_DIAMOND}  Done"$'\n\n'"  Press Enter to return to the menu" \
             "$(sed -e 's/\x1b\[[?0-9;]*[A-Za-z]//g' "$HOME/out")" "$action"
         # The cursor is shown while an action runs: its questions are answered there
         t_called '^tput cnorm'
@@ -1247,7 +1247,7 @@ test_what_a_failed_action_said_is_left_in_the_terminal() {
     s_run_recorded < <(printf '\n'); t_eq 1 "$?"
     t_eq "1 1" "$(s_count "$S_ALT_ON") $(s_count "$S_ALT_OFF")" "the process of the action does not switch screens"
     local own; own="$(s_own_screen | t_shown)"
-    t_contains "$own" $'\n'"  ${G_CHECK}  Step one"$'\n'; t_contains "$own" "ERROR"; t_contains "$own" "It broke"
+    t_contains "$own" $'\n'"  ${G_DIAMOND}  Step one"$'\n'; t_contains "$own" "ERROR"; t_contains "$own" "It broke"
     t_boxes_stand_alone "$own"
     t_eq 2 "$(grep -c 'Step one' "$HOME/out")" "shown as it happened, and left in the terminal"
     t_eq "" "$(find "$HOME/.logs" -name 'seerr-screen.*')" "the record is removed"

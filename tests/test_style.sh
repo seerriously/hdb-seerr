@@ -46,7 +46,7 @@ test_words_that_only_look_like_a_file_keep_the_colour_of_the_text() {
 test_every_kind_of_message_colours_its_addresses_and_files() {
     fx_none; s_rich 200
     t_eq "  ${C_ACCENT}${G_DIAMOND}${C_RESET}  ${C_TEXT}Writing ${C_PATH}env.conf${C_RESET}${C_TEXT}${C_RESET}" "$(_step "Writing env.conf")"
-    t_eq "  ${C_GREEN}${G_CHECK}${C_RESET}  ${C_TEXT}Wrote ${C_PATH}env.conf${C_RESET}${C_TEXT}${C_RESET}" "$(_ok "Wrote env.conf")"
+    t_eq "  ${C_GREEN}${G_DIAMOND}${C_RESET}  ${C_TEXT}Wrote ${C_PATH}env.conf${C_RESET}${C_TEXT}${C_RESET}" "$(_ok "Wrote env.conf")"
     t_eq "     ${C_MUTED}See ${C_URL}https://host.test/x${C_RESET}${C_MUTED}${C_RESET}" "$(_info "See https://host.test/x")"
     t_contains "$(_warn "Could not write /x/y")" "  ${C_AMBER}${G_VT}${C_RESET}  ${C_TEXT}Could not write ${C_PATH}/x/y${C_RESET}${C_TEXT}${C_RESET}"
     t_contains "$(_note "Kept in /x/y")" "  ${C_BLUE}${G_VT}${C_RESET}  ${C_TEXT}Kept in ${C_PATH}/x/y${C_RESET}${C_TEXT}${C_RESET}"
@@ -63,7 +63,36 @@ test_a_long_line_is_folded_and_goes_on_under_where_the_text_starts() {
     t_eq "     ${C_MUTED}one two three four five six seven"$'\n'"     eight${C_RESET}" "$out"
     # A word longer than the line is not cut
     out="$(_ok "see /a/very/long/folder/name/that/does/not/fit/on/a/line now")"
-    t_eq "  ${C_GREEN}${G_CHECK}${C_RESET}  ${C_TEXT}see"$'\n'"     ${C_PATH}/a/very/long/folder/name/that/does/not/fit/on/a/line${C_RESET}${C_TEXT}"$'\n'"     now${C_RESET}" "$out"
+    t_eq "  ${C_GREEN}${G_DIAMOND}${C_RESET}  ${C_TEXT}see"$'\n'"     ${C_PATH}/a/very/long/folder/name/that/does/not/fit/on/a/line${C_RESET}${C_TEXT}"$'\n'"     now${C_RESET}" "$out"
+}
+
+# One mark for every line of a step, and its colour says what the line is
+test_the_mark_of_a_step_is_one_diamond_whose_colour_says_what_the_line_is() {
+    fx_none; s_rich 200
+    t_eq "  ${C_ACCENT}${G_DIAMOND}${C_RESET}  ${C_TEXT}Building${C_RESET}" "$(_step_line step "Building")"
+    t_eq "  ${C_GREEN}${G_DIAMOND}${C_RESET}  ${C_TEXT}Built${C_RESET}" "$(_step_line ok "Built")"
+    t_eq "$(_step_line step "Building")" "$(_step "Building")" "_step is the short form of a step that begins"
+    t_eq "$(_step_line ok "Built")" "$(_ok "Built")" "_ok is the short form of a step that went well"
+    [[ "$(_ok "Built")" != *"$G_CHECK"* ]] || _t_die "a step that went well is still marked with a tick"
+    # A heading is in the colour of its mark, and what follows it is printed as it is
+    t_eq "  ${C_ACCENT}${G_DIAMOND}  Proxy Setup${C_RESET}" "$(_step_head step "Proxy Setup")"
+    t_eq "  ${C_GREEN}${G_DIAMOND}  Ready:${C_RESET} there" "$(_step_head ok "Ready:" " there")"
+}
+
+test_a_heading_of_a_step_closes_the_gap_above_the_next_row() {
+    fx_none; s_rich 200
+    GAP_OPEN=1; _step_head step "Proxy Setup" > /dev/null
+    t_eq 0 "$GAP_OPEN"
+}
+
+# The mark is drawn in one place: _step_line and _step_head, and nothing else in the script
+test_no_line_draws_the_mark_of_a_step_by_itself() {
+    local src="$T_ROOT/seerr.sh"
+    t_eq 1 "$(grep -c '_say .*G_DIAMOND' "$src" || true)" "only _step_line passes the diamond to _say"
+    t_eq 1 "$(grep -c 'printf .*G_DIAMOND' "$src" || true)" "only _step_head prints the diamond itself"
+    # The tick is left to the row of a check that passed in Status / Help
+    t_eq 1 "$(grep -v '^readonly G_CHECK=' "$src" | grep -c 'G_CHECK' || true)" "the tick marks nothing but a check"
+    t_contains "$(declare -f _print_ready)" '_step_head ok "Ready:"'
 }
 
 # In a box the text is in the same column, and what is folded of it stays behind the border
