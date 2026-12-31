@@ -3,6 +3,13 @@
 # based on the overseerr install script
 set -uo pipefail
 
+# As root everything would be made for root, and in the user's home folder as root's files where sudo
+# keeps HOME. Asked before anything is made.
+if [[ "$(id -u)" == "0" ]]; then
+	printf '%s\n' "seerr.sh must not be run as root or with sudo: it installs Seerr for the user who runs it. Run it as that user: ./seerr.sh" >&2
+	exit 1
+fi
+
 readonly SEERR_DIR="$HOME/seerr"
 readonly SEERR_PREVIOUS_DIR="$HOME/seerr.previous"
 readonly CONFIG_DIR="$HOME/.config/seerr"
@@ -2224,13 +2231,21 @@ _load_nvm() {
 	# nvm is not written for "set -u", and this script moves to each new release of it: an nvm.sh
 	# that reads an unset variable while it is loaded would end the script here, on every run. It
 	# has to be loaded into this shell, so "set -u" is switched off for the load and on again
-	# whatever the load came to.
+	# whatever the load came to. What it says as it is loaded goes to the log.
 	local loaded=0
 	set +u
 	# shellcheck disable=SC1091
-	\. "$NVM_DIR/nvm.sh" || loaded=$?
+	\. "$NVM_DIR/nvm.sh" >> "$log" 2>&1 || loaded=$?
 	set -u
 	return "$loaded"
+}
+
+# True when the nvm.sh that is there is a whole one and gave this shell its nvm. A download that was
+# cut off leaves a part of the file, which is not empty either. What loading it returned says
+# nothing of that: nvm.sh also returns an error where its default Node version is not installed.
+# Needs _load_nvm.
+_nvm_works() {
+	[[ -s "$NVM_DIR/nvm.sh" ]] && bash -n "$NVM_DIR/nvm.sh" 2>> "$log" && declare -F nvm > /dev/null
 }
 
 # Print the version the loaded nvm says it is, without a "v". Nothing when it does not say.
@@ -2364,9 +2379,11 @@ _nvm_ensure() {
 	else
 		_step "Installing nvm ${latest}..."
 	fi
-	nvm_script="$(mktemp)"
 	# Neither step may hold the run up for ever
-	if ! curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 60 \
+	if ! nvm_script="$(mktemp)"; then
+		failed="No temporary file could be made for the nvm installer"
+		printf '%s.\n' "$failed" >> "$log"
+	elif ! curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 60 \
 		"https://raw.githubusercontent.com/${SEERR_NVM_REPO}/${tag}/install.sh" \
 		-o "$nvm_script" >> "$log" 2>&1; then
 		failed="Failed to download nvm installer"
@@ -2383,11 +2400,12 @@ _nvm_ensure() {
 			*) failed="nvm failed to install" ;;
 		esac
 	fi
-	rm -f "$nvm_script"
+	[[ -z $nvm_script ]] || rm -f "$nvm_script"
 	# Also after an update: until it is loaded again, nvm is still the old one in this shell
 	_load_nvm
 	if [[ $present -eq 0 ]]; then
 		[[ -z $failed && -s "${NVM_DIR}/nvm.sh" ]] || _fail "${failed:-nvm failed to install}"
+		_nvm_works || _fail "The nvm installer left an nvm that does not load; see ${log}. Remove ${NVM_DIR}, then run this again."
 		# Only a version that nvm itself says is named as its version
 		now="$(_nvm_version)"
 		if [[ -n $now ]]; then
@@ -2399,7 +2417,7 @@ _nvm_ensure() {
 		return 0
 	fi
 
-	[[ -s "${NVM_DIR}/nvm.sh" ]] || _fail "The update of nvm to ${latest} failed and left no nvm behind; see ${log}."
+	_nvm_works || _fail "The update of nvm to ${latest} failed and left no nvm that works; see ${log}."
 	now="$(_nvm_version)"
 	# Noted where nvm now says another version than before: one that says the same was kept
 	[[ -z $now || $now == "$have" ]] || _build_tool_added "nvm ${now} (updated${have:+ from ${have}})"
@@ -2916,7 +2934,7 @@ _recover_seerr_used_since() {
 	port="$(_env_conf_get PORT)"
 	host="$(_env_conf_get HOST)"
 	[[ $port =~ ^[0-9]+$ ]] || return 1
-	_chk_fetch --noproxy '*' --max-time 5 "http://${host:-127.0.0.1}:${port}/api/v1/status"
+	_chk_fetch --noproxy '*' --max-time 5 "$(_app_url http "${host:-127.0.0.1}" "$port" /api/v1/status)"
 	[[ $HTTP_CODE == "200" ]] && _is_status_reply "$HTTP_BODY"
 }
 
@@ -3221,6 +3239,11 @@ _txn_drop_work_files() {
 	for file in "$CONFIG_DIR/$WORK_PREFIX"*; do
 		[[ -f $file && ! -L $file ]] || continue
 		rm -f "$file" || _warn "Could not remove $file, which can hold API keys"
+	done
+	# The copy of a backup's database (_sqlite_copy), the one folder that has such a name
+	for file in "$CONFIG_DIR/${WORK_PREFIX}db."*; do
+		[[ -d $file && ! -L $file ]] || continue
+		rm -rf "$file" || _warn "Could not remove $file, which holds a copy of Seerr's database"
 	done
 }
 
@@ -5024,7 +5047,9 @@ const forward = (req, res) => {
         delete outHeaders['content-encoding'];
         delete outHeaders['etag'];
         delete outHeaders['last-modified'];
-        outHeaders['content-length'] = String(buf.length);
+        // An answer to HEAD has no body, so the size a GET would have after the changes is not known
+        if (req.method === 'HEAD') delete outHeaders['content-length'];
+        else outHeaders['content-length'] = String(buf.length);
         // Cache content-hashed /_next/static/ chunks to avoid tripping host Nginx burst rate limits
         if (url.startsWith('/_next/static/')) {
           outHeaders['cache-control'] = 'public, max-age=86400';
@@ -5343,7 +5368,7 @@ _wait_for_seerr() {
 	while ((waited < max)); do
 		# Any HTTP answer counts, whatever its status: it proves Seerr is listening
 		rc=0
-		curl -s -o /dev/null --noproxy '*' --max-time 3 "http://${host}:${port}/api/v1/status" 2> /dev/null \
+		curl -s -o /dev/null --noproxy '*' --max-time 3 "$(_app_url http "$host" "$port" /api/v1/status)" 2> /dev/null \
 			|| rc=$?
 		[[ $rc -ne 0 ]] || return 0
 		# A port that accepts the connection and says nothing takes curl's own 3 seconds
@@ -6521,7 +6546,7 @@ _settings_valid() {
 
 # Print the address Seerr itself listens on
 _seerr_url() {
-	printf 'http://%s:%s\n' "${DET_HOST:-127.0.0.1}" "$DET_PORT"
+	printf '%s\n' "$(_app_url http "${DET_HOST:-127.0.0.1}" "$DET_PORT" "")"
 }
 
 # True when the data folder is one that every action of this script refuses: it cannot be read, is
@@ -6555,6 +6580,11 @@ _chk_app() {
 	local detail="${DET_VERSION:-unknown}"
 	if [[ ! -e "$SEERR_DIR/dist" ]]; then
 		_chk_add app seerr problem 1 "not built" "There is no Seerr build to run." 'run "Install Seerr"'
+		return
+	fi
+	# A build that was cut off can have made its "dist" already
+	if _app_unfinished; then
+		_chk_add app seerr problem 1 "a build that was not finished" "Parts of the app can be missing." "$(_chk_fix_update)"
 		return
 	fi
 	if [[ -n $LATEST_RELEASE_TAG && $DET_VERSION == "$LATEST_RELEASE_TAG" ]]; then
@@ -7803,7 +7833,7 @@ _print_ready() {
 		address="https://$(hostname -f)${OMBI_BASE_PATH}"
 	else
 		host="$(_env_conf_get HOST)"
-		address="http://${host:-$(hostname -f)}:$(_env_conf_get PORT)"
+		address="$(_app_url http "${host:-$(hostname -f)}" "$(_env_conf_get PORT)" "")"
 		case "$host" in
 			127.* | localhost | ::1 | "[::1]") ;;
 			*) plain=1 ;;
@@ -10178,11 +10208,14 @@ _sqlite_copy_drop() {
 # Copy a database and its -wal into a new folder that only this user can open, each compared with
 # what it was copied from, and set DB_COPY_DIR to that folder: the copy is db.sqlite3 in it. For a
 # database of a backup that has a -wal, which cannot be read where it lies without writing beside
-# it. The -shm is not copied: sqlite3 makes its own from the -wal. Status 1, with nothing left
-# behind, when no copy could be made.  $1 = path of the database
+# it. It lies in the user's own data folder, not in the /tmp of the whole host, and a copy that a
+# killed run left there is removed by _txn_drop_work_files. The -shm is not copied: sqlite3 makes
+# its own from the -wal. Status 1, with nothing left behind, when no copy could be made.
+# $1 = path of the database
 _sqlite_copy() {
 	local db="$1"
-	DB_COPY_DIR="$(mktemp -d "${TMPDIR:-/tmp}/seerr.XXXXXX" 2> /dev/null)" || DB_COPY_DIR=""
+	mkdir -p "$CONFIG_DIR" 2> /dev/null || return 1
+	DB_COPY_DIR="$(mktemp -d "$CONFIG_DIR/${WORK_PREFIX}db.XXXXXX" 2> /dev/null)" || DB_COPY_DIR=""
 	[[ -n $DB_COPY_DIR ]] || return 1
 	if cp "$db" "$DB_COPY_DIR/db.sqlite3" 2> /dev/null && cmp -s "$db" "$DB_COPY_DIR/db.sqlite3" \
 		&& cp "$db-wal" "$DB_COPY_DIR/db.sqlite3-wal" 2> /dev/null && cmp -s "$db-wal" "$DB_COPY_DIR/db.sqlite3-wal"; then
@@ -10245,7 +10278,7 @@ _seerr_db_users() {
 			target="$db"
 			if [[ $of == "backup" ]]; then
 				if ! _sqlite_copy "$db"; then
-					SEERR_DB_WHY="no copy of $db and its -wal could be made in ${TMPDIR:-/tmp} to read them from"
+					SEERR_DB_WHY="no copy of $db and its -wal could be made in $CONFIG_DIR to read them from"
 					SEERR_DB_HELP="Run this again once there is room for them there."
 					return 0
 				fi

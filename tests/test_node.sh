@@ -253,6 +253,49 @@ test_load_nvm_switches_set_u_on_again_when_nvm_does_not_load() {
     [[ $- == *u* ]] || _t_die "set -u was left off"
 }
 
+# What nvm says while it is loaded goes to the log, and not between the lines of an action
+test_load_nvm_sends_what_nvm_says_to_the_log() {
+    s_nvm
+    printf '%s\n' 'echo "nvm says this"' 'echo "and this" >&2' > "$HOME/.nvm/nvm.sh"
+    _load_nvm > "$HOME/said" 2>&1; t_eq 0 "$?"
+    t_eq "" "$(cat "$HOME/said")"
+    # shellcheck disable=SC2154 # set by seerr.sh
+    t_contains "$(cat "$log")" "nvm says this"; t_contains "$(cat "$log")" "and this"
+}
+
+# An installer that was cut off can leave a part of nvm.sh: that is no nvm, whatever its size
+test_deps_stops_when_the_installer_leaves_a_part_of_nvm() {
+    fx_ours standalone; s_nvm; s_nvm_latest v0.42.0
+    REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
+    # shellcheck disable=SC2016 # the installer's own text
+    s_nvm_installer v0.42.0 200 'mkdir -p "$NVM_DIR"; printf "nvm_cut() {\n  echo half\n" > "$NVM_DIR/nvm.sh"'
+    rm -rf "$HOME/.nvm"
+    local out; out="$( (_deps) 2>&1 )"; t_eq 1 "$?" "a new nvm"
+    t_contains "$out" "left an nvm that does not load"
+    t_not_called '^nvm (install|use|which|ls-remote)'
+    # The same where there was an nvm before
+    s_nvm 0.40.3
+    out="$( (_deps) 2>&1 )"; t_eq 1 "$?" "an update"
+    t_contains "$out" "left no nvm that works"
+    t_not_called '^nvm (install|use|which|ls-remote)'
+}
+
+# Without room for the installer there is no installer to run, and that is said
+test_deps_says_when_no_temporary_file_can_be_made_for_the_installer() {
+    fx_ours standalone; s_nvm 0.40.3; s_nvm_latest v0.42.0
+    REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
+    # shellcheck disable=SC2329 # called by seerr.sh
+    mktemp() { [[ $# -gt 0 ]] || return 1; command mktemp "$@"; }
+    local out; out="$(_deps)"; t_eq 0 "$?"
+    t_contains "$out" "nvm 0.40.3 is kept as it is"
+    t_contains "$(cat "$log")" "No temporary file could be made for the nvm installer"
+    t_not_called 'install\.sh'
+    rm -rf "$HOME/.nvm"
+    out="$( (_deps) 2>&1 )"; t_eq 1 "$?"
+    t_contains "$out" "No temporary file could be made for the nvm installer"
+    t_not_called 'install\.sh'
+}
+
 test_deps_goes_on_with_an_nvm_that_reads_an_unset_variable_while_loading() {
     fx_ours standalone; s_nvm 0.42.0; s_nvm_latest v0.42.0
     # shellcheck disable=SC2016 # the text of the nvm.sh that is written
@@ -794,7 +837,7 @@ test_deps_stops_when_the_update_of_nvm_leaves_no_nvm_behind() {
         s_nvm_installer v0.42.0 200 'rm -rf "$NVM_DIR"; exit '"$status"
         out="$( (_deps) 2>&1 )"; t_eq 1 "$?" "installer status $status"
         # shellcheck disable=SC2154 # set by seerr.sh
-        t_contains "$out" "The update of nvm to 0.42.0 failed and left no nvm behind; see $log."
+        t_contains "$out" "The update of nvm to 0.42.0 failed and left no nvm that works; see $log."
         t_nofile "$HOME/.nvm/nvm.sh"
     done
     t_not_called '^nvm (install|use|which|ls-remote)'

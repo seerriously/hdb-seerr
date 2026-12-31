@@ -66,6 +66,19 @@ test_seerr_url() {
     # shellcheck disable=SC2034 # read by the checks
     DET_HOST=""
     t_eq "http://127.0.0.1:12345" "$(_seerr_url)"
+    # An IPv6 address is no address of a page without brackets
+    DET_HOST="::1"; t_eq "http://[::1]:12345" "$(_seerr_url)"
+    # shellcheck disable=SC2034 # read by the checks
+    DET_HOST="[::1]"; t_eq "http://[::1]:12345" "$(_seerr_url)"
+}
+
+# The wait for Seerr and the address the user is given name an IPv6 address in the same way
+test_an_ipv6_host_is_asked_and_shown_in_brackets() {
+    fx_ours standalone
+    sed -i 's/^HOST=.*/HOST=::1/' "$HOME/seerr/env.conf"
+    fake_http "[::1]:12345/api/v1/status" 200 '{"version":"3.5.2"}'
+    _wait_for_seerr 3 3; t_eq 0 "$?"
+    t_contains "$(_print_ready 0 2>&1)" "http://[::1]:12345"
 }
 
 test_chk_app() {
@@ -76,6 +89,13 @@ test_chk_app() {
     LATEST_RELEASE_TAG=v3.6.0; _t_check app pass; t_eq "v3.5.2 (latest is v3.6.0)" "${CHK_DETAIL[0]}"
     # shellcheck disable=SC2034 # read by the checks
     LATEST_RELEASE_TAG="" DET_VERSION=""; _t_check app pass; t_eq "unknown" "${CHK_DETAIL[0]}"
+    # A build that was cut off can have made its "dist" already
+    : > "$HOME/seerr/.seerr-build-unfinished"
+    _t_check app problem
+    t_contains "${CHK_DETAIL[0]}" "not finished"
+    t_contains "${CHK_FIX[0]}" 'run "Reinstall / Update"'
+    t_eq 1 "${CHK_CRITICAL[0]}"
+    rm "$HOME/seerr/.seerr-build-unfinished"
     rm -r "$HOME/seerr/dist"
     _t_check app problem
     t_eq 'run "Install Seerr"' "${CHK_FIX[0]}"

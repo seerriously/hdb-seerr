@@ -1365,6 +1365,26 @@ test_proxy_stays_up_through_a_request_that_announces_a_trailer() {
     t_contains "$(s_get /plain)" "body: upstream saw /plain"
 }
 
+# An answer to HEAD has no body, so the size of what the proxy would send for GET is not known: it
+# says none, and not 0
+test_proxy_names_no_size_in_an_answer_to_head() {
+    s_proxy_written || { echo "$S_NO_NODE"; return 0; }
+    s_proxy_up
+    local out
+    out="$("$S_NODE" -e '
+        const [port, path] = process.argv.slice(1);
+        const req = require("node:http").request({ method: "HEAD", hostname: "127.0.0.1", port, path, agent: false }, (res) => {
+          console.log(res.statusCode, JSON.stringify(res.headers));
+          process.exit(0);
+        });
+        req.setTimeout(10000, () => process.exit(3));
+        req.end();
+    ' "$S_PORT" "$S_BASE/plain")"; t_eq 0 "$?"
+    t_contains "$out" "200 "
+    [[ "$out" != *content-length* ]] || _t_die "a size was named: $out"
+    t_contains "$(s_get /plain)" "content-length: 19"
+}
+
 # The client's connection: closed where the client asked for that, kept where it did not, whatever
 # Seerr says of the connection between the proxy and itself
 test_proxy_closes_or_keeps_the_clients_connection_as_the_client_asked() {

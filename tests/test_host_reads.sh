@@ -458,8 +458,8 @@ test_users_of_a_real_database_in_a_backup_are_read_from_a_copy() {
     _seerr_db_users "$db" backup
     t_eq "some" "$SEERR_DB_USERS" "$SEERR_DB_WHY"
     t_eq "$before" "$(s_folder "$dir")" "the folder of the backup's database"
-    t_eq "" "$DB_COPY_DIR"; t_eq "" "$(find "$TMPDIR" -mindepth 1 -maxdepth 1 -name 'seerr.*')" "copies left behind"
-    t_called "^sqlite3 .* $TMPDIR/seerr\.[A-Za-z0-9]+/db\.sqlite3 "
+    t_eq "" "$DB_COPY_DIR"; t_eq "" "$(find "$HOME/.config/seerr" -mindepth 1 -maxdepth 1 -name '.seerr-work.*')" "copies left behind"
+    t_called "^sqlite3 .* $HOME/\.config/seerr/\.seerr-work\.db\.[A-Za-z0-9]+/db\.sqlite3 "
     # Without a -wal it is read where it lies, as a file that nobody changes
     rm "$db-wal"; before="$(s_folder "$dir")"
     _seerr_db_users "$db" backup

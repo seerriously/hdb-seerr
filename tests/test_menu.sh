@@ -1401,10 +1401,11 @@ test_a_program_that_lives_on_with_the_output_open_does_not_hold_the_run_up() {
     fx_none
     S_MENU=(restore)
     _action_restore() { command sleep 7.31 & _ok "Done"; }
-    local began=$SECONDS
+    # The clock of these tests stands still, so the real one is read
+    local began=$EPOCHSECONDS
     s_run_recorded < <(printf '\n'); t_eq 0 "$?"
     command pkill -f 'sleep 7.31' || true
-    ((SECONDS - began < 6)) || _t_die "the run waited $((SECONDS - began)) s for the program to end"
+    ((EPOCHSECONDS - began < 6)) || _t_die "the run waited $((EPOCHSECONDS - began)) s for the program to end"
     t_eq "menu [],menu []" "$(paste -sd, "$HOME/ran")"
 }
 

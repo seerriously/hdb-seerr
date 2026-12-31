@@ -21,6 +21,16 @@ test_running_without_a_terminal_is_refused() {
     t_eq 1 "$rc"
     t_contains "$out" "needs a terminal"
 }
+# As root the services, the folders and what is built would be root's, and not the user's
+test_running_as_root_is_refused_before_anything_is_made() {
+    local out rc bin="$HOME/root-bin"
+    mkdir -p "$bin" "$HOME/root-home"
+    printf '#!/bin/sh\necho 0\n' > "$bin/id"; chmod +x "$bin/id"
+    out="$(PATH="$bin:$PATH" HOME="$HOME/root-home" bash "$T_ROOT/seerr.sh" < /dev/null 2>&1)"; rc=$?
+    t_eq 1 "$rc"
+    t_contains "$out" "must not be run as root"
+    t_eq "" "$(find "$HOME/root-home" -mindepth 1)" "made in root's home"
+}
 test_preflight_names_a_command_that_is_missing() {
     ( _preflight ) > /dev/null 2>&1; t_eq 0 "$?"
     local missing out
@@ -83,15 +93,24 @@ INNER
     out="$(bash "$mini/tests/run.sh" test_runs 2>&1)"
     t_eq $'ok test_x.sh::test_runs\n1 passed, 0 failed' "$out"
 }
-# Every temporary file of a test lies in its sandbox and goes with it: what mktemp makes, and what
-# seerr.sh makes outside the folders of an install, as the copy of a backup's database
+# Every temporary file of a test lies in its sandbox and goes with it
 test_temporary_files_of_a_test_lie_in_its_sandbox() {
     t_eq "$HOME/.fake/tmp" "$TMPDIR"; [[ -d "$TMPDIR" ]] || _t_die "there is no folder $TMPDIR"
     local made; made="$(mktemp)"; t_eq "$TMPDIR" "${made%/*}"
+}
+# The copy of a backup's database is made where the user's own data lies, not in the /tmp of the whole
+# host, and one that a killed run left is removed by the next run as its other work files are
+test_the_copy_of_a_database_lies_in_the_users_folder_and_is_cleared_after_a_killed_run() {
     mkdir -p "$HOME/b"; echo DB > "$HOME/b/db.sqlite3"; echo WAL > "$HOME/b/db.sqlite3-wal"
     _sqlite_copy "$HOME/b/db.sqlite3"; t_eq 0 "$?"
-    t_eq "$TMPDIR" "${DB_COPY_DIR%/*}" "where the copy of a database was made"
-    _sqlite_copy_drop
+    t_eq "$HOME/.config/seerr" "${DB_COPY_DIR%/*}" "where the copy of a database was made"
+    t_eq "700" "$(stat -c %a "$DB_COPY_DIR")"
+    t_file "$DB_COPY_DIR/db.sqlite3-wal"
+    # A folder of the user's own, whatever it is called, stays
+    mkdir -p "$HOME/.config/seerr/.seerr-work.mine"
+    _txn_drop_work_files
+    t_nofile "$DB_COPY_DIR"
+    [[ -d "$HOME/.config/seerr/.seerr-work.mine" ]] || _t_die "removed a folder this script does not make"
 }
 # A run of the tests leaves nothing where temporary files go: its sandboxes lie in one folder of its
 # own, which goes with the run, and what a test makes and does not remove goes with its sandbox

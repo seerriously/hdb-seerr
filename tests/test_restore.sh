@@ -1024,7 +1024,7 @@ test_restore_reads_the_database_of_a_backup_together_with_its_wal_from_a_copy() 
     t_eq "1" "$(grep -c '^sqlite3 ' "$HOME/.fake/calls")" "calls of sqlite3"
     call="$(grep '^sqlite3 ' "$HOME/.fake/calls")"
     t_contains "$call" "sqlite3 -batch -init /dev/null -noheader -list -readonly /"
-    [[ "$call" != *"$BACKUP_ROOT"* && "$call" != *"$HOME/.config/seerr/"* && "$call" != *immutable* ]] \
+    [[ "$call" != *"$BACKUP_ROOT"* && "$call" != *"$HOME/.config/seerr/db/"* && "$call" == *"/.seerr-work.db."* && "$call" != *immutable* ]] \
         || _t_die "the database was not read from a copy: $call"
     # The copy held the database and its -wal and nothing else, and is gone
     t_eq "OLD OLDWAL db.sqlite3 db.sqlite3-wal " "$(cat "$HOME/copy-as-read")"
@@ -1054,7 +1054,7 @@ test_restore_of_a_backup_is_refused_when_no_copy_of_its_database_can_be_made() {
     }
     ( _action_restore "$T_BACKUP" config-home ) < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 1 "$?"
     _t_backup_refused_before_anything_changed "$settings" "$before" \
-        "no copy of $T_BACKUP/config-home/db/db.sqlite3 and its -wal could be made in ${TMPDIR:-/tmp} to read them from"
+        "no copy of $T_BACKUP/config-home/db/db.sqlite3 and its -wal could be made in $HOME/.config/seerr to read them from"
     t_not_called '^sqlite3 '
 }
 
