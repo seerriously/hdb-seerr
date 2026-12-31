@@ -39,7 +39,7 @@ Run the same command again to get the newest version of the script.
 - 🔐 **The administrator account is yours.** The script makes the first sign-in with your Plex, Jellyfin or Emby.
 - 🔗 **Linked apps.** Radarr, Sonarr and Tautulli are found and added.
 - 🩺 **Built-in checks** that say what is wrong and how to fix it.
-- 🏠 **No root.** Everything stays in your home folder. Only the host's own `sudo box` is used, for Ombi and to see which media servers run.
+- 🏠 **No root.** Everything stays in your home folder.
 
 ### Requirements
 
