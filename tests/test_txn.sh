@@ -529,12 +529,33 @@ test_commit_keeps_a_change_after_which_the_setup_cannot_be_read() {
 }
 # Seerr says itself that it is no longer set up: the change lost the settings
 test_commit_rolls_back_an_install_that_is_no_longer_set_up() {
-    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering; fake_seerr_listens
     t_begin auto-config 0 settings 0; TXN_BASELINE+=$'\nanswers=pass\ninitialized=pass'
     fake_http /api/v1/settings/public 200 '{"initialized":false}'
     ( _txn_commit ) > "$HOME/out" 2>&1; t_eq 1 "$?"
     t_contains "$(cat "$HOME/out")" "Undoing the change: these checks failed after the change: initialized"
     _drop_transaction
+}
+# Only Seerr's own word counts for that. A program on its port that seerr.service did not start is
+# not asked, so its "not set up" undoes nothing: the setup could not be told, and that proves nothing.
+test_commit_keeps_a_change_after_which_the_program_on_the_port_is_not_known_to_be_seerr() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering
+    t_begin auto-config 0 settings 0; TXN_BASELINE+=$'\nanswers=pass\ninitialized=pass'
+    fake_listen 12345 node 999 10.0.0.5
+    fake_http /api/v1/settings/public 200 '{"initialized":false}'
+    ( _txn_commit ) > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_eq "" "$(grep 'Undoing the change' "$HOME/out" || true)"; t_nofile "$MARKER_FILE"
+    t_not_called '^curl .*/api/v1/settings/public'
+}
+# Nor does its "set up" stand in for Seerr's: a Seerr that was not set up before is not said to be
+test_commit_does_not_take_the_word_of_another_program_that_seerr_is_set_up() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering
+    t_begin auto-config 0 settings 0; TXN_BASELINE+=$'\nanswers=pass\ninitialized=na'
+    fake_listen 12345 - 1 10.0.0.5
+    fake_http /api/v1/settings/public 200 '{"initialized":true}'
+    _txn_commit > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_eq "unknown" "$(_chk_state initialized)"; t_not_called '^curl .*/api/v1/settings/public'
+    t_nofile "$MARKER_FILE"
 }
 test_commit_that_cannot_record_the_start_rolls_back() {
     fx_ours standalone; fake_unit seerr.service active enabled 4242 0; _answering; t_begin auto-config 0 settings 0

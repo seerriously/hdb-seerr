@@ -29,6 +29,81 @@ readonly BUILD_FLAG="$SEERR_DIR/.seerr-build-unfinished"
 # shellcheck disable=SC2016 # jq's variables, not the shell's
 readonly JQ_PATH_NAME='def path_name: reduce .[] as $s ("";
     if ($s | type) == "number" then . + "[\($s)]" elif . == "" then $s else . + "." + $s end);'
+# jq: the secrets that Seerr's settings hold besides the links to the apps and the media server, as
+# Seerr v3.5.2 names them (server/lib/settings/index.ts: the interfaces NotificationAgent*, and the
+# settings of a new install in the constructor of Settings). For each notification agent: "blank"
+# are the fields with a password, a token or an address to send to that a new install holds as "",
+# "gone" those a new install does not hold, and "also" what means nothing once they are gone.
+# agent_fate says what becomes of one agent, which is its input: "clear" when it holds one of those
+# fields, "drop" when it is no agent of that version or not in the shape Seerr writes, as anything
+# can be in it then, and "keep" otherwise. without_secrets gives the settings without them: an agent
+# to clear is switched off as well, as a new install has it, and keeps what is no secret; one to
+# drop is removed, and Seerr writes its own for a new install in its place as it starts, as for
+# every setting that is missing (load()). Seerr's own API key becomes the one made of JQ_KEY, as
+# Seerr makes one (generateApiKey). The Web Push keys and the secret that signs the sessions become
+# "", as in a new install: Seerr makes each of them anew when it starts without one (load()).
+# secrets_named prints the agents that are cleared or dropped, by the names Seerr shows them under.
+# proxy_fate says the same of the proxy among the network settings (the interface ProxySettings),
+# which signs in with a name and a password: "clear" when it holds either, "drop" when it is not in
+# the shape Seerr writes, and "keep" otherwise. One to clear loses both and is switched off, as a new
+# install has it, and keeps its address and the rest.
+# shellcheck disable=SC2016 # jq's variables, not the shell's
+readonly JQ_SECRETS='
+    def held: . != null and . != "" and . != false and . != [] and . != {};
+    def agent_secrets: {
+        discord: {name: "Discord", blank: ["webhookUrl"]},
+        email: {name: "Email", gone: ["authPass", "pgpPrivateKey", "pgpPassword"]},
+        gotify: {name: "Gotify", blank: ["url", "token"]},
+        ntfy: {name: "ntfy", blank: ["url", "topic"], gone: ["username", "password", "token"],
+            also: ["authMethodUsernamePassword", "authMethodToken"]},
+        pushbullet: {name: "Pushbullet", blank: ["accessToken"]},
+        pushover: {name: "Pushover", blank: ["accessToken", "userToken"]},
+        slack: {name: "Slack", blank: ["webhookUrl"]},
+        telegram: {name: "Telegram", blank: ["botAPI"]},
+        webhook: {name: "Webhook", blank: ["webhookUrl"], gone: ["authHeader", "customHeaders"]},
+        webpush: {name: "Web Push"}
+    };
+    def agent_fate($key):
+        agent_secrets[$key] as $known |
+        if $known == null or type != "object" or (.options != null and (.options | type) != "object") then
+            (if held then "drop" else "keep" end)
+        elif any((($known.blank // []) + ($known.gone // []))[] as $field | (.options // {})[$field]; held) then "clear"
+        else "keep" end;
+    def agent_fates:
+        if (.notifications | type) != "object" then (if (.notifications | held) then {"": "drop"} else {} end)
+        elif (.notifications.agents | type) != "object" then (if (.notifications.agents | held) then {"": "drop"} else {} end)
+        else .notifications.agents | with_entries(.key as $key | .value |= agent_fate($key)) end;
+    def secrets_named:
+        agent_fates as $fates |
+        [agent_secrets | to_entries[] | select(($fates[.key] // "keep") != "keep") | .value.name]
+        + (if any($fates | to_entries[]; .value == "drop" and agent_secrets[.key] == null)
+            then ["others that this script does not know"] else [] end)
+        | join(", ");
+    def proxy_fate:
+        if (.network | type) != "object" then "keep"
+        elif (.network.proxy | type) != "object" then (if (.network.proxy | held) then "drop" else "keep" end)
+        elif (.network.proxy | (.user | held) or (.password | held)) then "clear"
+        else "keep" end;
+    def without_secrets:
+        (if (.notifications | type) != "object" then (if (.notifications | held) then del(.notifications) else . end)
+        elif (.notifications.agents | type) != "object" then
+            (if (.notifications.agents | held) then del(.notifications.agents) else . end)
+        else .notifications.agents |= with_entries(
+            .key as $key | agent_secrets[$key] as $known | (.value | agent_fate($key)) as $fate |
+            if $fate == "drop" then empty
+            elif $fate == "clear" then
+                .value.enabled = false |
+                .value.options |= (reduce ($known.blank // [])[] as $field (.; .[$field] = "")
+                    | reduce (($known.gone // []) + ($known.also // []))[] as $field (.; del(.[$field])))
+            else . end)
+        end)
+        | (proxy_fate as $fate |
+            if $fate == "clear" then .network.proxy |= (.user = "" | .password = "" | .enabled = false)
+            elif $fate == "drop" then del(.network.proxy)
+            else . end)
+        | .main.apiKey = (env.JQ_KEY | @base64)
+        | (if (.vapidPrivate | held) or (.vapidPublic | held) then .vapidPrivate = "" | .vapidPublic = "" else . end)
+        | (if (.sessionSecret | held) then .sessionSecret = "" else . end);'
 # The tests point this at a folder of their own
 SEERR_PROC_ROOT="${SEERR_PROC_ROOT:-/proc}"
 # The host's Nginx serves the Ombi route at /<username>/ombi, so that is where Seerr is proxied
@@ -423,11 +498,15 @@ _cleanup() {
 	_screen_leave all
 	_screen_record_end
 	_screen_record_print
+	# The file that tells the menu of a refused password goes with the process that made it
+	[[ -z ${MEDIA_REFUSED_FILE:-} ]] || _media_refused_drop
 	# On the terminal itself: in the process of an action it would end the record in the middle of a row
 	tput cnorm 2> /dev/null 1>&"${SCREEN_FD:-1}" || true
 	if [[ -n ${TMP_TARBALL:-} && -f $TMP_TARBALL ]]; then
 		rm -f "$TMP_TARBALL"
 	fi
+	# The copy of a backup's database that this run was ended over while it counted its users
+	[[ -z ${DB_COPY_DIR:-} ]] || _sqlite_copy_drop
 	# Without its marker a change was concluded already, or had not started. The flag of a failure
 	# inside $( ) says otherwise: the marker went with that subshell and the run has gone on since.
 	if [[ ${TXN_ACTIVE:-0} -eq 1 && ${ROLLBACK_RUNNING:-0} -eq 0 && (-f $MARKER_FILE || -e $FAILED_FILE) ]]; then
@@ -1342,24 +1421,40 @@ _manifest_get() {
 	return 1
 }
 
-# Record in a backup's manifest that it holds a setup the user chose not to use (SETUP_SET_ASIDE=1).
-# The folder that setup was renamed to goes with the next build, and from then on the backup is its
-# only copy: _backup_prune never removes one that says so. The key is one of its own, as
-# HAS_UNUSED_DATA says something else to Restore Backup: that the backup holds a second set of data.
-# The manifest is written under another name first, so that it is always whole. Status 1 when it
-# could not be written, and the manifest is then as it was.  $1 = backup folder
-_backup_mark_set_aside() {
-	local dir="$1" line text=""
-	_is_backup "$dir" || return 1
-	[[ "$(_manifest_get "$dir" SETUP_SET_ASIDE)" != "1" ]] || return 0
+# Record in a backup's manifest, as one line KEY=1, that it holds something no other place does.
+# _backup_prune never removes a backup with one of the keys written here (SETUP_SET_ASIDE,
+# LINKS_TAKEN_OUT), and _backup_describe says what it holds. The manifest is written under another
+# name first, so that it is always whole. Status 1 when it could not be written, and the manifest
+# is then as it was.  $1 = backup folder  $2 = the key, in capital letters and underscores
+_backup_mark() {
+	local dir="$1" key="$2" line text=""
+	_is_backup "$dir" && [[ $key =~ ^[A-Z][A-Z_]*$ ]] || return 1
+	[[ "$(_manifest_get "$dir" "$key")" != "1" ]] || return 0
 	while IFS= read -r line || [[ -n $line ]]; do
 		text+="$line"$'\n'
 	done < "$dir/manifest"
-	if ! { printf '%sSETUP_SET_ASIDE=1\n' "$text" > "$dir/manifest.tmp" && chmod 600 "$dir/manifest.tmp" \
+	if ! { printf '%s%s=1\n' "$text" "$key" > "$dir/manifest.tmp" && chmod 600 "$dir/manifest.tmp" \
 		&& mv "$dir/manifest.tmp" "$dir/manifest"; }; then
 		rm -f "$dir/manifest.tmp"
 		return 1
 	fi
+}
+
+# Record in a backup's manifest that it holds a setup the user chose not to use (SETUP_SET_ASIDE=1).
+# The folder that setup was renamed to goes with the next build, and from then on the backup is its
+# only copy. The key is one of its own, as HAS_UNUSED_DATA says something else to Restore Backup:
+# that the backup holds a second set of data.  $1 = backup folder
+_backup_mark_set_aside() {
+	_backup_mark "$1" SETUP_SET_ASIDE
+}
+
+# Record in a backup's manifest that the change it was taken for took the links to the apps out of
+# the settings of a Seerr that is not set up (LINKS_TAKEN_OUT=1). The apps are linked anew once Seerr
+# is set up, as they are found then: what the user had chosen for them in Seerr, a quality profile
+# and a folder for instance, is in this backup alone, and the box that says the links were taken out
+# names it.  $1 = backup folder
+_backup_mark_links_taken_out() {
+	_backup_mark "$1" LINKS_TAKEN_OUT
 }
 
 # Print, one per line, the part/path of every tracked file that did not exist  $1 = backup folder
@@ -1407,8 +1502,9 @@ _backup_list() {
 
 # Remove the backups that are no longer needed. Kept: the newest three of each kind, the newest full
 # one taken while the checks passed, all that hold data from a folder that was not in use, all that
-# hold a setup the user chose not to use, and the one taken last. A link, a renamed folder and a
-# folder of a kind this script does not know are left alone and not counted.
+# hold a setup the user chose not to use, all from before the links to the apps were taken out of a
+# Seerr that is not set up, and the one taken last. A link, a renamed folder and a folder of a kind
+# this script does not know are left alone and not counted.
 _backup_prune() {
 	local dir keep full=0 settings=0 passed=0
 	while IFS= read -r dir; do
@@ -1431,6 +1527,7 @@ _backup_prune() {
 		esac
 		[[ "$(_manifest_get "$dir" HAS_UNUSED_DATA)" != "1" ]] || keep=1
 		[[ "$(_manifest_get "$dir" SETUP_SET_ASIDE)" != "1" ]] || keep=1
+		[[ "$(_manifest_get "$dir" LINKS_TAKEN_OUT)" != "1" ]] || keep=1
 		[[ -z $BACKUP_DIR || ! $dir -ef $BACKUP_DIR ]] || keep=1
 		[[ $keep -eq 1 ]] || _backup_remove "$dir"
 	done < <(_backup_list)
@@ -2353,6 +2450,9 @@ TXN_KEPT_DIR=""
 TXN_RUNNING_UNITS=""
 # 1 after a backup was given up on: nothing later in this run removes ~/seerr.previous
 TXN_KEEP_PREVIOUS=0
+# The apps whose links the change in progress took out of the settings of a Seerr that is not set
+# up, as "Radarr, Sonarr": "" for none. Its backup then holds them, and undoing it puts them back.
+TXN_UNLINKED=""
 # Left when something fails inside $( ), which ends only that subshell
 FAILED_FILE="$BACKUP_ROOT/.failed"
 
@@ -2700,6 +2800,7 @@ _app_unfinished() {
 _txn_begin() {
 	local kind="$1"
 	TXN_BUILD="$2"
+	TXN_UNLINKED=""
 	# What is written into a build that was not finished goes with it when the app folder from
 	# before is put back. A build replaces the app folder, so only a change without one is refused.
 	if [[ $TXN_BUILD -ne 1 ]] && _app_unfinished; then
@@ -2836,9 +2937,10 @@ _txn_remove_previous() {
 # Keep the change: tidy up and say what is left to do
 _txn_finish() {
 	# Read before _adopt_finish, which clears both once it has said what became of the old data
-	local adopting="$ADOPT_RENAME_TO" set_aside="$ADOPT_NOT_USED_BY_CHOICE"
+	local adopting="$ADOPT_RENAME_TO" set_aside="$ADOPT_NOT_USED_BY_CHOICE" unlinked="$TXN_UNLINKED"
 	# Decided: from here on an interrupt must not undo a change that passed its checks
 	TXN_ACTIVE=0
+	TXN_UNLINKED=""
 	# A setup that was set aside because the user chose so is soon in this backup alone. The backup is
 	# marked now that the change is kept, so a change that this run undoes leaves an ordinary backup.
 	# It is marked before the record of the change is removed: a run that is killed in between leaves
@@ -2847,6 +2949,14 @@ _txn_finish() {
 	if [[ $set_aside -eq 1 ]] && ! _backup_mark_set_aside "$BACKUP_DIR"; then
 		_warn "Could not record in $BACKUP_DIR/manifest that this backup holds the setup that was set aside." \
 			"It is removed like any other backup once three newer ones have been taken: copy the folder elsewhere to keep the setup."
+	fi
+	# The same for the backup of a change that took the links to the apps out of the settings: what
+	# was chosen for the apps in Seerr is in this backup alone from now on. Marked at the same point
+	# and for the same reasons, so a change that is undone, which puts the links back, leaves an
+	# ordinary backup as well.
+	if [[ -n $unlinked ]] && ! _backup_mark_links_taken_out "$BACKUP_DIR"; then
+		_warn "Could not record in $BACKUP_DIR/manifest that this backup holds the links to the apps that were taken out." \
+			"It is removed like any other backup once three newer ones have been taken: copy the folder elsewhere to keep what was chosen for the apps."
 	fi
 	_marker_clear || _warn "Could not remove $MARKER_FILE"
 	# Where this change turned Ombi off, Ombi is meant to stay off
@@ -3183,9 +3293,27 @@ _txn_failed_build_aside() {
 	_warn "There was no app folder before this change, so the build that failed was moved to $aside"
 }
 
-# Undo the change in progress and exit with an error  $1 = why
+# Print the apps whose links are in Seerr's settings once more, as "Radarr, Sonarr", now that a
+# change which had taken them out is undone: read from the settings that were put back, so that
+# nothing is said that is not so. Nothing where this change took no link out, and where the
+# settings in use hold none, say that Seerr is set up or cannot be read. Needs _detect.
+_txn_links_put_back() {
+	local file
+	[[ -n $TXN_UNLINKED ]] || return 0
+	case "$DET_DATA_KIND" in
+		home | legacy) ;;
+		*) return 0 ;;
+	esac
+	file="$DET_DATA_DIR/settings.json"
+	_settings_not_set_up "$file" || return 0
+	_settings_linked_apps "$file" 2> /dev/null || true
+}
+
+# Undo the change in progress and exit with an error. Links to the apps that the change had taken
+# out of a Seerr that is not set up are back with the rest, which is said: whoever signs in to that
+# Seerr first holds their keys.  $1 = why
 _rollback() {
-	local reason="$1" mode depth=full rc
+	local reason="$1" mode depth=full rc links=""
 	ROLLBACK_RUNNING=1
 	_note_failure
 	# A second interrupt must not stop this half way
@@ -3237,7 +3365,13 @@ _rollback() {
 	fi
 	_run_checks "${mode:-$DET_MODE}" "$depth"
 	_txn_print_problems
-	_warn "The change was undone: $reason"
+	links="$(_txn_links_put_back)"
+	if [[ -n $links ]]; then
+		_warn "The change was undone: $reason" \
+			"The links to $links are in Seerr's settings again, and Seerr is not set up: whoever signs in first becomes its administrator."
+	else
+		_warn "The change was undone: $reason"
+	fi
 	_info "The backup from before it is in $BACKUP_DIR"
 	if [[ $TXN_LOG_SHOWN -ne 1 && $LOG_STARTED -eq 1 && -s $log ]]; then
 		_log_tail
@@ -4623,8 +4757,117 @@ SETTINGS_USE_OLD=0
 # run's own sign-in has just set up, and only until the app links are written: a Seerr that its user
 # set up keeps the login options that were chosen in it.
 SETTINGS_LOGIN_DEFAULTS=0
+# 1 while the settings that are worked out lose their links to Radarr, Sonarr and Tautulli, and get
+# none. For a Seerr that is known not to be set up: whoever signs in to one first becomes its
+# administrator, and would hold the API keys of the apps. An earlier version of this script linked
+# the apps as it installed Seerr, whether or not anybody had signed in. That Seerr is not set up
+# was read some time before the settings are written, before a download and a build for an update:
+# so the links are taken out only of settings that still say so when they are worked out. Settings
+# that say "set up" by then are those of a Seerr that has an administrator, and keep their links.
+SETTINGS_UNLINK_APPS=0
+# 1 while the settings that are worked out are made those of a Seerr that is not set up: without the
+# links as above, and without a media server. For settings that are restored over a database which
+# has no user, whatever they say of the setup themselves.
+SETTINGS_AS_NEW=0
 # One line for each app about what was done with its link
 AUTO_NOTES=()
+# The apps whose links the last _auto_config_compute took out, as "Radarr, Sonarr": "" for none
+AUTO_UNLINKED=""
+# The notification agents whose secrets it took out, as "Discord, Email": "" for none, and always
+# "" unless the settings were made those of a Seerr that is not set up
+AUTO_SECRET_AGENTS=""
+# 1 when it took the name and the password out of the proxy of the network settings as well, and 0
+# unless the settings were made those of a Seerr that is not set up
+AUTO_SECRET_PROXY=0
+# The same for the last _settings_apply, and only when it wrote the file without them
+SETTINGS_UNLINKED=""
+
+# Print a settings file without its links to Radarr, Sonarr and Tautulli: each is as Seerr writes it
+# for a new install (server/lib/settings/index.ts), and nothing else is touched. The file is only
+# read. Status 1, and nothing printed, when it is not a settings file.  $1 = file
+_settings_without_apps() {
+	_settings_valid "$1" || return 1
+	jq '.radarr = [] | .sonarr = [] | .tautulli = {}' "$1"
+}
+
+# Print the names of the apps that a settings file holds a link to, as "Radarr, Sonarr, Tautulli",
+# and nothing when it holds none. Radarr and Sonarr are linked by an entry in their list, Tautulli
+# by an address or a key. Whatever else stands there, in a shape Seerr does not write, counts as a
+# link too: a key can be in it. Status 1 when it is not a settings file.  $1 = file
+_settings_linked_apps() {
+	_settings_valid "$1" || return 1
+	jq -r '
+        def filled: if type == "array" or type == "object" then length > 0 else . != null and . != "" and . != false end;
+        def one: if type == "object" then ((.hostname // "") != "" or (.apiKey // "") != "") else filled end;
+        [(if (.radarr | filled) then "Radarr" else empty end),
+         (if (.sonarr | filled) then "Sonarr" else empty end),
+         (if (.tautulli | one) then "Tautulli" else empty end)] | join(", ")' "$1"
+}
+
+# Say that the links to the apps were taken out of a Seerr that is not set up, why, and where the
+# settings from before are.  $1 = the apps, as "Radarr, Sonarr"  $2 = the backup of the change
+_settings_unlinked_note() {
+	_notice "Seerr is not set up, so its links to these apps were taken out of its settings: $1." \
+		"Whoever signs in first to a Seerr that is not set up becomes its administrator, and would hold the API keys of the apps. Once Seerr is set up, \"Auto-Configure Apps\" links them again." \
+		"The settings as they were are in the backup $2"
+}
+
+# Print what Seerr makes a new API key of: the time in milliseconds followed by a random UUID, which
+# it then writes in base64 (v3.5.2, server/lib/settings/index.ts, generateApiKey). The UUID is the
+# kernel's, a new one at every reading. Status 1, and nothing printed, when the system gives no such
+# time or no UUID.
+_seerr_api_key_seed() {
+	local ms="" uuid=""
+	ms="$(date +%s%3N 2> /dev/null)" || return 1
+	{ read -r uuid < /proc/sys/kernel/random/uuid; } 2> /dev/null || return 1
+	[[ $ms =~ ^[0-9]{13}$ && $uuid =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || return 1
+	printf '%s%s\n' "$ms" "$uuid"
+}
+
+# Print the notification agents of a settings file that hold a password, a token or an address to
+# send to, as "Discord, Email", and nothing when none does: the ones that _settings_as_new switches
+# off and takes those out of. Agents that it removes whole, as Seerr v3.5.2 does not have them, are
+# named last and together. Status 1 when it is not a settings file.  $1 = file
+_settings_secret_agents() {
+	_settings_valid "$1" || return 1
+	jq -r "$JQ_SECRETS"' secrets_named' "$1"
+}
+
+# True when the proxy among the network settings of a settings file holds a name or a password, or
+# is not in the shape Seerr writes: the one that _settings_as_new takes them out of and switches
+# off.  $1 = file
+_settings_secret_proxy() {
+	_settings_valid "$1" || return 1
+	jq -e "$JQ_SECRETS"' proxy_fate != "keep"' "$1" > /dev/null 2>&1
+}
+
+# Print a settings file as that of a Seerr that is not set up: without the links to the apps, marked
+# not set up, and with no media server, each as Seerr writes it for a new install (v3.5.2,
+# server/lib/settings/index.ts: mediaServerType 4 is "not configured"). With a media server type left
+# in settings that are not set up, Seerr's setup opens at its third step and cannot be completed.
+# The other secrets go as well, as whoever signs in first to that Seerr is its administrator and
+# reads them in its settings: what the notification agents sign in and send with (JQ_SECRETS has the
+# list), the Web Push keys and the secret that signs the sessions, both of which Seerr makes anew.
+# So do the name and the password of the proxy among the network settings, which is switched off
+# with them and keeps its address: Seerr cannot make those anew, so its user types them in again.
+# Seerr's own API key, which lets a program do everything without signing in, is replaced by a new
+# one. That one goes to jq in its environment, never as an argument. Where none can be made the
+# field is left empty, and Seerr makes a key itself when it starts with none. Everything else is
+# kept. The file is only read. Status 1, and nothing printed, when it is not a settings file.
+# $1 = file
+_settings_as_new() {
+	local seed=""
+	_settings_valid "$1" || return 1
+	seed="$(_seerr_api_key_seed)" || seed=""
+	JQ_KEY="$seed" jq "$JQ_SECRETS"'
+        .radarr = [] | .sonarr = [] | .tautulli = {}
+        | .public.initialized = false
+        | .main.mediaServerType = 4
+        | .plex = {name: "", ip: "", port: 32400, useSsl: false, libraries: []}
+        | .jellyfin = {name: "", ip: "", port: 8096, useSsl: false, urlBase: "", externalHostname: "",
+            jellyfinForgotPasswordUrl: "", libraries: [], serverId: "", apiKey: ""}
+        | without_secrets' "$1"
+}
 
 # True when the text is exactly one JSON object
 _json_object() {
@@ -4728,13 +4971,36 @@ _configure_tautulli() {
 
 # Work out the new settings.json on a copy; the file read is not touched. Fills AUTO_NOTES.
 # Status 1 when the file read, or the result, is not a settings file. The login defaults are among
-# the new settings only while SETTINGS_LOGIN_DEFAULTS says so.
+# the new settings only while SETTINGS_LOGIN_DEFAULTS says so. While SETTINGS_UNLINK_APPS or
+# SETTINGS_AS_NEW says so, the links to the apps are taken out, AUTO_UNLINKED names the apps that
+# had one, and no app is linked, whatever was asked for. For SETTINGS_UNLINK_APPS the links are
+# taken out only where the file read still says that Seerr is not set up: where it says "set up"
+# by now they stay, AUTO_UNLINKED names none, and no app is linked either. For SETTINGS_AS_NEW the
+# other secrets go too, AUTO_SECRET_AGENTS names the notification agents that held one, and
+# AUTO_SECRET_PROXY says whether the proxy of the network settings did.
 # $1 = proxy mode (0|1)  $2 = link the apps (0|1)  $3 = file to read  $4 = file to write
 _auto_config_compute() {
-	local use_proxy="$1" auto_apps="$2" in_file="$3" out_file="$4" app_config=""
+	local use_proxy="$1" auto_apps="$2" in_file="$3" out_file="$4" app_config="" without=""
 	AUTO_NOTES=()
+	AUTO_UNLINKED=""
+	AUTO_SECRET_AGENTS=""
+	AUTO_SECRET_PROXY=0
 	_settings_valid "$in_file" || return 1
 	_base_settings_filter "$use_proxy" "$SETTINGS_LOGIN_DEFAULTS" "$in_file" > "$out_file" || return 1
+	if [[ $SETTINGS_UNLINK_APPS -eq 1 || $SETTINGS_AS_NEW -eq 1 ]]; then
+		auto_apps=0
+		# Worked out in full before the copy is written again: it is never left half written
+		if [[ $SETTINGS_AS_NEW -eq 1 ]]; then
+			AUTO_UNLINKED="$(_settings_linked_apps "$out_file")" || return 1
+			AUTO_SECRET_AGENTS="$(_settings_secret_agents "$out_file")" || return 1
+			! _settings_secret_proxy "$out_file" || AUTO_SECRET_PROXY=1
+			without="$(_settings_as_new "$out_file")" || return 1
+		elif _settings_not_set_up "$out_file"; then
+			AUTO_UNLINKED="$(_settings_linked_apps "$out_file")" || return 1
+			[[ -z $AUTO_UNLINKED ]] || without="$(_settings_without_apps "$out_file")" || return 1
+		fi
+		[[ -z $without ]] || printf '%s\n' "$without" > "$out_file" || return 1
+	fi
 	if [[ $auto_apps -eq 1 ]]; then
 		if app_config="$(_find_radarr_xml)"; then
 			_configure_arr_app radarr "$app_config" "$out_file" || return 1
@@ -4757,7 +5023,10 @@ _json_same() {
 	[[ -n $first && $first == "$second" ]]
 }
 
-# Print one line for each value that differs, secrets masked  $1 = old file  $2 = new file
+# Print one line for each value that differs, secrets masked: a key by all but its last four
+# characters, and every text among the notification settings whole, as a password there can be
+# short and an address can hold a token in any place. So is every text of the proxy among the
+# network settings, whose name is as much a secret as its password.  $1 = old file  $2 = new file
 _settings_diff_report() {
 	local report
 	report="$(jq -r -s "$JQ_PATH_NAME"'
@@ -4766,8 +5035,9 @@ _settings_diff_report() {
         def leaves: . as $doc | [paths | select(. as $p | $doc | getpath($p) | leaf)];
         def secret: [.[] | strings |
             test("apikey|token|password|secret|authpass|webhookurl|botapi|authheader|private"; "i")] | any;
-        def shown($hidden):
+        def shown($hidden; $whole):
             if . == "" then "\"\""
+            elif $whole and type == "string" then "****"
             elif $hidden then (tostring | if length > 8 then "****" + .[-4:] else "****" end)
             elif type == "string" then (tojson | .[1:-1])
             else tojson end;
@@ -4778,12 +5048,13 @@ _settings_diff_report() {
         ($b + ($a - $b))[] as $p |
         ($p | tojson) as $id |
         ($p | secret) as $hidden |
+        ($p[0] == "notifications" or $p[0:2] == ["network", "proxy"]) as $whole |
         (try ($old | getpath($p)) catch null) as $was |
         (try ($new | getpath($p)) catch null) as $is |
         # A container that gained or lost its content is reported by what is inside it
         select((($was | filled) or ($is | filled)) | not) |
         select($in_old[$id] != $in_new[$id] or $was != $is) |
-        "\($p | path_name): \(if $in_old[$id] then ($was | shown($hidden)) else "(not set)" end) \u2192 \(if $in_new[$id] then ($is | shown($hidden)) else "(not set)" end)"
+        "\($p | path_name): \(if $in_old[$id] then ($was | shown($hidden; $whole)) else "(not set)" end) \u2192 \(if $in_new[$id] then ($is | shown($hidden; $whole)) else "(not set)" end)"
         ' "$1" "$2")" || return 1
 	printf '%s\n' "${report:-nothing to change}"
 }
@@ -4815,8 +5086,8 @@ _settings_notes() {
 # stopped, when nothing would change. A running Seerr is stopped for the write, because it writes
 # this file itself, and started again. When systemd gives no answer, or Seerr does not stop, nothing
 # is written. A settings.json that Seerr has not made yet is made first when the proxy or the app
-# links have something to put in it. Sets SETTINGS_CHANGED. Status 1 leaves an existing file
-# untouched.
+# links have something to put in it. Sets SETTINGS_CHANGED, and SETTINGS_UNLINKED to the apps whose
+# links the file was written without. Status 1 leaves an existing file untouched.
 # $1 = proxy mode (0|1)  $2 = link the apps (0|1)  $3 = 1 to say nothing where there is no file and
 # nothing to put in one, as for a Seerr that is about to make its own (default 0)
 _settings_apply() {
@@ -4824,6 +5095,7 @@ _settings_apply() {
 	local file="$CONFIG_DIR/settings.json" input="$CONFIG_DIR/settings.json"
 	local use_old="${SETTINGS_USE_OLD:-0}" work="" report="" line="" stopped=0 compute=0 create=0 rc=0
 	SETTINGS_CHANGED=0
+	SETTINGS_UNLINKED=""
 
 	if [[ $use_old -eq 1 ]]; then
 		input="$CONFIG_DIR/settings.old.json"
@@ -4907,6 +5179,10 @@ _settings_apply() {
 		[[ $create -eq 1 ]] || _info "nothing to change"
 	elif report="$(_settings_diff_report "$input" "$work")" && _settings_write "$work"; then
 		SETTINGS_CHANGED=1
+		SETTINGS_UNLINKED="$AUTO_UNLINKED"
+		# The change in progress has taken them out of a Seerr that is not set up. Not for settings
+		# that are restored as new: theirs were never in the settings that this change replaces.
+		[[ $SETTINGS_UNLINK_APPS -ne 1 || -z $AUTO_UNLINKED ]] || TXN_UNLINKED="$AUTO_UNLINKED"
 		SETTINGS_USE_OLD=0 # done: a later call must not put the old file back again
 		_settings_notes
 		[[ $use_old -ne 1 ]] || _ok "settings.json was replaced by settings.old.json, with these changes to it:"
@@ -5449,14 +5725,29 @@ _chk_answers() {
 
 # Never a problem by itself: an install that was never set up is fine. _checks_failed_since notices
 # one that was set up and no longer is. Only Seerr's own yes or no counts; anything else is asked
-# once more and then left unknown, as an error reply says nothing about the setup.
+# once more and then left unknown, as an error reply says nothing about the setup. Only this user's
+# Seerr is asked: while Seerr is down another account of the host can listen on its port, and what
+# answers there would be shown as Seerr's word, or undo a change that lost nothing. So the listener
+# is looked at before each request (_media_seerr_listens), and where it is not known to be this
+# account's seerr service nothing is asked and the result is unknown: "could not tell", with the
+# reason. Where nothing listens there at all, the reason is what the service does, in the words the
+# first sign-in has for it (_media_seerr_absent): a Seerr that is simply stopped is named as that,
+# and is not waited for, and one that is starting, or keeps stopping as it starts, is named as that
+# and pointed to its log.
 _chk_initialized() {
-	local state=unknown detail why="" fix='run "Restore Backup"' url attempt
+	local state=unknown detail why="" fix='run "Restore Backup"' url attempt asked=0
+	local start='start Seerr if it is not running (systemctl --user start seerr), then open Status / Help again'
 	HTTP_CODE=000 HTTP_BODY=""
 	if [[ $DET_PORT =~ ^[0-9]+$ ]]; then
 		url="$(_seerr_url)/api/v1/settings/public"
 		for attempt in 1 2; do
 			[[ $attempt -eq 1 ]] || sleep 2
+			if ! _media_seerr_listens; then
+				# Waiting helps only while Seerr is starting, as in _media_seerr_state
+				[[ $attempt -ge 2 ]] || _txn_unit_running seerr || break
+				continue
+			fi
+			asked=1
 			_chk_fetch --noproxy '*' --max-time 5 "$url"
 			[[ $HTTP_CODE == "200" ]] || continue
 			if jq -e '.initialized == true' <<< "$HTTP_BODY" > /dev/null 2>&1; then
@@ -5469,11 +5760,28 @@ _chk_initialized() {
 		done
 	fi
 	[[ $state == "pass" ]] || why="An install that was set up before and no longer is has lost its settings."
-	if [[ $state == "unknown" ]]; then
+	if [[ $state != "unknown" ]]; then
+		:
+	elif [[ $asked -eq 1 || ! $DET_PORT =~ ^[0-9]+$ ]]; then
 		# Nothing was read, so nothing says that settings were lost
 		detail="no usable answer (HTTP $HTTP_CODE)"
 		why="Seerr gave no usable answer, so its setup state could not be read."
-		fix='start Seerr if it is not running (systemctl --user start seerr), then open Status / Help again'
+		fix="$start"
+	elif _media_seerr_absent; then
+		# Nothing listens on its port, so no program is spoken of: what its service does is said
+		if [[ $MEDIA_SEERR_ABSENT == "starting" ]]; then
+			detail="could not tell: Seerr is starting, or keeps stopping as it starts"
+			why="Seerr does not answer yet, so it was not asked whether it is set up."
+			fix="wait a minute, then open Status / Help again. If Seerr does not come up, check $LOG_DIR/seerr-runtime.log"
+		else
+			detail="could not tell: Seerr is not running"
+			why="Seerr is not running, so it was not asked whether it is set up."
+			fix="$start"
+		fi
+	else
+		detail="could not tell: the program on port $DET_PORT is not known to be this account's seerr service"
+		why="Only this account's own seerr service is asked whether Seerr is set up: any other program on that port could answer anything."
+		fix='check that Seerr was started by seerr.service (systemctl --user status seerr), which "Reinstall / Update" writes and starts, then open Status / Help again'
 	fi
 	_chk_add initialized seerr "$state" 1 "$detail" "$why" "$fix"
 }
@@ -5645,6 +5953,18 @@ _is_status_reply() {
 	jq -e 'type == "object" and (.version | type == "string")' <<< "$1" > /dev/null 2>&1
 }
 
+# Print the fix for a fault of the proxy: the action that writes the proxy anew without a build.
+# While the existing setup is to be set aside that action is not on the menu, and the update, which
+# sets the setup aside, writes the proxy too. Worked out from the install as it is now, so that it
+# holds for the checks of a change as well. Needs _detect.
+_chk_fix_proxy() {
+	if _media_replaces_existing_now; then
+		printf 'run "Reinstall / Update"\n'
+	else
+		printf 'run "Configure Subpath Proxy"\n'
+	fi
+}
+
 _chk_ombi_route() {
 	local port file="$INSTALL_DIR/.ombi.lock"
 	port="$(_ombi_route_port)"
@@ -5654,10 +5974,10 @@ _chk_ombi_route() {
 			"The host's web server sends $OMBI_BASE_PATH to the port named there, and to no other." \
 			"have the host's route for Ombi made again: $OMBI_ROUTE_REMAKE"
 	elif [[ -n $port ]]; then
-		_chk_add ombi_route proxy pass 0 "port $port" "" 'run "Configure Subpath Proxy"'
+		_chk_add ombi_route proxy pass 0 "port $port" "" "$(_chk_fix_proxy)"
 	else
 		_chk_add ombi_route proxy problem 0 "$file has no OMBIPORT" \
-			"The host's web server sends $OMBI_BASE_PATH to the port named there." 'run "Configure Subpath Proxy"'
+			"The host's web server sends $OMBI_BASE_PATH to the port named there." "$(_chk_fix_proxy)"
 	fi
 }
 
@@ -5666,7 +5986,7 @@ _chk_ombi_stopped() {
 	if ! _ombi_is_back; then
 		detail="not enabled and not running"
 		[[ $OMBI_ENABLED != "unknown" ]] || detail="not running (whether it is enabled could not be read)"
-		_chk_add ombi_stopped proxy pass 0 "$detail" "" 'run "Configure Subpath Proxy"'
+		_chk_add ombi_stopped proxy pass 0 "$detail" "" "$(_chk_fix_proxy)"
 		return
 	fi
 	port="$(_detect_ombi_port)"
@@ -5677,7 +5997,7 @@ _chk_ombi_stopped() {
 	fi
 	_chk_add ombi_stopped proxy problem 0 "$detail" \
 		"Ombi was started again, for example from the Swizzin panel. It competes with Seerr for $OMBI_BASE_PATH." \
-		'run "Configure Subpath Proxy"'
+		"$(_chk_fix_proxy)"
 }
 
 _chk_proxy_service() {
@@ -5691,12 +6011,12 @@ _chk_proxy_service() {
 	fi
 	if [[ -n $detail ]]; then
 		_chk_add proxy_service proxy problem 1 "$detail" "Without the proxy, $OMBI_BASE_PATH does not reach Seerr." \
-			'run "Configure Subpath Proxy"'
+			"$(_chk_fix_proxy)"
 	else
 		detail="enabled and running"
 		restarts="$(systemctl --user show seerr-proxy.service --property=NRestarts --value 2> /dev/null)"
 		[[ $restarts =~ ^[0-9]+$ ]] || detail+=" (restart count not readable)"
-		_chk_add proxy_service proxy pass 1 "$detail" "" 'run "Configure Subpath Proxy"'
+		_chk_add proxy_service proxy pass 1 "$detail" "" "$(_chk_fix_proxy)"
 	fi
 }
 
@@ -5717,15 +6037,16 @@ _chk_proxy_config() {
 	fi
 	if [[ -n $detail ]]; then
 		_chk_add proxy_config proxy problem 0 "$detail" "Requests do not get from the web server to Seerr." \
-			'run "Configure Subpath Proxy"'
+			"$(_chk_fix_proxy)"
 	else
 		# The ports, the addresses and the path are stated above the checks of the proxy, once
-		_chk_add proxy_config proxy pass 0 "match the configuration above" "" 'run "Configure Subpath Proxy"'
+		_chk_add proxy_config proxy pass 0 "match the configuration above" "" "$(_chk_fix_proxy)"
 	fi
 }
 
 _chk_port_owner() {
-	local port state=pass detail why="" fix='run "Configure Subpath Proxy"'
+	local port state=pass detail why="" fix
+	fix="$(_chk_fix_proxy)"
 	port="$(_detect_ombi_port)"
 	_port_holder "$port"
 	case "$PORT_HOLDER_STATE" in
@@ -5751,12 +6072,12 @@ _chk_port_owner() {
 _chk_trust_proxy() {
 	local dir
 	if ! dir="$(_chk_data_dir)"; then
-		_chk_add trust_proxy proxy unknown 0 "the data folder could not be read" "" 'run "Configure Subpath Proxy"'
+		_chk_add trust_proxy proxy unknown 0 "the data folder could not be read" "" "$(_chk_fix_proxy)"
 	elif jq -e '.network.trustProxy == true' "$dir/settings.json" > /dev/null 2>&1; then
-		_chk_add trust_proxy proxy pass 0 "on" "" 'run "Configure Subpath Proxy"'
+		_chk_add trust_proxy proxy pass 0 "on" "" "$(_chk_fix_proxy)"
 	else
 		_chk_add trust_proxy proxy problem 0 "network.trustProxy is not on" \
-			"Behind a proxy, Seerr needs it to see who is connecting." 'run "Configure Subpath Proxy"'
+			"Behind a proxy, Seerr needs it to see who is connecting." "$(_chk_fix_proxy)"
 	fi
 }
 
@@ -5767,10 +6088,10 @@ _chk_proxy_answers() {
 	HTTP_CODE=000 HTTP_BODY=""
 	[[ -z $port ]] || _chk_fetch --noproxy '*' --max-time 5 "$url"
 	if [[ $HTTP_CODE == "200" ]] && _is_status_reply "$HTTP_BODY"; then
-		_chk_add proxy_answers proxy pass 1 "$url" "" 'run "Configure Subpath Proxy"'
+		_chk_add proxy_answers proxy pass 1 "$url" "" "$(_chk_fix_proxy)"
 	else
 		_chk_add proxy_answers proxy problem 1 "Seerr does not answer through the proxy (port ${port:-unknown})" \
-			"Without this, $OMBI_BASE_PATH does not reach Seerr." 'run "Configure Subpath Proxy"'
+			"Without this, $OMBI_BASE_PATH does not reach Seerr." "$(_chk_fix_proxy)"
 	fi
 }
 
@@ -6626,7 +6947,13 @@ _action_install() {
 # starts empty. The port is kept unless it is taken. The app links are written inside the change
 # only for a Seerr that was set up before it and stays in use, which is updated as it always was.
 # Any other Seerr is started without them: whoever signs in to it first becomes its administrator,
-# so the sign-in and the links come last, by _media_finish, once the change is kept. Seerr is down
+# so the sign-in and the links come last, by _media_finish, once the change is kept. Links that a
+# Seerr which says it is not set up holds already are taken out inside the change, for the same
+# reason, and that is said once the change is kept: unless its settings say "set up" by the time
+# they are written, as after a setup that was completed while the release was downloaded. Where the
+# update is not made after all, as the release is the one installed, they are taken out all the
+# same, as a change of their own. An update that is undone has put them back, which is said with
+# the undoing. Seerr is down
 # while it is built, so one that was not set up before and says "set up" afterwards, without this
 # run's sign-in, was set up by somebody else as it started: it gets no links. A Seerr whose setup
 # could not be read before the change gets none either when it says "set up" afterwards, as nothing
@@ -6635,7 +6962,7 @@ _action_install() {
 # latest release is the one installed
 _action_update() {
 	local use_proxy="${1:-0}" auto_apps="${2:-0}" force="${3:-0}" host="" proxy_port="" listen_all=0
-	local replaces=0 links=0 kept_set_up=0 before=1
+	local replaces=0 links=0 kept_set_up=0 before=1 unlink=0 unlinked=""
 
 	_txn_prepare update "$use_proxy"
 	TXN_OMBI_TURNING_OFF=0
@@ -6669,6 +6996,15 @@ _action_update() {
 				_load_ledger
 				[[ $use_proxy -ne 1 || ${USE_SUBNET_ALL:-0} == "${LEDGER_SUBNET_ALL:-0}" ]] \
 					|| _tip "Subnet Everywhere was not changed, as nothing was reinstalled. Configure Subpath Proxy applies it without a rebuild."
+				# Nothing is built, so no change of this action takes the links out of a Seerr that
+				# is not set up. They are taken out here, as a change of their own, where Seerr or
+				# its settings say so. Seerr is asked only where its settings hold a link. One that
+				# was not running is left stopped: nothing here tells anybody to sign in to it.
+				if [[ -n "$(_auto_config_links_held)" ]]; then
+					_media_existing_detect
+					_media_seerr_state 2
+					[[ $MEDIA_SEERR_SET_UP != "0" ]] || _media_replaces_existing || _auto_config_unlink_alone 1
+				fi
 				_lock_release
 				return 0
 			fi
@@ -6682,6 +7018,10 @@ _action_update() {
 	! _media_replaces_existing || replaces=1
 	[[ $MEDIA_SEERR_SET_UP != "1" || $replaces -eq 1 ]] || kept_set_up=1
 	[[ $auto_apps -ne 1 || $kept_set_up -ne 1 ]] || links=1
+	# A Seerr that says it is not set up, and stays in use, may hold links from an install of an
+	# earlier version of this script: they are taken out inside the change, before it starts again.
+	# Nothing is taken out of one whose setup could not be read.
+	[[ $MEDIA_SEERR_SET_UP != "0" || $replaces -eq 1 ]] || unlink=1
 	# What _media_finish is told of the Seerr that the change starts: it was set up before and stays
 	# in use (0), it was not set up or starts empty (1), or it stays in use and nothing said whether it
 	# was set up (2)
@@ -6764,11 +7104,16 @@ _action_update() {
 	_action_carry_env_conf || _fail "Could not copy env.conf into the new build"
 	_action_pick_port "$proxy_port" || _fail "Could not find an available port in 10000-18000"
 	# The tick is recorded either way
+	SETTINGS_UNLINK_APPS="$unlink"
 	_action_configure "$use_proxy" "$auto_apps" "$ACTION_PORT" "$host" "$proxy_port" "$listen_all" "$links"
+	SETTINGS_UNLINK_APPS=0
+	unlinked="$SETTINGS_UNLINKED"
 
 	# Keeps the change, or undoes it and ends the run
 	_txn_commit
 	_ok "Seerr is running"
+	# Said once the change is kept: one that is undone has put the links back
+	[[ -z $unlinked ]] || _settings_unlinked_note "$unlinked" "$BACKUP_DIR"
 	# A proxy that did not answer before the update either is no reason to undo it, and no reason to
 	# call an address ready that leads nowhere. The update is kept, and Seerr runs at its own port: one
 	# that is not set up is signed in to, or the user is told to sign in now. The links are left for
@@ -6875,6 +7220,10 @@ _action_proxy_port_usable() {
 	esac
 	wrong="$port, which is not a port an ordinary user can listen on (1024-65535)"
 	[[ $port =~ ^[0-9]+$ ]] || wrong="\"$port\", which is not a number"
+	# "Configure Subpath Proxy" is not on the menu while the existing setup is to be set aside: a
+	# build without the proxy sets it aside first
+	! _media_replaces_existing_now \
+		|| way_on='Run this again with "Use Ombi Subpath Proxy" turned off, then run "Configure Subpath Proxy" at a terminal'
 	# "Configure Subpath Proxy" changes an install that is built, and there is none yet
 	[[ -d "$SEERR_DIR/dist" ]] \
 		|| way_on='Install Seerr with "Use Ombi Subpath Proxy" turned off, then run "Configure Subpath Proxy" at a terminal'
@@ -6896,6 +7245,10 @@ _action_refuse_unusable_known_port() {
 	[[ -f "$INSTALL_DIR/.ombi.lock" && -z "$(_ombi_route_port)" ]] || return 0
 	_action_read_known_port
 	if [[ -z $ACTION_KNOWN_PORT ]]; then
+		# "Configure Subpath Proxy" is not on the menu while the existing setup is to be set aside: a
+		# build without the proxy sets it aside first
+		! _media_replaces_existing_now \
+			|| way_on='run this again with "Use Ombi Subpath Proxy" turned off, then run "Configure Subpath Proxy" at a terminal'
 		# "Configure Subpath Proxy" changes an install that is built, and there is none yet
 		[[ -d "$SEERR_DIR/dist" ]] \
 			|| way_on='install Seerr with "Use Ombi Subpath Proxy" turned off, then run "Configure Subpath Proxy" at a terminal'
@@ -7195,9 +7548,10 @@ _action_settings_same() {
 # login defaults with the links. A sign-in that fails has said why, and ends this with nothing
 # linked and the menu to come back to. Without a sign-in, and where nothing says whether Seerr is
 # set up, the action ends. It ends as well where the setup in the app folder is to be set aside,
-# which only a build does.
+# which only a build does. Links that a Seerr which is not set up holds already, from an install of
+# an earlier version of this script, are taken out before any of that, by _auto_config_unlink.
 _action_auto_config() {
-	local mode node_bin="" same=1 proxy_port="" base_path="" listen_all=""
+	local mode node_bin="" same=1
 	local set_up="Seerr was set up, and nothing else was changed."
 
 	# Once the sign-in of this run has set Seerr up, here or before this was called, as after an
@@ -7222,18 +7576,27 @@ _action_auto_config() {
 		0)
 			# Whatever a sign-in did before, Seerr is not set up
 			FAIL_KEPT_CHANGE=""
+			# First of all, and whatever follows: it holds no key of an app while it is anybody's to
+			# take. What was taken out is said in place of "nothing was changed" from here on.
+			_auto_config_unlink "$mode"
+			mode="$DET_MODE"
 			_media_signin_ready \
 				|| _fail "Seerr is not set up yet, so the apps were not linked. Complete its setup in your browser, or choose a media server under \"Media Server\" on the menu, then run this again. Nothing was changed."
 			if ! _media_bootstrap; then
+				FAIL_KEPT_CHANGE=""
 				_lock_release
 				return 0
 			fi
 			if [[ $MEDIA_BOOTSTRAPPED -ne 1 ]]; then
 				_media_set_up_by_another 1
+				FAIL_KEPT_CHANGE=""
 				_lock_release
 				return 0
 			fi
 			SETTINGS_LOGIN_DEFAULTS=1
+			# Both, where links were taken out before the sign-in
+			[[ -z $FAIL_KEPT_CHANGE ]] \
+				|| set_up="${FAIL_KEPT_CHANGE%, and nothing else was changed.}, Seerr was set up, and nothing else was changed."
 			FAIL_KEPT_CHANGE="$set_up"
 			# Seerr has written its settings since it was looked at
 			_detect
@@ -7245,25 +7608,9 @@ _action_auto_config() {
 	# links are worked out, and without a word, as this action changes no address of Seerr's own
 	_quietly _resolve_subnet_ip
 
-	# Ask and check, before anything is touched. How Seerr is reached is never changed here, and not
-	# guessed either. Data in the app folder is that of an install made by the original script,
-	# which listens on every interface at its own address. A record that an earlier install left
-	# can say "behind the proxy" of it: carried over that way it would listen on 127.0.0.1 alone,
-	# behind a proxy that may not be there. So the choice is left to the two actions that take it.
-	if [[ $DET_DATA_KIND == "legacy" && $mode -eq 1 ]]; then
-		_fail "This install is recorded as behind the subpath proxy, but the Seerr in use keeps its data in $LEGACY_CONFIG_DIR, as an install made by the original script does. Linking the apps would carry that data over, and how Seerr is reached then is yours to choose: run \"Configure Subpath Proxy\" to serve this Seerr at ${OMBI_BASE_PATH}, or turn the option \"Use Ombi Subpath Proxy\" off (press o in the menu) and run \"Reinstall / Update\" to keep it at its own address. Either carries the data over to $CONFIG_DIR. Then run this again. Nothing was changed."
-	fi
-	_settings_precheck
-	if [[ $DET_DATA_KIND == "legacy" ]]; then
-		# Seerr reads its settings from the app folder. Without any there, nothing can be linked, and
-		# a file written to ~/.config/seerr would not be read.
-		[[ $DET_LEGACY_HAS_DATA -eq 1 ]] \
-			|| _fail "Seerr keeps its data in $LEGACY_CONFIG_DIR and has no settings there yet. Run \"Reinstall / Update\" first, which moves it to $CONFIG_DIR. Nothing was changed."
-		# The data is carried over, which needs these two
-		[[ -n $node_bin ]] \
-			|| _fail 'Node.js was not found. Run "Reinstall / Update", which installs it. Nothing was changed.'
-		_env_conf_editable || _fail "$SEERR_DIR/env.conf cannot be edited. Nothing was changed."
-	elif [[ $SETTINGS_USE_OLD -ne 1 && -e "$CONFIG_DIR/settings.json" ]]; then
+	# Ask and check, before anything is touched
+	_auto_config_refuse "$mode" "$node_bin"
+	if [[ $DET_DATA_KIND != "legacy" && $SETTINGS_USE_OLD -ne 1 && -e "$CONFIG_DIR/settings.json" ]]; then
 		_action_settings_same "$mode" 1
 		same=$?
 		if [[ $same -eq 2 ]]; then
@@ -7277,6 +7624,110 @@ _action_auto_config() {
 			return 0
 		fi
 	fi
+	_auto_config_change "$mode" "$node_bin" 1
+}
+
+# What Auto-Configure Apps asks and checks before it touches anything, and ends the run for. How
+# Seerr is reached is never changed by it, and not guessed either. Data in the app folder is that of
+# an install made by the original script, which listens on every interface at its own address. A
+# record that an earlier install left can say "behind the proxy" of it: carried over that way it
+# would listen on 127.0.0.1 alone, behind a proxy that may not be there. So the choice is left to
+# the two actions that take it.  $1 = the mode of the install (0|1)  $2 = the installed Node, "" for
+# none
+_auto_config_refuse() {
+	local mode="$1" node_bin="$2"
+	if [[ $DET_DATA_KIND == "legacy" && $mode -eq 1 ]]; then
+		_fail "This install is recorded as behind the subpath proxy, but the Seerr in use keeps its data in $LEGACY_CONFIG_DIR, as an install made by the original script does. Linking the apps would carry that data over, and how Seerr is reached then is yours to choose: run \"Configure Subpath Proxy\" to serve this Seerr at ${OMBI_BASE_PATH}, or turn the option \"Use Ombi Subpath Proxy\" off (press o in the menu) and run \"Reinstall / Update\" to keep it at its own address. Either carries the data over to $CONFIG_DIR. Then run this again. Nothing was changed."
+	fi
+	_settings_precheck
+	if [[ $DET_DATA_KIND == "legacy" ]]; then
+		# Seerr reads its settings from the app folder. Without any there, nothing can be linked, and
+		# a file written to ~/.config/seerr would not be read.
+		[[ $DET_LEGACY_HAS_DATA -eq 1 ]] \
+			|| _fail "Seerr keeps its data in $LEGACY_CONFIG_DIR and has no settings there yet. Run \"Reinstall / Update\" first, which moves it to $CONFIG_DIR. Nothing was changed."
+		# The data is carried over, which needs these two
+		[[ -n $node_bin ]] \
+			|| _fail 'Node.js was not found. Run "Reinstall / Update", which installs it. Nothing was changed.'
+		_env_conf_editable || _fail "$SEERR_DIR/env.conf cannot be edited. Nothing was changed."
+	fi
+}
+
+# The apps whose links _auto_config_unlink took out, as "Radarr, Sonarr": "" for none
+AUTO_CONFIG_UNLINKED=""
+
+# Print the apps that the settings of the Seerr in use hold a link to, as "Radarr, Sonarr". Nothing
+# where they hold none, where they cannot be read, and for a data folder this script does not
+# manage. Needs _detect.
+_auto_config_links_held() {
+	case "$DET_DATA_KIND" in
+		home | legacy) ;;
+		*) return 0 ;;
+	esac
+	_settings_linked_apps "$DET_DATA_DIR/settings.json" 2> /dev/null || true
+}
+
+# Take the links to the apps out of the settings of a Seerr that is not set up, as a change of its
+# own: backed up, written, checked and undone like the one that links them, and kept whatever the
+# sign-in after it does. Then says which links, and why. Nothing at all where the settings hold no
+# link, or cannot be read. Returns with the lock held and the install read and checked anew, as
+# _txn_prepare leaves them, and with what was done in FAIL_KEPT_CHANGE. Needs _detect and the lock.
+# $1 = the mode of the install (0|1)  $2 = 1 to leave a Seerr stopped that was not running
+# (default 0)
+_auto_config_unlink() {
+	local mode="$1" leave_stopped="${2:-0}" node_bin="" apps=""
+	AUTO_CONFIG_UNLINKED=""
+	apps="$(_auto_config_links_held)"
+	[[ -n $apps ]] || return 0
+	node_bin="$(_installed_node_bin)"
+	_auto_config_refuse "$mode" "$node_bin"
+
+	_step "Taking the links to the apps out of a Seerr that is not set up..."
+	# Nothing but that: no login defaults for a Seerr this run has not set up
+	SETTINGS_LOGIN_DEFAULTS=0
+	SETTINGS_UNLINK_APPS=1
+	_auto_config_change "$mode" "$node_bin" 0 "$leave_stopped"
+	SETTINGS_UNLINK_APPS=0
+	AUTO_CONFIG_UNLINKED="$SETTINGS_UNLINKED"
+	[[ -z $AUTO_CONFIG_UNLINKED ]] || _settings_unlinked_note "$AUTO_CONFIG_UNLINKED" "$BACKUP_DIR"
+	# What an end without the links says in place of "nothing was changed"
+	if [[ $ADOPT_RESULT == "carried" && -n $AUTO_CONFIG_UNLINKED ]]; then
+		FAIL_KEPT_CHANGE="Seerr's data was carried over to $CONFIG_DIR, the links to $AUTO_CONFIG_UNLINKED were taken out of the settings, and nothing else was changed."
+	elif [[ $ADOPT_RESULT == "carried" ]]; then
+		FAIL_KEPT_CHANGE="Seerr's data was carried over to $CONFIG_DIR, and nothing else was changed."
+	elif [[ -n $AUTO_CONFIG_UNLINKED ]]; then
+		FAIL_KEPT_CHANGE="The links to $AUTO_CONFIG_UNLINKED were taken out of Seerr's settings, and nothing else was changed."
+	fi
+	# That change is kept and has let go of the lock. What follows starts as the action did.
+	_detect
+	_txn_prepare auto-config "$DET_MODE"
+	TXN_MODE="$DET_MODE"
+}
+
+# The same where another action finds a Seerr that is not set up with links in its settings, and
+# makes no change of its own that takes them out: an update that is not made after all, and what
+# follows a change once Seerr says that it is not set up. Run as "Auto-Configure Apps Now" runs it,
+# as a change of that action with a backup of its own. Nothing at all, and nothing read or checked
+# anew, where the settings hold no link. What ends this ends the run, as it ends that action: a
+# refusal, which says that nothing was changed, and a change that is undone. Returns with the lock
+# held. Needs _detect and the lock, and no change in progress.  $1 = 1 to leave a Seerr stopped that
+# was not running: for an update that is not made, after which nobody is told to sign in (default 0)
+_auto_config_unlink_alone() {
+	[[ -n "$(_auto_config_links_held)" ]] || return 0
+	_txn_prepare auto-config "$DET_MODE"
+	# A recovery on the way can have changed the mode
+	TXN_MODE="$DET_MODE"
+	_auto_config_unlink "$DET_MODE" "${1:-0}"
+	# Nothing follows here that would say "nothing was changed" of this
+	FAIL_KEPT_CHANGE=""
+}
+
+# The change that Auto-Configure Apps makes to settings.json, from the backup to the checks that keep
+# it or undo it. Data in the app folder is carried over by it. Needs _txn_prepare and all that is
+# asked and checked before a change.  $1 = the mode of the install (0|1)  $2 = the installed Node,
+# "" for none  $3 = link the apps (0|1): 0 while their links are only taken out  $4 = 1 to leave a
+# Seerr stopped that was not running before the change (default 0)
+_auto_config_change() {
+	local mode="$1" node_bin="$2" links="$3" leave_stopped="${4:-0}" proxy_port="" base_path="" listen_all=""
 
 	# Back up. From here a failure or an interrupt undoes everything. Data in the app folder makes
 	# the backup a full one, for which Seerr and the proxy are stopped.
@@ -7286,7 +7737,7 @@ _action_auto_config() {
 	_adopt_legacy "$mode" "$node_bin" \
 		|| _fail "The data in $LEGACY_CONFIG_DIR could not be carried over to $CONFIG_DIR"
 	# A running Seerr is stopped for the write and started again by this
-	_settings_apply "$mode" 1 || _fail "settings.json could not be brought up to date"
+	_settings_apply "$mode" "$links" || _fail "settings.json could not be brought up to date"
 	# The links are written, and with them the login defaults of a Seerr this run set up
 	SETTINGS_LOGIN_DEFAULTS=0
 	if [[ $ADOPT_RESULT == "carried" ]]; then
@@ -7306,13 +7757,18 @@ _action_auto_config() {
 
 	# Started when a full backup stopped it or its own start after the write failed, and when it was
 	# down before and what it reads at its start has changed. A Seerr that was down and has nothing
-	# new to read is left as it was.
+	# new to read is left as it was. So is one that was down where the caller asks for that, which is
+	# said: the checks that follow do not count a Seerr against the change that was down before it.
 	if ! systemctl --user is-active --quiet seerr \
 		&& [[ $TXN_SEERR_WAS_ACTIVE == "1" || $SETTINGS_CHANGED -eq 1 || $ADOPT_RESULT == "carried" ]]; then
-		_step "Starting Seerr..."
-		# A unit that crashed over and over is refused a start until this. It fails for a unit that did not.
-		systemctl --user reset-failed seerr.service 2> /dev/null
-		systemctl --user start seerr || _fail "seerr.service could not be started"
+		if [[ $leave_stopped -eq 1 && $TXN_SEERR_WAS_ACTIVE != "1" ]]; then
+			_info "Seerr was not running, so it was left stopped."
+		else
+			_step "Starting Seerr..."
+			# A unit that crashed over and over is refused a start until this. It fails for a unit that did not.
+			systemctl --user reset-failed seerr.service 2> /dev/null
+			systemctl --user start seerr || _fail "seerr.service could not be started"
+		fi
 	fi
 	if [[ $TXN_PROXY_WAS_ACTIVE == "1" ]] && ! systemctl --user is-active --quiet seerr-proxy; then
 		systemctl --user reset-failed seerr-proxy.service 2> /dev/null
@@ -7819,7 +8275,9 @@ _keep_previous_data() {
 # Print one line about a backup: when it was taken, by which action, of which Seerr, and what it
 # holds. A backup that holds a setup the user chose not to use says so, as it is the one to restore to
 # get that setup back and is never removed with the old ones. Those words are as long as the ones for
-# data that was not in use, so that its line is no wider than the widest of the others.
+# data that was not in use, so that its line is no wider than the widest of the others. So does the
+# backup from before the links to the apps were taken out of a Seerr that is not set up, which is
+# never removed with the old ones either, in words that are no longer.
 # $1 = backup folder
 _backup_describe() {
 	local dir="$1" version used contents="settings only"
@@ -7836,6 +8294,7 @@ _backup_describe() {
 		"${version:-unknown}" "$contents"
 	[[ "$(_manifest_get "$dir" HAS_UNUSED_DATA)" != "1" ]] || printf '  + data that was not in use'
 	[[ "$(_manifest_get "$dir" SETUP_SET_ASIDE)" != "1" ]] || printf '  + setup that was set aside'
+	[[ "$(_manifest_get "$dir" LINKS_TAKEN_OUT)" != "1" ]] || printf '  + the links to the apps'
 	printf '\n'
 }
 
@@ -7969,12 +8428,144 @@ _settings_not_set_up() {
 	[[ -f $1 ]] && jq -e '.public.initialized != true' "$1" > /dev/null 2>&1
 }
 
+# Print the name under which sqlite3 opens a database as a file that nobody changes: it then takes
+# no lock and makes no file beside it. Only for a database without a -wal, whose rows it would not
+# see.  $1 = path of the database
+_sqlite_immutable() {
+	jq -rn --arg path "$1" '"file:" + ($path | split("/") | map(@uri) | join("/")) + "?immutable=1"'
+}
+
+# Set by _seerr_db_users: none, some or unknown, and for unknown the reason and what helps
+SEERR_DB_USERS="unknown"
+SEERR_DB_WHY=""
+SEERR_DB_HELP=""
+# The folder that holds a copy of a backup's database while its users are counted, "" for none
+DB_COPY_DIR=""
+
+# Remove the copy of a backup's database: it holds everything that database holds
+_sqlite_copy_drop() {
+	[[ -n $DB_COPY_DIR ]] || return 0
+	rm -rf "$DB_COPY_DIR" 2> /dev/null
+	[[ ! -e $DB_COPY_DIR ]] || _warn "Could not remove $DB_COPY_DIR, which holds a copy of Seerr's database"
+	DB_COPY_DIR=""
+}
+
+# Copy a database and its -wal into a new folder that only this user can open, each compared with
+# what it was copied from, and set DB_COPY_DIR to that folder: the copy is db.sqlite3 in it. For a
+# database of a backup that has a -wal, which cannot be read where it lies without writing beside
+# it. The -shm is not copied: sqlite3 makes its own from the -wal. Status 1, with nothing left
+# behind, when no copy could be made.  $1 = path of the database
+_sqlite_copy() {
+	local db="$1"
+	DB_COPY_DIR="$(mktemp -d "${TMPDIR:-/tmp}/seerr.XXXXXX" 2> /dev/null)" || DB_COPY_DIR=""
+	[[ -n $DB_COPY_DIR ]] || return 1
+	if cp "$db" "$DB_COPY_DIR/db.sqlite3" 2> /dev/null && cmp -s "$db" "$DB_COPY_DIR/db.sqlite3" \
+		&& cp "$db-wal" "$DB_COPY_DIR/db.sqlite3-wal" 2> /dev/null && cmp -s "$db-wal" "$DB_COPY_DIR/db.sqlite3-wal"; then
+		return 0
+	fi
+	_sqlite_copy_drop
+	return 1
+}
+
+# Read whether anybody has signed in to a Seerr, from its database: the one in ~/.config/seerr, or
+# the one a backup holds, which is the database of the Seerr that a restore of it gives. Seerr keeps
+# its users in the table "user" of db/db.sqlite3 (v3.5.2, server/entity/User.ts), and makes whoever
+# signs in while that table is empty its administrator (server/routes/auth.ts). Without a database
+# file there is no user. The database is only read. One without a -wal, as a Seerr that was stopped
+# leaves it, is opened as a file that nobody changes, and nothing is made beside it. One with a
+# -wal, as a running Seerr has it, is read only together with it, which no reader can do without
+# the -shm beside it: sqlite3 writes to that file, and makes it anew where it is missing. It holds
+# no data, only where the rows of the -wal are, and Seerr makes it anew as well. In a backup nothing
+# is ever written: a database there that has a -wal is read from a copy of the two, which is
+# removed again. sqlite3 is told to read no start file, to ask nothing and how to print the count:
+# the user's own ~/.sqliterc can turn headers on or choose another layout, so that the count would
+# not be read as a number, and can open another database, which makes that file. Whatever cannot be
+# read for certain is unknown, with the reason: a Seerr that uses PostgreSQL, whose users are in no
+# such file, a file that cannot be read, no sqlite3 program, no copy, and an answer that is not a
+# number, as from a file that is no database or has no such table. What helps is said with it:
+# another backup only for the database in use, as the one of a backup is that backup's own. Always
+# succeeds and prints nothing.
+# $1 = path of the database (default: the one in ~/.config/seerr)  $2 = backup when it is the copy
+# that a backup holds (default: the one in use)
+_seerr_db_users() {
+	local db="${1:-$CONFIG_DIR/db/db.sqlite3}" of="${2:-use}" target="" count="" state
+	local other='Restore a backup that is listed "with database" instead' again="Run this again"
+	SEERR_DB_USERS="unknown" SEERR_DB_WHY="" SEERR_DB_HELP=""
+	[[ $of == "backup" ]] || again="$other, or run this again"
+	if [[ "$(_env_conf_get DB_TYPE)" == "postgres" ]]; then
+		SEERR_DB_WHY="Seerr keeps its users in PostgreSQL, which this script does not read"
+		return 0
+	fi
+	_path_state "$db"
+	state=$?
+	if [[ $state -eq 1 ]]; then
+		SEERR_DB_USERS="none"
+		return 0
+	fi
+	if [[ $state -ne 0 || ! -f $db || ! -r $db ]]; then
+		SEERR_DB_WHY="$db cannot be read"
+		SEERR_DB_HELP="$again once that file can be read."
+		return 0
+	fi
+	if ! command -v sqlite3 > /dev/null 2>&1; then
+		SEERR_DB_WHY="the sqlite3 program, which reads Seerr's database, is not installed"
+		SEERR_DB_HELP="$again once sqlite3 is installed."
+		return 0
+	fi
+	_path_state "$db-wal"
+	case $? in
+		0)
+			target="$db"
+			if [[ $of == "backup" ]]; then
+				if ! _sqlite_copy "$db"; then
+					SEERR_DB_WHY="no copy of $db and its -wal could be made in ${TMPDIR:-/tmp} to read them from"
+					SEERR_DB_HELP="Run this again once there is room for them there."
+					return 0
+				fi
+				target="$DB_COPY_DIR/db.sqlite3"
+			fi
+			;;
+		1) target="$(_sqlite_immutable "$db")" || target="" ;;
+	esac
+	if [[ -n $target ]]; then
+		count="$(sqlite3 -batch -init /dev/null -noheader -list -readonly "$target" \
+			'select count(*) from "user"' 2> /dev/null)" || count=""
+	fi
+	_sqlite_copy_drop
+	if [[ $count =~ ^[0-9]+$ ]]; then
+		SEERR_DB_USERS="some"
+		[[ $count -ne 0 ]] || SEERR_DB_USERS="none"
+		return 0
+	fi
+	SEERR_DB_WHY="sqlite3 could not count the users in $db"
+	[[ $of == "backup" ]] || SEERR_DB_HELP="$other."
+	return 0
+}
+
+# True when one part of a backup holds settings and no database: restored, it leaves the database in
+# use as it is.  $1 = backup folder  $2 = config-home|app-config
+_backup_is_settings_alone() {
+	[[ -f "$1/$2/settings.json" ]] || return 1
+	_path_state "$1/$2/db/db.sqlite3"
+	[[ $? -eq 1 ]]
+}
+
 # Put the data of a backup back into ~/.config/seerr, as a change that is undone when it leaves Seerr
 # worse. The mode, the port and the service units stay as they are. Status 1 when nothing was
-# restored.  $1 = backup folder, picked from a list when not given  $2 = config-home|app-config,
-# asked for when there are two
+# restored. Settings are restored over a database: the one in use for a backup of settings alone,
+# which leaves it as it is, and the backup's own for one that holds it. Where that database has no
+# user, nobody has signed in to that Seerr, and whoever does so first becomes its administrator:
+# settings with the keys of the apps in them would hand those keys to that visitor, whatever they
+# say of the setup. So they are restored as those of a Seerr that is not set up, without the apps,
+# the media server and the other secrets, which is said, and the sign-in follows as after an update.
+# A Seerr that has a user gets them back whole, as a broken settings file is repaired. Where the
+# database cannot be read for certain the restore is refused, before anything is changed. A backup
+# that holds a database and no settings puts no settings back, and is asked nothing.
+# $1 = backup folder, picked from a list when not given  $2 = config-home|app-config, asked for when
+# there are two
 _action_restore() {
 	local wanted="${1:-}" part="${2:-}" aside="" prepared=0 seerr_ran=0 proxy_ran=0 description version
+	local as_new=0 nobody="" unlinked="" agents="" proxy=0 tick=0 from=""
 
 	_action_lock
 	_detect
@@ -8027,6 +8618,36 @@ _action_restore() {
 	if _settings_not_set_up "$RESTORE_BACKUP/$RESTORE_PART/settings.json"; then
 		TXN_BASELINE="$(grep -vxF 'initialized=pass' <<< "$TXN_BASELINE")"
 	fi
+	from="$RESTORE_BACKUP/$RESTORE_PART"
+	# Settings alone, over the database in use: whether anybody has signed in to that Seerr decides
+	# how they are restored. Read last of all before the change, and nothing is restored on a guess.
+	if _backup_is_settings_alone "$RESTORE_BACKUP" "$RESTORE_PART"; then
+		_seerr_db_users
+		case "$SEERR_DB_USERS" in
+			some) ;;
+			none)
+				as_new=1
+				nobody="its database has no user"
+				[[ -e "$CONFIG_DIR/db/db.sqlite3" ]] || nobody="it has no database yet"
+				# Not set up afterwards is what this restore does, and no reason to undo it
+				TXN_BASELINE="$(grep -vxF 'initialized=pass' <<< "$TXN_BASELINE")"
+				;;
+			*) _fail "Could not tell whether anybody has signed in to this Seerr: ${SEERR_DB_WHY}. This backup holds settings and no database, and over a Seerr that nobody has signed in to those are restored as not set up, without the links to the apps.${SEERR_DB_HELP:+ $SEERR_DB_HELP} Nothing was changed." ;;
+		esac
+	elif [[ -f "$from/settings.json" ]]; then
+		# Settings together with their database, which is the one Seerr has afterwards: it decides in
+		# the same way, read where it lies in the backup
+		_seerr_db_users "$from/db/db.sqlite3" backup
+		case "$SEERR_DB_USERS" in
+			some) ;;
+			none)
+				as_new=1
+				nobody="the database of the backup has no user"
+				TXN_BASELINE="$(grep -vxF 'initialized=pass' <<< "$TXN_BASELINE")"
+				;;
+			*) _fail "Could not tell whether anybody has signed in to the Seerr of this backup: ${SEERR_DB_WHY}. A backup whose database has no user is restored as not set up, without the links to the apps.${SEERR_DB_HELP:+ $SEERR_DB_HELP} Nothing was changed." ;;
+		esac
+	fi
 
 	_txn_begin full 0
 	# Only now is the earlier change set aside: the record of this one has replaced its own
@@ -8041,7 +8662,19 @@ _action_restore() {
 	fi
 	_step "Restoring the data..."
 	_backup_restore_data "$RESTORE_BACKUP" "$RESTORE_PART" || _fail "The data could not be restored"
+	# Seerr is stopped from the backup until it is started below, so it never reads the settings as
+	# the backup holds them where they are restored as not set up: that is worked out and written
+	# here, in the one write that also adjusts them for this install
+	SETTINGS_AS_NEW="$as_new"
 	_settings_apply "$TXN_MODE" 0 || _fail "The restored settings.json could not be adjusted for this install"
+	SETTINGS_AS_NEW=0
+	unlinked="$AUTO_UNLINKED"
+	agents="$AUTO_SECRET_AGENTS"
+	proxy="$AUTO_SECRET_PROXY"
+	# Never left as the backup holds them, whatever the write said
+	if [[ $as_new -eq 1 ]] && ! _settings_not_set_up "$CONFIG_DIR/settings.json"; then
+		_fail "The restored settings.json could not be made that of a Seerr that is not set up"
+	fi
 
 	if [[ ! -e "$SEERR_DIR/dist" ]]; then
 		TXN_ACTIVE=0
@@ -8049,6 +8682,7 @@ _action_restore() {
 		_lock_release
 		_ok 'The data is restored. Run "Install Seerr" to build the app.'
 		_info "What was there before the restore is in $BACKUP_DIR"
+		[[ $as_new -ne 1 ]] || _restore_as_new_note "$nobody" "$unlinked" "$RESTORE_BACKUP" "$agents" "$proxy"
 		return 0
 	fi
 
@@ -8065,6 +8699,39 @@ _action_restore() {
 	_txn_commit
 	_ok "Restored the data from $description"
 	_info "What was there before the restore is in $BACKUP_DIR"
+	[[ $as_new -eq 1 ]] || return 0
+	_restore_as_new_note "$nobody" "$unlinked" "$RESTORE_BACKUP" "$agents" "$proxy"
+	# A Seerr that runs and is not set up is anybody's to take: the sign-in follows as after an
+	# update, and the links after it where the tick for the apps is on. The tick is read by the rule
+	# of the menu, which a restore is not given it by: as it was recorded, and on where nothing was
+	# recorded and an app is found. One that was not started is not asked anything.
+	systemctl --user is-active --quiet seerr || return 0
+	_load_ledger
+	tick="$(_menu_auto_option "$(_detect_installed_apps_label)")"
+	_media_finish "$TXN_MODE" "$tick" 1
+}
+
+# Say that settings were restored as those of a Seerr that is not set up, why, and what else was
+# taken out of them, by its kind and never by its value. Seerr has a new API key either way: the
+# one this script made, or the one Seerr makes itself when it starts without one.
+# $1 = how it is known that nobody has signed in  $2 = the apps whose links were left out, as
+# "Radarr, Sonarr", "" for none  $3 = the backup that was restored  $4 = the notification agents
+# whose secrets were taken out, as "Discord, Email", "" for none  $5 = 1 when the name and the
+# password of the proxy among the network settings were taken out
+_restore_as_new_note() {
+	local why="Whoever signs in first to a Seerr that is not set up becomes its administrator."
+	local -a rows=()
+	[[ -z $2 ]] \
+		|| why="Whoever signs in first to a Seerr that is not set up becomes its administrator, and would hold the API keys of the apps. Once Seerr is set up, \"Auto-Configure Apps\" links them again."
+	rows=("Nobody has signed in to this Seerr ($1), so the settings were restored as those of a Seerr that is not set up: without the media server${2:+ and without the links to $2}."
+		"$why"
+		"For the same reason Seerr gets a new API key, new Web Push keys and a new session secret: whatever used the old API key needs the new one, from Seerr's settings.")
+	[[ -z ${4:-} ]] \
+		|| rows+=("Also taken out: the passwords, tokens and webhook addresses of these notification agents, which are switched off: $4. Type them in again in Seerr's settings once it is set up.")
+	[[ ${5:-0} != "1" ]] \
+		|| rows+=("Also taken out: the name and the password of the proxy in Seerr's network settings, and that proxy is switched off. Type them in again in Seerr's settings once it is set up.")
+	rows+=("The backup itself was not changed: $3")
+	_notice "${rows[@]}"
 }
 
 # Print where a path really is, with every link on the way to it followed: a folder, or else a file
@@ -8393,6 +9060,67 @@ MEDIA_SESSION=0
 MEDIA_LIBRARIES=0
 # 1 when the last _media_bootstrap set Seerr up itself. It stays 0 for a Seerr that was set up before.
 MEDIA_BOOTSTRAPPED=0
+# The server that refused the password of the last sign-in (jellyfin or emby), "" when none did. The
+# password was emptied then, and the menu's row says so until one is typed again and kept, or
+# another server or none is chosen.
+MEDIA_PASSWORD_REFUSED=""
+# The file through which the process of an action tells the process of the menu that the password
+# was refused, "" without one, and the process that made it. The file holds that one word or
+# nothing: never a name, a password or anything else of a sign-in.
+MEDIA_REFUSED_FILE=""
+MEDIA_REFUSED_PID=""
+# What the last _media_seerr_listens read of the listeners that a request to Seerr can reach, as
+# _media_seerr_listeners prints them, and whether it read them: 1, 0 where the list could not be
+# read, "" where the check ended before it asked for the list
+MEDIA_SEERR_LISTENERS=""
+MEDIA_SEERR_LISTENERS_READ=""
+
+# Make the file that tells the process of the menu of a refused password, before an action is
+# started. One that is still there from the action before is removed, and so is what runs that were
+# killed have left. Without a file an action runs as it does with one, and the menu keeps its copy
+# of the password until the next sign-in fails with it.
+_media_refused_open() {
+	_media_refused_drop
+	find "$LOG_DIR" -maxdepth 1 -name 'seerr-signin.*' -mmin +1440 -delete 2> /dev/null || true
+	MEDIA_REFUSED_FILE="$(mktemp "$LOG_DIR/seerr-signin.XXXXXX" 2> /dev/null)" || MEDIA_REFUSED_FILE=""
+	MEDIA_REFUSED_PID="$BASHPID"
+}
+
+# Tell the process of the menu that the password was refused. Nothing without the file.
+_media_refused_say() {
+	[[ -n $MEDIA_REFUSED_FILE && -f $MEDIA_REFUSED_FILE ]] || return 0
+	printf 'refused\n' > "$MEDIA_REFUSED_FILE" 2> /dev/null || true
+}
+
+# What the process of the menu does once the action has ended, however it ended: where the file
+# says that the password was refused, its own copy of the password is emptied as well. The file is
+# removed.
+_media_refused_read() {
+	local refusal=""
+	[[ -n $MEDIA_REFUSED_FILE && $MEDIA_REFUSED_PID == "$BASHPID" ]] || return 0
+	[[ ! -f $MEDIA_REFUSED_FILE ]] || refusal="$(< "$MEDIA_REFUSED_FILE")" || refusal=""
+	if [[ $refusal == "refused" ]]; then
+		MEDIA_PASSWORD=""
+		MEDIA_PASSWORD_REFUSED="$MEDIA_CHOICE"
+	fi
+	_media_refused_drop
+}
+
+# Remove that file. Only the process that made it does. Called by _cleanup too, which can run before
+# anything here is set.
+_media_refused_drop() {
+	[[ -n ${MEDIA_REFUSED_FILE:-} && ${MEDIA_REFUSED_PID:-} == "$BASHPID" ]] || return 0
+	rm -f "$MEDIA_REFUSED_FILE"
+	MEDIA_REFUSED_FILE=""
+}
+
+# Forget a password that the media server refused: at once, in this process, and told to the process
+# of the menu.  $1 = the server that refused it (jellyfin | emby)
+_media_password_refused() {
+	MEDIA_PASSWORD=""
+	MEDIA_PASSWORD_REFUSED="$1"
+	_media_refused_say
+}
 # Print the port the host gave a media server: the first number in its lock file, and nothing when
 # there is no file or no number in it. The host can change the port during a day, so it is read each
 # time it is used.  $1 = plex | jellyfin | emby
@@ -8573,11 +9301,14 @@ _media_base_path() {
 # Print the name to offer for the sign-in to Jellyfin or Emby. A Jellyfin that the host set up has
 # one user, whose name its database holds: that name when sqlite3 is there and the database names
 # exactly one user. In every other case the account's own name, which is what the host uses.
+# sqlite3 is told to read no start file, to ask nothing and how to print the names, as for the
+# count of Seerr's users: the user's own ~/.sqliterc can turn headers on or choose another layout,
+# and the name would be read with that around it.
 # $1 = jellyfin | emby
 _media_default_user() {
 	local db="$HOME/.jellyfin/config/data/jellyfin.db" users=""
 	if [[ $1 == "jellyfin" && -f $db ]] && command -v sqlite3 > /dev/null 2>&1; then
-		users="$(sqlite3 -readonly "$db" 'select Username from Users' 2> /dev/null)"
+		users="$(sqlite3 -batch -init /dev/null -noheader -list -readonly "$db" 'select Username from Users' 2> /dev/null)"
 		users="$(printf '%s\n' "$users" | tr -d '\r' | grep -v '^[[:space:]]*$')"
 		if [[ -n $users && $users != *$'\n'* ]]; then
 			printf '%s\n' "$users"
@@ -8587,6 +9318,12 @@ _media_default_user() {
 	whoami
 }
 
+# True when Seerr uses data in the app folder that a change would carry over, all of which can be
+# read: an existing setup. Prints nothing. Needs _detect.
+_media_existing_in_use() {
+	[[ $DET_LEGACY_HAS_DATA == "1" && $DET_DATA_KIND == "legacy" && -z $DET_UNREADABLE ]]
+}
+
 # Set MEDIA_HAS_EXISTING and MEDIA_EXISTING_SET_UP. Data in the app folder counts as an existing setup
 # only where a change would carry it over: Seerr uses it, and all of it can be read. Data that lies
 # there unused is set aside whatever is chosen. The choice to set it aside goes back to its default
@@ -8594,7 +9331,7 @@ _media_default_user() {
 _media_existing_detect() {
 	local file="$LEGACY_CONFIG_DIR/settings.json"
 	MEDIA_HAS_EXISTING=0 MEDIA_EXISTING_SET_UP=0
-	if [[ $DET_LEGACY_HAS_DATA == "1" && $DET_DATA_KIND == "legacy" && -z $DET_UNREADABLE ]]; then
+	if _media_existing_in_use; then
 		MEDIA_HAS_EXISTING=1
 	else
 		MEDIA_USE_EXISTING=1
@@ -8684,10 +9421,25 @@ _media_signin_ready() {
 	esac
 }
 
+# True while the password that the chosen server refused has not been typed again: it was emptied,
+# and Jellyfin or Emby is still the server that is chosen. Prints nothing.
+_media_password_was_refused() {
+	case "$MEDIA_CHOICE" in
+		jellyfin | emby) [[ -z $MEDIA_PASSWORD && $MEDIA_PASSWORD_REFUSED == "$MEDIA_CHOICE" ]] ;;
+		*) return 1 ;;
+	esac
+}
+
 # True when the Seerr in use will be set aside for an empty one, so that what it reports does not
 # count for what comes after the change
 _media_replaces_existing() {
 	[[ $MEDIA_HAS_EXISTING == "1" && $MEDIA_USE_EXISTING == "0" ]]
+}
+
+# The same, worked out from the install as _detect found it: for where _media_existing_detect has
+# not run for it, as in a check and before an action has looked. Needs _detect.
+_media_replaces_existing_now() {
+	[[ $MEDIA_USE_EXISTING == "0" ]] && _media_existing_in_use
 }
 
 # End an action that does not build when the existing setup is to be set aside. Such an action is
@@ -8719,15 +9471,18 @@ _media_name() {
 # Set MEDIA_LABEL_NAME, MEDIA_LABEL_TEXT and MEDIA_LABEL_OK: what the menu's row "Media Server" says.
 # An existing setup that is used comes first, then a Seerr that is set up, then the server chosen.
 # Where the apps wait, the text says why, as that is where a missing "Auto-Configure Apps" is looked
-# for. The name, two spaces and the text are never more than 48 columns.
+# for. A password that the chosen server refused was emptied, and is said to be refused until it is
+# typed again. The name, two spaces and the text are never more than 48 columns.
 _media_menu_label() {
-	local app name="" text="" ok=0
+	local app name="" text="" ok=0 refused="password refused: type it again"
 	if [[ $MEDIA_HAS_EXISTING == "1" && $MEDIA_USE_EXISTING == "1" ]]; then
 		name="Existing setup"
 		if [[ $MEDIA_EXISTING_SET_UP == "1" ]]; then
 			text="kept: Seerr is set up there" ok=1
 		elif _media_signin_ready; then
 			text="not finished: $(_media_name "$MEDIA_CHOICE") signs in" ok=1
+		elif _media_password_was_refused; then
+			text="$refused"
 		else
 			text="not finished: apps wait for you"
 		fi
@@ -8743,6 +9498,7 @@ _media_menu_label() {
 				;;
 			jellyfin | emby)
 				text="no password: apps wait for your setup"
+				! _media_password_was_refused || text="$refused"
 				! _media_signin_ready || text="signs in with your password" ok=1
 				;;
 			*)
@@ -8898,35 +9654,57 @@ _media_field_row() {
 }
 
 # The boxes of that screen: what will happen with what is chosen, and what is missing for it.
+# While the existing setup is to be set aside, the box also says which actions do that and which two
+# are off the menu until then. The screen has 24 rows at its largest, so that is no box of its own:
+# it is the last text of the box that is shown anyway, and where there would be two boxes, the one
+# of what is missing says all of it.
 # $1 = 1 when nothing on the screen is used, as Seerr is set up and stays in use  $2 = the server
-# that is chosen, or none  $3 = 1 when there is a name and a password
+# that is chosen, or none  $3 = 1 when there is a name and a password  $4 = 1 while the existing
+# setup is to be set aside  $5 = 1 when the password is missing because the server refused it
 _media_option_boxes() {
-	local settled="$1" choice="$2" complete="$3" app could=0
+	local settled="$1" choice="$2" complete="$3" replaces="${4:-0}" refused="${5:-0}" app could=0
+	local box_will="" box_lacks=""
+	# What is said of an existing setup that is to be set aside, as the last text of a box
+	local -a box_last=()
 	if [[ $settled -eq 1 ]]; then
 		_admonition info -- \
 			"Seerr is set up already, so no sign-in is made and nothing chosen here is used."
 		return 0
 	fi
+	[[ $replaces -ne 1 ]] || box_last=(
+		'"Install Seerr" or "Reinstall / Update" replaces the existing setup. Until one of them has run, "Configure Subpath Proxy" and "Auto-Configure Apps Now" are off the menu.'
+	)
 	if ((${#MEDIA_APPS[@]} == 0)); then
 		_admonition danger -- \
-			"No media server was found on this account (Plex, Jellyfin or Emby), so this script cannot set Seerr up. Install still works: set Seerr up in your browser, and the apps are linked after that."
+			"No media server was found on this account (Plex, Jellyfin or Emby), so this script cannot set Seerr up. Install still works: set Seerr up in your browser, and the apps are linked after that." \
+			${box_last[@]+"${box_last[@]}"}
 		return 0
 	fi
 	case "$choice" in
 		plex)
 			if _media_plex_has_token; then
 				_admonition info -- \
-					"Plex will be used to sign in to Seerr, with the account your Plex server is claimed by. Nothing is asked."
+					"Plex will be used to sign in to Seerr, with the account your Plex server is claimed by. Nothing is asked." \
+					${box_last[@]+"${box_last[@]}"}
 			else
 				_admonition danger -- \
-					"Plex's account token was not found in ~/.plex/config/Preferences.xml, so this script cannot sign in. The apps are linked only once you have completed Seerr's setup yourself."
+					"Plex's account token was not found in ~/.plex/config/Preferences.xml, so this script cannot sign in. The apps are linked only once you have completed Seerr's setup yourself." \
+					${box_last[@]+"${box_last[@]}"}
 			fi
 			;;
 		jellyfin | emby)
-			_admonition notice -- \
-				"$(_media_name "$choice") will be used to sign in to Seerr. Type the name and password of one of its administrators: used once, kept in memory for this run only, never written anywhere."
-			[[ $complete -eq 1 ]] || _admonition danger -- \
-				"Seerr cannot be set up by this script without the password. The apps are linked only once you have completed Seerr's setup yourself."
+			box_will="$(_media_name "$choice") will be used to sign in to Seerr. Type the name and password of one of its administrators: used once, kept in memory for this run only, never written anywhere."
+			box_lacks="Seerr cannot be set up by this script without the password. The apps are linked only once you have completed Seerr's setup yourself."
+			[[ $refused -ne 1 ]] \
+				|| box_lacks="$(_media_name "$choice") did not accept the name or the password, and the password was forgotten. Type it again, or this script cannot set Seerr up."
+			if [[ $complete -eq 1 ]]; then
+				_admonition notice -- "$box_will" ${box_last[@]+"${box_last[@]}"}
+			elif [[ $replaces -eq 1 ]]; then
+				_admonition danger -- "$box_will" "$box_lacks" "${box_last[@]}"
+			else
+				_admonition notice -- "$box_will"
+				_admonition danger -- "$box_lacks"
+			fi
 			;;
 		*)
 			for app in "${MEDIA_APPS[@]}"; do
@@ -8934,10 +9712,12 @@ _media_option_boxes() {
 			done
 			if [[ $could -eq 1 ]]; then
 				_admonition danger -- \
-					"No media server is chosen, so this script does not sign in. Set Seerr up in your browser: the apps are linked only after that."
+					"No media server is chosen, so this script does not sign in. Set Seerr up in your browser: the apps are linked only after that." \
+					${box_last[@]+"${box_last[@]}"}
 			else
 				_admonition danger -- \
-					"No media server is running, so this script cannot sign in. Start one in the panel and open this screen again, or set Seerr up yourself."
+					"No media server is running, so this script cannot sign in. Start one in the panel and open this screen again, or set Seerr up yourself." \
+					${box_last[@]+"${box_last[@]}"}
 			fi
 			;;
 	esac
@@ -8962,7 +9742,7 @@ _media_option_boxes() {
 _media_options() {
 	local choice="none" use_existing=1 user="" password=""
 	local shown=0 entered=0 placed=0 settled=0 with_fields=0 complete=0 changed=0 typed=0
-	local offered="" focus="" app="" mark="" detail="" on=0 room=0 at=0 count=0 i=0
+	local offered="" focus="" app="" mark="" detail="" on=0 room=0 at=0 count=0 i=0 replaces=0 refused=0
 	local -a stops=()
 
 	_media_detect
@@ -9081,7 +9861,12 @@ _media_options() {
 			[[ $focus != "password" ]] || on=1
 			_media_field_row "$on" "Password" "$password" "$((1 - shown))" "$room"
 		fi
-		_media_option_boxes "$settled" "$choice" "$complete"
+		# By what is ticked and typed now, as all that is drawn
+		replaces=0
+		[[ $MEDIA_HAS_EXISTING != "1" || $use_existing -eq 1 ]] || replaces=1
+		refused=0
+		[[ -n $password || $choice != "$MEDIA_PASSWORD_REFUSED" ]] || refused=1
+		_media_option_boxes "$settled" "$choice" "$complete" "$replaces" "$refused"
 
 		# The key bar: the last row, left without a newline. It names the keys that do something.
 		printf '  '
@@ -9166,6 +9951,9 @@ _media_options() {
 	[[ $entered -eq 1 ]] || return 1
 	MEDIA_CHOICE="$choice" MEDIA_USE_EXISTING="$use_existing"
 	MEDIA_USER="$user" MEDIA_PASSWORD="$password"
+	# A password that was refused is no longer spoken of once one was typed again and kept, or
+	# another server or none was chosen
+	[[ -z $password && $choice == "$MEDIA_PASSWORD_REFUSED" ]] || MEDIA_PASSWORD_REFUSED=""
 	# With a server among the stops there was a choice to make, and this is it
 	for app in ${stops[@]+"${stops[@]}"}; do
 		[[ $app != "plex" && $app != "jellyfin" && $app != "emby" ]] || MEDIA_CHOICE_BY_USER=1
@@ -9235,14 +10023,21 @@ _media_reply_said() {
 # that cannot be read all fail this. A process of this same account could carry ",pid=<number>
 # in its own name and so be read as Seerr's: that is no way in, as this account owns Seerr and its
 # data anyway. Only the listeners that a request to Seerr can reach count (_media_seerr_listeners).
+# What it read of them is left in MEDIA_SEERR_LISTENERS and MEDIA_SEERR_LISTENERS_READ, so that
+# whoever says why this failed speaks of the same listeners and does not read them a second time.
 # Prints nothing. Needs _detect.
 _media_seerr_listens() {
 	local out main="" rest listed listeners=0
 	local entry='\("[^"]*",pid=([0-9]+)(.*)$'
+	MEDIA_SEERR_LISTENERS="" MEDIA_SEERR_LISTENERS_READ=""
 	[[ $DET_PORT =~ ^[0-9]+$ ]] || return 1
 	main="$(systemctl --user show --property=MainPID --value seerr.service 2> /dev/null)"
 	[[ $main =~ ^[1-9][0-9]*$ ]] || return 1
-	out="$(_media_seerr_listeners)" || return 1
+	if ! out="$(_media_seerr_listeners)"; then
+		MEDIA_SEERR_LISTENERS_READ=0
+		return 1
+	fi
+	MEDIA_SEERR_LISTENERS="$out" MEDIA_SEERR_LISTENERS_READ=1
 	[[ -n $out ]] || return 1
 
 	while read -r _ rest; do
@@ -9344,24 +10139,71 @@ _media_request_failed() {
 	fi
 }
 
-# True when Seerr is simply stopped: its service does not run, and no program listens on its port
-# where a request to Seerr would arrive. A list of listeners that cannot be read does not say so.
-# Prints nothing. Needs _detect.
-_media_seerr_stopped() {
-	local listeners=""
-	! _txn_unit_running seerr || return 1
-	listeners="$(_media_seerr_listeners)" || return 1
-	[[ -z $listeners ]]
+# True when no program listens on Seerr's port where a request to Seerr would arrive, by what the
+# last _media_seerr_listens read. Where that check ended before it asked for the listeners, as for
+# a service without a process, they are read here, once, and kept as its own. A list that cannot be
+# read does not say so. Prints nothing. Called after a _media_seerr_listens that failed. Needs
+# _detect.
+_media_seerr_nothing_listens() {
+	if [[ -z $MEDIA_SEERR_LISTENERS_READ ]]; then
+		if MEDIA_SEERR_LISTENERS="$(_media_seerr_listeners)"; then
+			MEDIA_SEERR_LISTENERS_READ=1
+		else
+			MEDIA_SEERR_LISTENERS="" MEDIA_SEERR_LISTENERS_READ=0
+		fi
+	fi
+	[[ $MEDIA_SEERR_LISTENERS_READ == "1" && -z $MEDIA_SEERR_LISTENERS ]]
 }
 
-# That box where _media_seerr_listens failed. A Seerr that is stopped is named as that: nothing
-# answers on its port then. Anything else is a program on Seerr's port that is not known to be this
-# user's Seerr. A Seerr that runs without being the main process of seerr.service is not known
-# either, and the unit is written by a build.
+# What _media_seerr_absent found the seerr service doing while nothing listens on Seerr's port:
+# starting, failed or stopped. "" where a program listens there, where the listeners cannot be read,
+# and where the service runs.
+MEDIA_SEERR_ABSENT=""
+
+# True when no program listens on Seerr's port where a request to Seerr would arrive, and its
+# service does not run either: so there is no program on that port to speak of, and
+# MEDIA_SEERR_ABSENT says what the service does. One that systemd is starting is either coming up
+# or ends again each time it is started, which systemd then starts anew (starting). One that
+# systemd gave up on is not running (failed), and any other service that does not run is a Seerr
+# that is stopped (stopped). Status 1 for anything else: a program on Seerr's port that is not
+# known to be this user's Seerr, whatever the service says, a list of listeners that cannot be
+# read, and a service that runs and does not listen where it is asked. Both the box of a sign-in
+# and the row of Status / Help choose their words by this. Prints nothing. Called after a
+# _media_seerr_listens that failed. Needs _detect.
+_media_seerr_absent() {
+	MEDIA_SEERR_ABSENT=""
+	_media_seerr_nothing_listens || return 1
+	case "$(systemctl --user is-active seerr 2> /dev/null)" in
+		active | reloading) return 1 ;;
+		activating) MEDIA_SEERR_ABSENT="starting" ;;
+		failed) MEDIA_SEERR_ABSENT="failed" ;;
+		*) MEDIA_SEERR_ABSENT="stopped" ;;
+	esac
+}
+
+# That box where _media_seerr_listens failed. Where nothing listens on Seerr's port and its service
+# does not run, no program answers there, and the box says what the service does
+# (_media_seerr_absent). One that is starting, or keeps stopping as it starts, is told that, with
+# where Seerr's own log is. One that systemd gave up on is not running, and is pointed to the log
+# as well, as starting it again is likely to end the same way. Any other is a Seerr that is
+# stopped. Anything else is a program on Seerr's port that is not known to be this user's Seerr. A
+# Seerr that runs without being the main process of seerr.service is not known either, and the
+# unit is written by a build.
 _media_not_your_seerr() {
-	if _media_seerr_stopped; then
-		_media_not_set_up "Seerr is not running, so this script did not sign in to it" \
-			"Start Seerr with \"Reinstall / Update\" on the menu or with systemctl --user start seerr, then run this again."
+	local runtime_log="$LOG_DIR/seerr-runtime.log"
+	local start="Start Seerr with \"Reinstall / Update\" on the menu or with systemctl --user start seerr, then run this again."
+	if _media_seerr_absent; then
+		case "$MEDIA_SEERR_ABSENT" in
+			starting)
+				_media_not_set_up "Seerr is starting, or keeps stopping as it starts, so this script did not sign in to it" \
+					"Wait a minute, then run this again. If Seerr does not come up, check $runtime_log"
+				;;
+			failed)
+				_media_not_set_up "Seerr is not running, so this script did not sign in to it" \
+					"$start If it stops again, check $runtime_log"
+				;;
+			*) _media_not_set_up "Seerr is not running, so this script did not sign in to it" "$start" ;;
+		esac
 		return 0
 	fi
 	_media_not_set_up "Could not confirm that the program which answers on port $DET_PORT is your Seerr, so nothing of the sign-in was sent to it" \
@@ -9439,6 +10281,8 @@ _media_bootstrap_steps() {
 		# Seerr answers 401 only where the media server refused the name or the password. Its 403 says
 		# who may sign in to this Seerr, or that Seerr takes no request that changes it.
 		if [[ $app != "plex" && $HTTP_CODE == "401" ]]; then
+			# A password that was refused is not kept a moment longer, and is not sent a second time
+			_media_password_refused "$app"
 			_media_request_failed "$name did not accept the name or the password" \
 				"Open Media Server on the menu and type the password again."
 		elif [[ $app != "plex" && $HTTP_CODE == "403" ]] && _media_reply -e '.message == "NOT_ADMIN"' > /dev/null; then
@@ -9625,6 +10469,8 @@ _media_set_up_unread_before() {
 # What follows an install once Seerr answers: the first sign-in, and only then the app links.
 # Seerr is asked whether it is set up. One that is not is signed in to when a sign-in is ready,
 # whether or not there is an app to link: a Seerr nobody has signed in to is anybody's to take.
+# Links to the apps that such a Seerr still holds are taken out before that, by
+# _auto_config_unlink_alone, and that is said: what is said of the apps afterwards is then so.
 # Without a sign-in the user is told to sign in now. Then, with the tick on and an app found, the
 # apps are linked by _action_auto_config, which takes the lock, backs up, writes, checks and undoes
 # as it always does: but only where Seerr says that it is set up, and either said so from the
@@ -9634,8 +10480,8 @@ _media_set_up_unread_before() {
 # asked was set up by somebody else in the seconds since it started, and is not linked. One whose
 # setup could not be read before it was updated is not linked either when it is set up as it is
 # first asked, and is told that, not that somebody else set it up. Nothing here ends the run but a
-# lock that another copy holds and what _action_auto_config ends it for: a sign-in that fails keeps
-# the install, and has said why. Always status 0.
+# lock that another copy holds and what _action_auto_config and _auto_config_unlink_alone end it
+# for: a sign-in that fails keeps the install, and has said why. Always status 0.
 # $1 = proxy mode (0|1), which the links take from the install itself  $2 = the tick for the apps
 # (0|1): 0 as well where the links were written already, so nothing is said of them here
 # $3 = what is known of this Seerr as it started. 0 (default): it was set up before and stays in
@@ -9655,6 +10501,11 @@ _media_finish() {
 	case "$first" in
 		1) may_link=1 ;;
 		0)
+			# First of all, and whatever follows: it holds no key of an app while it is anybody's
+			# to take. The change before this took them out of a Seerr that said so then. One whose
+			# setup could not be read before it still has them, and says only now that it is not
+			# set up.
+			_auto_config_unlink_alone
 			if _media_signin_ready; then
 				# It says what it does, and why when it fails
 				! _media_bootstrap || may_link=1
@@ -9750,11 +10601,21 @@ _menu_has_apps_option() {
 }
 
 # True when the menu lists "Auto-Configure Apps Now": the menu has the option for the apps, the
-# option is on and Seerr is built. The one rule for it: the menu asks it for every screen it draws,
-# and so does whatever names the entry to the user. Needs what _menu_media_facts learns.
-# $1 = the apps that were found, "" for none  $2 = the option
+# option is on, Seerr is built, and the existing setup is not to be set aside. The action is about
+# the Seerr in use and refuses while that one is to be replaced, so it is not offered then: the
+# install and the update, which replace it, link the apps themselves. The one rule for it: the menu
+# asks it for every screen it draws, and so does whatever names the entry to the user. Needs what
+# _menu_media_facts learns.  $1 = the apps that were found, "" for none  $2 = the option
 _menu_has_auto_config() {
-	[[ $2 -eq 1 && -d "$SEERR_DIR/dist" ]] && _menu_has_apps_option "$1"
+	[[ $2 -eq 1 && -d "$SEERR_DIR/dist" ]] && ! _media_replaces_existing && _menu_has_apps_option "$1"
+}
+
+# True when the menu lists "Configure Subpath Proxy": the proxy option is on, and the existing setup
+# is not to be set aside. The action is about the Seerr in use and refuses while that one is to be
+# replaced, so it is not offered then. The one rule for it, as _menu_has_auto_config is for its
+# action. Needs what _menu_media_facts learns.  $1 = the proxy option
+_menu_has_proxy_action() {
+	[[ $1 -eq 1 ]] && ! _media_replaces_existing
 }
 
 # True when the menu lists "Auto-Configure Apps Now" as it opens, before a key changes an option.
@@ -9846,6 +10707,8 @@ _menu_key_bar() {
 # The option for the apps is drawn, and its key is one, only while the apps may be linked
 # (_menu_has_apps_option). Its tick is kept while it is hidden, and is what AUTO_CONFIG_APPS is set
 # to, so that the option comes back as it was. m opens the screen for the media server.
+# "Configure Subpath Proxy" and "Auto-Configure Apps Now" are not listed while the existing setup is
+# to be set aside (_menu_has_proxy_action, _menu_has_auto_config): both refuse then.
 _menu() {
 	local selected=0
 	# The action the highlight goes to when the list is next built: the one it was on when a key
@@ -9893,13 +10756,19 @@ _menu() {
 		local actions=()
 
 		if [[ $checked -eq 1 ]]; then
-			titles+=("Install Seerr" "Reinstall / Update" "Configure Subpath Proxy")
+			titles+=("Install Seerr" "Reinstall / Update")
 			descs+=(
 				"Build latest release + proxy ${OMBI_BASE_PATH}"
 				"Update to latest release, keep settings & repair units"
-				"Refresh proxy.mjs & port mapping without rebuilding"
 			)
-			actions+=("install" "reinstall" "proxy")
+			actions+=("install" "reinstall")
+			# Not while the existing setup is to be set aside: worked out for each drawing, as the
+			# screen for the media server can have changed it
+			if _menu_has_proxy_action "$checked"; then
+				titles+=("Configure Subpath Proxy")
+				descs+=("Refresh proxy.mjs & port mapping without rebuilding")
+				actions+=("proxy")
+			fi
 		else
 			titles+=("Install Seerr" "Reinstall / Update")
 			descs+=(
@@ -10390,6 +11259,9 @@ _action_process() {
 _action_shown() {
 	local rc=0
 	SCREEN_RECORD="" SCREEN_PIPE="" SCREEN_TEE_PID=""
+	# The process of the action has a copy of the password of its own, and empties it when the media
+	# server refuses it. It says so through this file, for the copy that is kept here.
+	_media_refused_open
 	if _screen_is_terminal; then
 		# What runs that were killed have left
 		find "$LOG_DIR" -maxdepth 1 -name 'seerr-screen.*' -mmin +1440 -delete 2> /dev/null || true
@@ -10413,6 +11285,8 @@ _action_shown() {
 	else
 		(_action_process) || rc=$?
 	fi
+	# However the action ended: a password that was refused in it is not kept here either
+	_media_refused_read
 	return "$rc"
 }
 

@@ -347,7 +347,18 @@ test_media_base_path_without_a_port() {
 test_media_default_user_one() {
     _jellyfin_users media-admin
     t_eq "media-admin" "$(_media_default_user jellyfin)"
-    t_called "^sqlite3 -readonly $HOME/.jellyfin/config/data/jellyfin.db select Username from Users$"
+    t_called "^sqlite3 -batch -init /dev/null -noheader -list -readonly $HOME/.jellyfin/config/data/jellyfin.db select Username from Users$"
+}
+# The user's own start file for sqlite3 (~/.sqliterc) can turn headers on or choose another layout:
+# the name would then be read with a header or a frame around it. So sqlite3 is told to read no
+# start file, to ask nothing, and how to print the names.
+test_media_default_user_is_read_without_the_start_file_of_the_users_own_sqlite3() {
+    _jellyfin_users media-admin
+    _media_default_user jellyfin > /dev/null
+    t_eq "1" "$(grep -c '^sqlite3 ' "$HOME/.fake/calls")" "calls of sqlite3"
+    local call; call=" $(grep '^sqlite3 ' "$HOME/.fake/calls") "
+    t_contains "$call" " -init /dev/null "; t_contains "$call" " -batch "; t_contains "$call" " -readonly "
+    t_contains "$call" " -noheader "; t_contains "$call" " -list "
 }
 test_media_default_user_two() {
     _jellyfin_users media-admin guest
@@ -849,6 +860,76 @@ test_media_label_fits_the_row() {
     t_eq 18 "$(sort -u "$HOME/.fake/rows" | wc -l | tr -d ' ')" "different rows"
     t_eq 47 "$longest" "the longest row"
 }
+# A password that the media server refused was emptied. The row says so in place of "no password",
+# for the server that refused it and until it is typed again.
+test_media_label_says_that_a_password_was_refused() {
+    MEDIA_SEERR_SET_UP=0 MEDIA_USER=someone MEDIA_PASSWORD="" MEDIA_PASSWORD_REFUSED=jellyfin
+    _media_chosen jellyfin
+    _expect_label "Jellyfin" "password refused: type it again" 0
+    # Typed again, the row is the one of a sign-in that is ready
+    MEDIA_PASSWORD=secret
+    _expect_label "Jellyfin" "signs in with your password" 1
+    # Another server is not the one that refused it, and neither is none
+    MEDIA_PASSWORD=""
+    _media_chosen emby
+    _expect_label "Emby" "no password: apps wait for your setup" 0
+    MEDIA_PASSWORD_REFUSED=emby
+    _expect_label "Emby" "password refused: type it again" 0
+    MEDIA_CHOICE=none
+    _expect_label "" "none chosen: apps wait for your setup" 0
+    # Nothing was refused
+    MEDIA_CHOICE=emby MEDIA_PASSWORD_REFUSED=""
+    _expect_label "Emby" "no password: apps wait for your setup" 0
+}
+test_media_label_says_that_a_password_was_refused_under_an_existing_setup() {
+    _media_existing false
+    _media_chosen emby
+    MEDIA_USER=someone MEDIA_PASSWORD="" MEDIA_PASSWORD_REFUSED=emby
+    _expect_label "Existing setup" "password refused: type it again" 0
+    MEDIA_PASSWORD_REFUSED=jellyfin
+    _expect_label "Existing setup" "not finished: apps wait for you" 0
+    MEDIA_PASSWORD_REFUSED=emby MEDIA_PASSWORD=secret
+    _expect_label "Existing setup" "not finished: Emby signs in" 1
+    # A setup that is kept needs no password
+    MEDIA_PASSWORD="" MEDIA_EXISTING_SET_UP=1 MEDIA_SEERR_SET_UP=1
+    _expect_label "Existing setup" "kept: Seerr is set up there" 1
+}
+test_media_label_fits_the_row_with_a_password_that_was_refused() {
+    # Every state there can be, once more for each server that can refuse a password
+    local refused existing use finished set_up server choice state signs_in row longest=0
+    : > "$HOME/.fake/rows"
+    for refused in jellyfin emby; do
+        for existing in 0 1; do for use in 0 1; do for finished in 0 1; do for set_up in 0 1; do
+            for server in "" plex jellyfin emby; do for choice in none plex jellyfin emby; do
+                for state in "" stopped ready; do for signs_in in 0 1; do
+                    MEDIA_HAS_EXISTING=$existing MEDIA_USE_EXISTING=$use MEDIA_EXISTING_SET_UP=$finished
+                    MEDIA_SEERR_SET_UP=$set_up MEDIA_SEERR_SERVER=$server MEDIA_CHOICE=$choice
+                    MEDIA_PLEX=$state MEDIA_JELLYFIN=$state MEDIA_EMBY=$state
+                    MEDIA_APPS=()
+                    [[ -z "$state" ]] || MEDIA_APPS=(plex jellyfin emby)
+                    # shellcheck disable=SC2034 # read by seerr.sh
+                    MEDIA_USER="" MEDIA_PASSWORD="" MEDIA_PASSWORD_REFUSED=$refused
+                    rm -rf "$HOME/.plex"
+                    if [[ "$signs_in" -eq 1 ]]; then
+                        # A name is kept when its password is refused
+                        MEDIA_USER=someone
+                        _plex_preferences 'PlexOnlineToken="abcdefghij0123456789"'
+                    fi
+                    _media_menu_label
+                    row="${MEDIA_LABEL_NAME:+$MEDIA_LABEL_NAME  }$MEDIA_LABEL_TEXT"
+                    printf '%s\n' "$row" >> "$HOME/.fake/rows"
+                    ((${#row} <= longest)) || longest=${#row}
+                    [[ "$MEDIA_LABEL_TEXT" != "password refused: type it again" || "$MEDIA_LABEL_OK" == "0" ]] ||
+                        _t_die "a refused password is shown as a sign-in that is ready"
+                done; done
+            done; done
+        done; done; done; done
+    done
+    ((longest <= 48)) || _t_die "the longest row is $longest columns wide"
+    t_eq 47 "$longest" "the longest row"
+    t_eq "Emby  password refused: type it again,Existing setup  password refused: type it again,Jellyfin  password refused: type it again" \
+        "$(grep -F 'refused' "$HOME/.fake/rows" | sort -u | paste -sd,)" "the rows that say it"
+}
 test_media_signin_ready() {
     ! _media_signin_ready || _t_die "nothing is chosen"
     _media_chosen plex
@@ -1157,6 +1238,8 @@ readonly BOX_PASSWORD="will be used to sign in to Seerr. Type the name and passw
 readonly BOX_NO_PASSWORD="Seerr cannot be set up by this script without the password. The apps are linked only once you have completed Seerr's setup yourself."
 readonly BOX_NONE_CHOSEN="No media server is chosen, so this script does not sign in. Set Seerr up in your browser: the apps are linked only after that."
 readonly BOX_NONE_RUNNING="No media server is running, so this script cannot sign in. Start one in the panel and open this screen again, or set Seerr up yourself."
+readonly BOX_REFUSED="did not accept the name or the password, and the password was forgotten. Type it again, or this script cannot set Seerr up."
+readonly BOX_SET_ASIDE='"Install Seerr" or "Reinstall / Update" replaces the existing setup. Until one of them has run, "Configure Subpath Proxy" and "Auto-Configure Apps Now" are off the menu.'
 
 # Show the screen and press these keys. What was printed is left in $HOME/out.
 # $1 = the keys, byte for byte
@@ -1215,6 +1298,12 @@ _highlighted() {
 # Print how many boxes a drawing has  $1 = which drawing (optional)
 _boxes() {
     _drawing "${1:-last}" | grep -ac "$G_TL"
+}
+
+# Print the texts of the boxes of a drawing on one line, each row behind the one before it, so that
+# a text that was folded for the terminal reads as it was written  $1 = which drawing (optional)
+_unfolded() {
+    _drawing "${1:-last}" | sed -n "s/^  $G_VT  //p" | paste -sd' '
 }
 
 # Stop unless a server's row has its mark  $1 = the server's name  $2 = chosen or not  $3 = which drawing
@@ -1945,12 +2034,164 @@ test_screen_fits_24_rows_of_80_columns_at_its_largest() {
     _expect_size 24 "3 2"
     _screen "$K_UP${K_CLEAR}$K_SHOW"
     _expect_size 24 "3 2"
-    # The same with all three running and Emby chosen, and with a setup that was finished, set aside
+    # The same with a password that was refused, which the box of the missing password says
+    MEDIA_USER=someone MEDIA_PASSWORD_REFUSED=jellyfin
+    _screen ""
+    t_contains "$(_unfolded)" "Jellyfin $BOX_REFUSED"
+    _expect_size 24 "3 2"
+    MEDIA_PASSWORD_REFUSED=""
+    # The same with all three running and Emby chosen, and with a setup that was finished, set aside:
+    # what is said of that has no rows left for a box of its own, so one box says all three things
     fake_media plex 9030 active enabled
     MEDIA_EXISTING_SET_UP=1 MEDIA_SEERR_SET_UP=1 MEDIA_USE_EXISTING=0
     _screen "$K_DOWN$K_DOWN "
     t_contains "$(_drawing)" "Emby will be used"
-    _expect_size 24 "3 2"
+    t_contains "$(_unfolded)" "Emby $BOX_PASSWORD $BOX_NO_PASSWORD $BOX_SET_ASIDE"
+    _expect_size 24 "8"
+    MEDIA_PASSWORD_REFUSED=emby
+    _screen "$K_DOWN$K_DOWN "
+    t_contains "$(_unfolded)" "Emby $BOX_PASSWORD Emby $BOX_REFUSED $BOX_SET_ASIDE"
+    _expect_size 24 "8"
+}
+
+# While "Use the existing setup" is not ticked the screen says what that means: which actions set the
+# setup aside, and that the two actions about the Seerr in use are off the menu until then. It is a
+# text of the box that the screen shows anyway, and takes the tick's word at once.
+test_screen_says_which_actions_set_the_existing_setup_aside() {
+    fake_media plex 9030 active enabled
+    fake_media jellyfin 11104 active enabled
+    _plex_preferences "PlexOnlineToken=\"$PLEX_TOKEN\""
+    MEDIA_HAS_EXISTING=1 MEDIA_EXISTING_SET_UP=0 MEDIA_SEERR_SET_UP=0
+    _screen ""
+    [[ "$(_drawing)" != *"off the menu"* && "$(_drawing)" != *"replaces the existing setup"* ]] ||
+        _t_die "said while the existing setup is used: [$(_drawing)]"
+    # Up to the row of the existing setup, and Space takes the tick away
+    _screen "$K_UP "
+    t_contains "$(_drawing)" "$BOX_PLEX"
+    t_contains "$(_drawing)" "$BOX_SET_ASIDE"
+    t_contains "$(_drawing)" '"Install Seerr" or "Reinstall / Update" replaces the existing setup.'
+    t_contains "$(_drawing)" 'Until one of them has run, "Configure Subpath Proxy" and "Auto-Configure Apps Now" are off the menu.'
+    t_eq 1 "$(_boxes)" "boxes"
+    t_eq 1 "$(_drawing | grep -ac 'INFO')" "the box of a Plex that signs in"
+    # And gives it back
+    _screen "$K_UP  "
+    [[ "$(_drawing)" != *"off the menu"* ]] || _t_die "still said with the tick back: [$(_drawing)]"
+    # A setup that was finished, and every other thing the screen can say under it
+    MEDIA_EXISTING_SET_UP=1 MEDIA_SEERR_SET_UP=1 MEDIA_USE_EXISTING=0
+    _screen ""
+    t_contains "$(_drawing)" "$BOX_PLEX"
+    t_contains "$(_drawing)" "$BOX_SET_ASIDE"
+    rm -rf "$HOME/.plex"
+    _screen ""
+    t_contains "$(_drawing)" "$BOX_NO_TOKEN"
+    t_contains "$(_drawing)" "$BOX_SET_ASIDE"
+    t_eq 1 "$(_boxes)" "boxes"
+    _screen " "
+    t_contains "$(_drawing)" "$BOX_NONE_CHOSEN"
+    t_contains "$(_drawing)" "$BOX_SET_ASIDE"
+    t_eq 1 "$(_boxes)" "boxes"
+    MEDIA_PASSWORD=secret
+    _screen "$K_DOWN "
+    t_contains "$(_drawing)" "Jellyfin $BOX_PASSWORD"
+    t_contains "$(_drawing)" "$BOX_SET_ASIDE"
+    t_eq 1 "$(_boxes)" "boxes"
+    [[ "$(_drawing)" != *"$BOX_NO_PASSWORD"* ]] || _t_die "a password is said to be missing: [$(_drawing)]"
+    fake_media plex 9030 inactive disabled
+    fake_media jellyfin 11104 inactive disabled
+    _screen ""
+    t_contains "$(_drawing)" "$BOX_NONE_RUNNING"
+    t_contains "$(_drawing)" "$BOX_SET_ASIDE"
+    t_eq 1 "$(_boxes)" "boxes"
+    rm "$HOME/.install/.plex.lock" "$HOME/.install/.jellyfin.lock"
+    _screen ""
+    t_contains "$(_drawing)" "$BOX_NO_SERVER"
+    t_contains "$(_drawing)" "$BOX_SET_ASIDE"
+    t_eq 1 "$(_boxes)" "boxes"
+    # Without an existing setup there is nothing to set aside, whatever the tick was left as
+    MEDIA_HAS_EXISTING=0
+    _screen ""
+    [[ "$(_drawing)" != *"off the menu"* ]] || _t_die "said without an existing setup: [$(_drawing)]"
+}
+
+test_screen_fits_24_rows_of_80_columns_while_the_existing_setup_is_set_aside() {
+    _at_a_terminal
+    _three_servers
+    MEDIA_HAS_EXISTING=1 MEDIA_EXISTING_SET_UP=1 MEDIA_SEERR_SET_UP=1 MEDIA_USE_EXISTING=0
+    # Plex without its token, and with it
+    _screen ""
+    t_contains "$(_unfolded)" "$BOX_NO_TOKEN $BOX_SET_ASIDE"
+    _expect_size 19 "6"
+    _plex_preferences "PlexOnlineToken=\"$PLEX_TOKEN\""
+    _screen ""
+    t_contains "$(_unfolded)" "$BOX_PLEX $BOX_SET_ASIDE"
+    _expect_size 18 "5"
+    # None chosen
+    _screen " "
+    t_contains "$(_unfolded)" "$BOX_NONE_CHOSEN $BOX_SET_ASIDE"
+    _expect_size 18 "5"
+    # Jellyfin without a password, which is the largest the screen gets, and with one
+    _screen "$K_DOWN "
+    t_contains "$(_unfolded)" "Jellyfin $BOX_PASSWORD $BOX_NO_PASSWORD $BOX_SET_ASIDE"
+    _expect_size 24 "8"
+    MEDIA_PASSWORD=secret
+    _screen "$K_DOWN "
+    t_contains "$(_unfolded)" "Jellyfin $BOX_PASSWORD $BOX_SET_ASIDE"
+    _expect_size 22 "6"
+    MEDIA_PASSWORD=""
+    # No server runs, and no server at all
+    fake_media plex 9030 inactive disabled
+    fake_media jellyfin 11229 inactive disabled
+    fake_media emby 8096 inactive disabled
+    _screen ""
+    t_contains "$(_unfolded)" "$BOX_NONE_RUNNING $BOX_SET_ASIDE"
+    _expect_size 18 "5"
+    rm "$HOME/.install/.plex.lock" "$HOME/.install/.jellyfin.lock" "$HOME/.install/.emby.lock"
+    _screen ""
+    t_contains "$(_unfolded)" "$BOX_NO_SERVER $BOX_SET_ASIDE"
+    _expect_size 16 "6"
+}
+
+# A password that was refused stays refused until one is typed again and kept, or another server or
+# none is chosen. Where it is missing the screen says that it was refused.
+test_screen_a_password_that_is_typed_again_is_no_longer_refused() {
+    fake_media jellyfin 11104 active enabled
+    fake_media emby 8096 active enabled
+    _t_refused() {
+        MEDIA_CHOICE=jellyfin MEDIA_CHOICE_BY_USER=1 MEDIA_USER=someone MEDIA_PASSWORD="" MEDIA_PASSWORD_REFUSED=jellyfin
+    }
+    _t_refused
+    _screen ""
+    t_contains "$(_drawing)" "Jellyfin $BOX_REFUSED"
+    [[ "$(_drawing)" != *"$BOX_NO_PASSWORD"* ]] || _t_die "the box of a password that was never typed: [$(_drawing)]"
+    t_eq 2 "$(_boxes)" "boxes"
+    t_contains "$(_highlighted)" "Password"
+    t_eq "jellyfin" "$MEDIA_PASSWORD_REFUSED" "after input that ended"
+    # Cancelled, and kept without a password: it has not been typed again
+    _screen "new$K_ESC"
+    t_eq "|jellyfin" "$MEDIA_PASSWORD|$MEDIA_PASSWORD_REFUSED" "after Esc"
+    _screen $'\n'
+    t_eq "|jellyfin" "$MEDIA_PASSWORD|$MEDIA_PASSWORD_REFUSED" "after Enter without a password"
+    # While one is typed the box goes (Tab draws the screen again), and Enter keeps it
+    _screen "new$K_TAB"
+    [[ "$(_drawing)" != *"$BOX_REFUSED"* ]] || _t_die "still said to be refused while one is typed: [$(_drawing)]"
+    t_eq 1 "$(_boxes)" "boxes"
+    t_eq "|jellyfin" "$MEDIA_PASSWORD|$MEDIA_PASSWORD_REFUSED" "typed and not kept"
+    _screen $'new\n'
+    t_eq "new|" "$MEDIA_PASSWORD|$MEDIA_PASSWORD_REFUSED" "after a password was typed and kept"
+    # Another server: up from the password over the name to Emby, Space, Enter
+    _t_refused
+    _screen "$K_UP$K_UP "$'\n'
+    t_eq "emby||" "$MEDIA_CHOICE|$MEDIA_PASSWORD|$MEDIA_PASSWORD_REFUSED" "after another server was chosen"
+    t_contains "$(_drawing)" "$BOX_NO_PASSWORD"
+    # None: up to Jellyfin, Space, Enter
+    _t_refused
+    _screen "$K_UP$K_UP$K_UP "$'\n'
+    t_eq "none|" "$MEDIA_CHOICE|$MEDIA_PASSWORD_REFUSED" "after the server was switched off"
+    # A password that another server refused is not this one's
+    _t_refused
+    MEDIA_PASSWORD_REFUSED=emby
+    _screen ""
+    t_contains "$(_drawing)" "$BOX_NO_PASSWORD"
 }
 
 test_screen_writes_nothing_to_the_log_or_the_record() {
@@ -2759,16 +3000,13 @@ test_signin_does_not_call_seerr_stopped_where_the_listeners_cannot_be_read() {
 }
 
 test_signin_does_not_call_a_seerr_stopped_whose_service_runs() {
-    # The service runs or is starting, and nothing listens yet
-    local state
+    # The service runs, and nothing listens yet
     _signin_plex
     _seerr_answers plex 1
     rm "$HOME/.fake/listen"
-    for state in active activating; do
-        rm -rf "$HOME/.fake/sent"
-        fake_unit seerr "$state" enabled "$SEERR_PID"
-        _expect_not_sent_to_a_stranger
-    done
+    fake_unit seerr active enabled "$SEERR_PID"
+    _expect_not_sent_to_a_stranger
+    t_eq 1 "$(grep -c '^ss ' "$HOME/.fake/calls")" "times the listeners were read"
 }
 
 test_signin_says_that_seerr_is_not_running_when_it_stops_before_the_sign_in() {
@@ -2790,6 +3028,150 @@ test_signin_says_that_seerr_is_not_running_when_it_stops_before_the_sign_in() {
     _expect_sent "GET /settings/public"
     t_not_called '/api/v1/auth/'
     _expect_no_secret plextoken0123456789a
+}
+
+# --- A Seerr that keeps stopping as it starts ---
+# systemd starts a Seerr that ended again, and calls it "activating" in between and while it starts.
+# Nothing listens then, so no program answers there: the box says that Seerr is starting or keeps
+# stopping, and where its log is. One that systemd gave up on is "failed": starting it again fails
+# again, so its box names the log too.
+
+# Check the box of a sign-in that found Seerr starting
+_expect_seerr_starting() {
+    _expect_failed
+    t_contains "$(_said)" "Seerr is starting, or keeps stopping as it starts, so this script did not sign in to it"
+    t_contains "$(_said)" "Wait a minute, then run this again. If Seerr does not come up, check $HOME/.logs/seerr-runtime.log"
+    [[ "$(_said)" != *"Could not confirm"* && "$(_said)" != *"Seerr is not running"* ]] ||
+        _t_die "a program on the port was spoken of, or Seerr was called stopped: [$(_said)]"
+}
+
+test_signin_says_that_a_seerr_which_keeps_stopping_is_starting() {
+    # Between two starts the service has no process; while it starts it has one that does not listen yet
+    local pid
+    _signin_plex
+    _seerr_answers plex 1
+    rm "$HOME/.fake/listen"
+    for pid in 0 "$SEERR_PID"; do
+        fake_unit seerr activating enabled "$pid"
+        : > "$HOME/.fake/calls"
+        _signin
+        _expect_seerr_starting
+        _expect_sent
+        t_not_called '^curl '
+        t_eq 1 "$(grep -c '^ss ' "$HOME/.fake/calls")" "times the listeners were read, with process $pid"
+    done
+    _expect_no_secret plextoken0123456789a
+}
+
+test_signin_with_a_password_says_that_a_seerr_which_keeps_stopping_is_starting() {
+    _signin_jellyfin jellyfin 11104
+    _seerr_answers jellyfin 2
+    fake_unit seerr activating enabled
+    rm "$HOME/.fake/listen"
+    : > "$HOME/.fake/calls"
+    _signin
+    _expect_seerr_starting
+    _expect_sent
+    t_not_called '^curl '
+    t_eq "pass-WORD-123" "$MEDIA_PASSWORD" "the password is kept"
+    _expect_no_secret pass-WORD-123
+}
+
+test_signin_points_a_seerr_that_failed_to_its_log() {
+    _signin_plex
+    _seerr_answers plex 1
+    fake_unit seerr failed enabled
+    rm "$HOME/.fake/listen"
+    : > "$HOME/.fake/calls"
+    _signin
+    _expect_seerr_not_running
+    t_contains "$(_said)" "then run this again. If it stops again, check $HOME/.logs/seerr-runtime.log"
+    t_eq 1 "$(grep -c '^ss ' "$HOME/.fake/calls")" "times the listeners were read"
+    # One that was stopped has not failed, and is told nothing of a log
+    fake_unit seerr inactive enabled
+    : > "$HOME/.fake/calls"
+    _signin
+    _expect_seerr_not_running
+    [[ "$(_said)" != *"seerr-runtime.log"* ]] || _t_die "a Seerr that was stopped is pointed to its log: [$(_said)]"
+    t_eq 1 "$(grep -c '^ss ' "$HOME/.fake/calls")" "times the listeners were read"
+}
+
+test_signin_not_to_a_stranger_on_the_port_whatever_the_service_of_seerr_says() {
+    # Something answers there, and it is not Seerr: the box says so, as it did
+    local state pid
+    _signin_plex
+    _seerr_answers plex 1
+    for state in activating failed inactive; do
+        for pid in 0 "$SEERR_PID"; do
+            rm -rf "$HOME/.fake/listen" "$HOME/.fake/sent"
+            fake_unit seerr "$state" enabled "$pid"
+            fake_listen 12345 - 1 10.0.0.5
+            _expect_not_sent_to_a_stranger
+            [[ "$(_said)" != *"is starting"* && "$(_said)" != *"seerr-runtime.log"* ]] ||
+                _t_die "$state, process $pid: [$(_said)]"
+            t_eq 1 "$(grep -c '^ss ' "$HOME/.fake/calls")" "times the listeners were read: $state, process $pid"
+        done
+    done
+    # Nor is a Seerr called starting where the listeners cannot be read
+    fake_unit seerr activating enabled
+    rm -rf "$HOME/.fake/listen" "$HOME/.fake/sent"
+    # shellcheck disable=SC2329 # called by seerr.sh
+    ss() {
+        _t_record "ss $*"
+        return 1
+    }
+    _expect_not_sent_to_a_stranger
+    t_eq 1 "$(grep -c '^ss ' "$HOME/.fake/calls")" "times the listeners were asked for"
+}
+
+# What the check read of the listeners is left for whoever says why it failed, so that the listeners
+# are read once: what is said is said of what the check saw
+test_media_seerr_listens_leaves_what_it_read() {
+    _signin_seerr
+    _media_seerr_listens || _t_die "Seerr is the listener"
+    t_eq "1" "$MEDIA_SEERR_LISTENERS_READ"
+    t_contains "$MEDIA_SEERR_LISTENERS" "pid=$SEERR_PID,"
+    t_eq 1 "$(wc -l <<< "$MEDIA_SEERR_LISTENERS")" "listeners that count"
+    ! _media_seerr_nothing_listens || _t_die "Seerr listens"
+    # A stranger beside it, and one at another address, which does not count
+    fake_listen 12345 - 1 10.0.0.5
+    fake_listen 12345 - 1 127.0.0.1
+    ! _media_seerr_listens || _t_die "a stranger listens beside Seerr"
+    t_eq "1|2" "$MEDIA_SEERR_LISTENERS_READ|$(wc -l <<< "$MEDIA_SEERR_LISTENERS")"
+    # Nothing listens
+    rm "$HOME/.fake/listen"
+    ! _media_seerr_listens || _t_die "nothing listens"
+    t_eq "1|" "$MEDIA_SEERR_LISTENERS_READ|$MEDIA_SEERR_LISTENERS"
+    : > "$HOME/.fake/calls"
+    _media_seerr_nothing_listens || _t_die "nothing listens, and that was read"
+    t_not_called '^ss '
+    # A list that cannot be read says nothing
+    # shellcheck disable=SC2329 # called by seerr.sh
+    ss() {
+        _t_record "ss $*"
+        printf 'LISTEN 0 511 10.0.0.5:12345 0.0.0.0:* users:(("node",pid=%s,fd=21))\n' "$SEERR_PID"
+        return 1
+    }
+    ! _media_seerr_listens || _t_die "the listeners cannot be read"
+    t_eq "0|" "$MEDIA_SEERR_LISTENERS_READ|$MEDIA_SEERR_LISTENERS"
+    : > "$HOME/.fake/calls"
+    ! _media_seerr_nothing_listens || _t_die "a list that cannot be read does not say that nothing listens"
+    t_not_called '^ss '
+    # A service without a process ends the check before the listeners are read: they are read where
+    # they are asked for, once
+    # shellcheck disable=SC2329 # called by seerr.sh
+    ss() { _t_ss "$@"; }
+    fake_unit seerr inactive enabled
+    : > "$HOME/.fake/calls"
+    ! _media_seerr_listens || _t_die "the service has no process"
+    t_eq "" "$MEDIA_SEERR_LISTENERS_READ" "not read"
+    t_not_called '^ss '
+    _media_seerr_nothing_listens || _t_die "nothing listens"
+    _media_seerr_nothing_listens || _t_die "nothing listens, asked again"
+    t_eq 1 "$(grep -c '^ss ' "$HOME/.fake/calls")" "times the listeners were read"
+    local out
+    out="$(_media_seerr_listens 2>&1; _media_seerr_nothing_listens 2>&1)"
+    t_eq "" "$out" "what was printed"
 }
 
 # --- A listener on the same port at another address ---
@@ -3455,6 +3837,174 @@ test_signin_jellyfin_answers_401() {
     _jellyfin_refuses jellyfin 401 '{"message":"INVALID_CREDENTIALS"}'
     t_contains "$(_said)" "Jellyfin did not accept the name or the password (HTTP 401: INVALID_CREDENTIALS)"
     t_contains "$(_said)" "Open Media Server on the menu and type the password again."
+}
+
+# --- A password that the media server refused is forgotten ---
+# At once, in the process that made the sign-in, so that nothing of the same action sends it again.
+# The name is kept. Any other failure leaves the password as it was.
+
+test_signin_forgets_a_password_that_the_server_refused() {
+    _jellyfin_refuses jellyfin 401 '{"message":"INVALID_CREDENTIALS"}'
+    t_eq "|someone|jellyfin" "$MEDIA_PASSWORD|$MEDIA_USER|$MEDIA_PASSWORD_REFUSED"
+    ! _media_signin_ready || _t_die "a sign-in is still ready"
+    ! _media_links_allowed || _t_die "the apps may still be linked"
+    _expect_no_secret pass-WORD-123
+    # What follows in the same action has no password to send
+    rm -rf "$HOME/.fake/sent"
+    : > "$HOME/.fake/calls"
+    _signin
+    t_eq 1 "$RC"
+    t_contains "$(_said)" "This script has no sign-in with a media server ready"
+    _expect_sent
+    t_not_called '^curl '
+}
+
+test_signin_forgets_a_password_that_emby_refused() {
+    _jellyfin_refuses emby 401 '{"message":"INVALID_CREDENTIALS"}'
+    t_contains "$(_said)" "Emby did not accept the name or the password (HTTP 401: INVALID_CREDENTIALS)"
+    t_eq "|someone|emby" "$MEDIA_PASSWORD|$MEDIA_USER|$MEDIA_PASSWORD_REFUSED"
+    _expect_no_secret pass-WORD-123
+}
+
+test_signin_keeps_a_password_that_was_not_refused() {
+    local reply status
+    _signin_jellyfin jellyfin 11104
+    _seerr_answers jellyfin 2
+    # A name that is no administrator's, a Seerr that has another, an error, a server that does not
+    # answer Seerr, and a Seerr that goes silent
+    for reply in '403 {"message":"NOT_ADMIN"}' '403 {"message":"Access denied."}' '500 {"message":"boom"}' \
+        '500 {"message":"CONNECTION_ERROR"}' '500 {"error":"No hostname provided."}' '400 {"message":"401"}' '000 '; do
+        status="${reply%% *}"
+        rm -rf "$HOME/.fake/sent"
+        fake_http 'GET /api/v1/settings/public$' 200 '{"initialized":false,"mediaServerType":4}'
+        fake_http 'POST /api/v1/auth/jellyfin$' "$status" "${reply#* }"
+        _signin
+        _expect_failed
+        _expect_sent "GET /settings/public" "POST /auth/jellyfin"
+        t_eq "pass-WORD-123|" "$MEDIA_PASSWORD|$MEDIA_PASSWORD_REFUSED" "after [$reply]"
+        _media_signin_ready || _t_die "the sign-in is no longer ready after [$reply]"
+    done
+    # A Seerr that could not be confirmed, and a server that does not run
+    rm -rf "$HOME/.fake/sent" "$HOME/.fake/listen"
+    fake_listen 12345 - 1 10.0.0.5
+    _signin
+    _expect_failed
+    t_eq "pass-WORD-123|" "$MEDIA_PASSWORD|$MEDIA_PASSWORD_REFUSED" "a Seerr that could not be confirmed"
+    rm "$HOME/.fake/listen"
+    fake_listen 12345 node "$SEERR_PID" 10.0.0.5
+    fake_media jellyfin 11104 inactive enabled
+    _signin
+    _expect_failed
+    t_contains "$(_said)" "Jellyfin is not running"
+    t_eq "pass-WORD-123|" "$MEDIA_PASSWORD|$MEDIA_PASSWORD_REFUSED" "a server that does not run"
+}
+
+test_signin_with_plex_forgets_no_password() {
+    # Plex signs in with its token: a 401 says nothing about a password that was typed for another server
+    _signin_plex
+    _seerr_answers plex 1
+    fake_http 'POST /api/v1/auth/plex$' 401 '{"message":"INVALID_CREDENTIALS"}'
+    # shellcheck disable=SC2034 # read by seerr.sh
+    MEDIA_USER="someone" MEDIA_PASSWORD="pass-WORD-123"
+    _signin
+    _expect_failed
+    t_eq "pass-WORD-123|" "$MEDIA_PASSWORD|$MEDIA_PASSWORD_REFUSED"
+}
+
+# The process of an action is not the process of the menu, which holds a copy of the password of
+# its own. It is told through a file that holds one word and no secret, which it makes before the
+# action and reads and removes after it.
+test_signin_tells_the_process_of_the_menu_that_the_password_was_refused() {
+    _signin_jellyfin jellyfin 11104
+    _seerr_answers jellyfin 2
+    fake_http 'POST /api/v1/auth/jellyfin$' 401 '{"message":"INVALID_CREDENTIALS"}'
+    _mark_replies
+    _media_refused_open
+    local file="$MEDIA_REFUSED_FILE"
+    t_file "$file"
+    t_eq "$HOME/.logs|600|700|" "${file%/*}|$(stat -c %a "$file")|$(stat -c %a "$HOME/.logs")|$(cat "$file")"
+    # The process of an action, which ends as a run does: what it sets ends with it, and it leaves
+    # the file to the process that made it
+    ( trap _cleanup EXIT; _media_bootstrap ) > "$HOME/.fake/said" 2>&1
+    t_eq "pass-WORD-123|" "$MEDIA_PASSWORD|$MEDIA_PASSWORD_REFUSED" "before the file is read"
+    t_eq "refused" "$(cat "$file")" "the file"
+    _media_refused_read
+    t_eq "|someone|jellyfin" "$MEDIA_PASSWORD|$MEDIA_USER|$MEDIA_PASSWORD_REFUSED" "once the file is read"
+    t_nofile "$file"
+    t_eq "" "$MEDIA_REFUSED_FILE"
+    _expect_no_secret pass-WORD-123
+    # Read once more, there is nothing to read
+    MEDIA_PASSWORD="another" MEDIA_PASSWORD_REFUSED=""
+    _media_refused_read
+    t_eq "another|" "$MEDIA_PASSWORD|$MEDIA_PASSWORD_REFUSED"
+}
+
+test_signin_that_fails_otherwise_tells_the_process_of_the_menu_nothing() {
+    _signin_jellyfin jellyfin 11104
+    _seerr_answers jellyfin 2
+    fake_http 'POST /api/v1/auth/jellyfin$' 403 '{"message":"NOT_ADMIN"}'
+    _mark_replies
+    _media_refused_open
+    local file="$MEDIA_REFUSED_FILE"
+    ( trap _cleanup EXIT; _media_bootstrap ) > "$HOME/.fake/said" 2>&1
+    t_eq "" "$(cat "$file")" "the file"
+    _media_refused_read
+    t_eq "pass-WORD-123|" "$MEDIA_PASSWORD|$MEDIA_PASSWORD_REFUSED"
+    t_nofile "$file"
+    # Only the one word counts
+    _media_refused_open
+    printf 'refused or not\n' > "$MEDIA_REFUSED_FILE"
+    _media_refused_read
+    t_eq "pass-WORD-123|" "$MEDIA_PASSWORD|$MEDIA_PASSWORD_REFUSED"
+    # A file that the action took away says nothing either
+    _media_refused_open
+    rm "$MEDIA_REFUSED_FILE"
+    _media_refused_read
+    t_eq "pass-WORD-123||" "$MEDIA_PASSWORD|$MEDIA_PASSWORD_REFUSED|$MEDIA_REFUSED_FILE"
+}
+
+test_signin_without_a_file_to_tell_the_menu_forgets_the_password_all_the_same() {
+    _signin_jellyfin jellyfin 11104
+    _seerr_answers jellyfin 2
+    fake_http 'POST /api/v1/auth/jellyfin$' 401 '{"message":"INVALID_CREDENTIALS"}'
+    # shellcheck disable=SC2329 # called by seerr.sh
+    mktemp() {
+        [[ "$*" != *seerr-signin* ]] || return 1
+        command mktemp "$@"
+    }
+    _media_refused_open
+    t_eq "" "$MEDIA_REFUSED_FILE"
+    _signin
+    _expect_failed
+    t_eq "|jellyfin" "$MEDIA_PASSWORD|$MEDIA_PASSWORD_REFUSED"
+    _media_refused_read
+    t_eq "" "$(find "$HOME/.logs" -name 'seerr-signin.*')"
+}
+
+# The file is removed by the process that made it, also when that ends before it read the file, and
+# one that a killed run left a day ago is removed by the next
+test_the_file_that_tells_the_menu_is_removed_however_the_run_ends() {
+    fx_none
+    ( trap _cleanup EXIT; _media_refused_open; printf '%s\n' "$MEDIA_REFUSED_FILE" > "$HOME/name"; exit 130 ) \
+        > "$HOME/out" 2>&1
+    t_eq 130 "$?"
+    [[ "$(< "$HOME/name")" == "$HOME/.logs/seerr-signin."* ]] || _t_die "no file was made: [$(< "$HOME/name")]"
+    t_nofile "$(< "$HOME/name")"
+    # The process of an action does not remove it as it ends
+    _media_refused_open
+    local file="$MEDIA_REFUSED_FILE"
+    ( trap _cleanup EXIT; exit 130 ) > "$HOME/out" 2>&1
+    t_file "$file"
+    # A second one takes the place of the first
+    : > "$HOME/.logs/seerr-signin.old"
+    touch -d '2 days ago' "$HOME/.logs/seerr-signin.old"
+    : > "$HOME/.logs/seerr-signin.other"
+    _media_refused_open
+    t_nofile "$file"; t_nofile "$HOME/.logs/seerr-signin.old"
+    t_file "$MEDIA_REFUSED_FILE"; t_file "$HOME/.logs/seerr-signin.other"
+    t_eq 2 "$(find "$HOME/.logs" -name 'seerr-signin.*' | wc -l | tr -d ' ')" "files"
+    _media_refused_drop
+    t_eq "seerr-signin.other|" "$(find "$HOME/.logs" -name 'seerr-signin.*' -printf '%f\n')|$MEDIA_REFUSED_FILE"
 }
 
 test_signin_jellyfin_user_is_no_administrator_of_the_server() {

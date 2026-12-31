@@ -586,7 +586,7 @@ test_chk_answers_without_a_port() {
 }
 
 test_chk_initialized() {
-    fx_ours standalone; _detect; CHK_MODE=0
+    _t_start
     fake_http /api/v1/settings/public 200 '{"initialized":true}';  _chk_reset; _chk_initialized; t_eq "pass" "$(_chk_state initialized)"
     fake_http /api/v1/settings/public 200 '{"initialized":false}'; _chk_reset; _chk_initialized; t_eq "na" "$(_chk_state initialized)"
     t_eq "not set up yet" "${CHK_DETAIL[0]}"
@@ -631,6 +631,110 @@ test_chk_initialized_asks_once_more() {
     }
     _t_check initialized pass
     t_called '^sleep 2$'
+}
+
+# Only this account's own seerr service is asked. While Seerr is down another account of the host can
+# listen on its port, and whatever answers there says nothing about Seerr's setup.
+_t_setup_was_not_asked() {
+    _t_check initialized unknown
+    t_eq "$1" "${CHK_DETAIL[0]}"
+    t_eq 1 "${CHK_CRITICAL[0]}"
+    t_not_called '^curl '
+    [[ "${CHK_FIX[0]}" != *"Restore Backup"* ]] || _t_die "a backup is to be restored: ${CHK_FIX[0]}"
+}
+
+test_chk_initialized_does_not_ask_another_program_on_the_port_of_seerr() {
+    fx_ours standalone; fake_unit seerr.service inactive enabled; fake_listen 12345 - 1 10.0.0.5; _detect
+    local said
+    for said in true false; do
+        : > "$HOME/.fake/calls"
+        fake_http /api/v1/settings/public 200 "{\"initialized\":$said}"
+        _t_setup_was_not_asked "could not tell: the program on port 12345 is not known to be this account's seerr service"
+        t_eq "Only this account's own seerr service is asked whether Seerr is set up: any other program on that port could answer anything." "${CHK_WHY[0]}"
+        t_eq 'check that Seerr was started by seerr.service (systemctl --user status seerr), which "Reinstall / Update" writes and starts, then open Status / Help again' "${CHK_FIX[0]}"
+    done
+}
+
+test_chk_initialized_does_not_ask_a_program_that_the_service_did_not_start() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; fake_listen 12345 node 999 10.0.0.5; _detect
+    fake_http /api/v1/settings/public 200 '{"initialized":true}'
+    _t_setup_was_not_asked "could not tell: the program on port 12345 is not known to be this account's seerr service"
+}
+
+test_chk_initialized_does_not_ask_while_the_listeners_cannot_be_read() {
+    _t_start
+    fake_http /api/v1/settings/public 200 '{"initialized":true}'
+    # shellcheck disable=SC2329 # called by seerr.sh
+    ss() { return 1; }
+    _t_setup_was_not_asked "could not tell: the program on port 12345 is not known to be this account's seerr service"
+}
+
+test_chk_initialized_of_a_seerr_that_is_stopped() {
+    fx_ours standalone; fake_unit seerr.service inactive enabled; _detect
+    fake_http /api/v1/settings/public 200 '{"initialized":true}'
+    _t_setup_was_not_asked "could not tell: Seerr is not running"
+    t_eq "Seerr is not running, so it was not asked whether it is set up." "${CHK_WHY[0]}"
+    t_eq 'start Seerr if it is not running (systemctl --user start seerr), then open Status / Help again' "${CHK_FIX[0]}"
+    # A service that neither runs nor is being started has no Seerr to wait for
+    t_not_called '^sleep '
+}
+
+# One that systemd gave up on is not running either, and nothing listens: no program is spoken of
+test_chk_initialized_of_a_seerr_that_failed() {
+    fx_ours standalone; fake_unit seerr.service failed enabled; _detect
+    fake_http /api/v1/settings/public 200 '{"initialized":true}'
+    _t_setup_was_not_asked "could not tell: Seerr is not running"
+    t_eq "Seerr is not running, so it was not asked whether it is set up." "${CHK_WHY[0]}"
+    t_eq 'start Seerr if it is not running (systemctl --user start seerr), then open Status / Help again' "${CHK_FIX[0]}"
+    t_not_called '^sleep '
+}
+
+# systemd starts a Seerr that ended again, and calls it "activating" in between and while it
+# starts. Nothing listens then, so there is no program on its port to speak of: the row says that
+# Seerr is starting or keeps stopping, and where its log is, as the sign-in does.
+test_chk_initialized_of_a_seerr_that_keeps_stopping_as_it_starts() {
+    # Between two starts the service has no process; while it starts it has one that does not listen yet
+    local pid
+    fx_ours standalone; _detect
+    fake_http /api/v1/settings/public 200 '{"initialized":true}'
+    for pid in 0 4242; do
+        fake_unit seerr.service activating enabled "$pid"
+        : > "$HOME/.fake/calls"
+        _t_setup_was_not_asked "could not tell: Seerr is starting, or keeps stopping as it starts"
+        t_eq "Seerr does not answer yet, so it was not asked whether it is set up." "${CHK_WHY[0]}"
+        t_eq "wait a minute, then open Status / Help again. If Seerr does not come up, check $HOME/.logs/seerr-runtime.log" "${CHK_FIX[0]}"
+        # It is waited for once, as a Seerr that is starting
+        t_eq 1 "$(grep -c '^sleep 2$' "$HOME/.fake/calls")" "waits, with process $pid"
+    done
+}
+
+# A program that does listen there is not this account's Seerr, whatever its service does
+test_chk_initialized_names_another_program_on_the_port_whatever_the_service_of_seerr_does() {
+    local state
+    fx_ours standalone; fake_listen 12345 - 1 10.0.0.5; _detect
+    fake_http /api/v1/settings/public 200 '{"initialized":true}'
+    for state in activating failed inactive; do
+        fake_unit seerr.service "$state" enabled
+        : > "$HOME/.fake/calls"
+        _t_setup_was_not_asked "could not tell: the program on port 12345 is not known to be this account's seerr service"
+    done
+    # Nor is a service that runs without listening called stopped or starting
+    rm "$HOME/.fake/listen"; fake_unit seerr.service active enabled 4242 0
+    : > "$HOME/.fake/calls"
+    _t_setup_was_not_asked "could not tell: the program on port 12345 is not known to be this account's seerr service"
+}
+
+# Seerr can come up between the two times it is looked for: it is then asked, and its word counts
+test_chk_initialized_asks_a_seerr_that_listens_the_second_time() {
+    _t_start
+    fake_http /api/v1/settings/public 200 '{"initialized":false}'
+    # shellcheck disable=SC2329 # called by seerr.sh
+    sleep() { _t_record "sleep $*"; fake_listen 12345 node 4242 10.0.0.5; }
+    # shellcheck disable=SC2329 # called by seerr.sh
+    ss() { _t_ss "$@"; }
+    _t_check initialized na
+    t_called '^sleep 2$'
+    t_eq 1 "$(grep -c '^curl ' "$HOME/.fake/calls")" "requests"
 }
 
 test_chk_linger() {

@@ -1343,3 +1343,317 @@ test_auto_config_that_linked_the_apps_leaves_no_word_of_its_sign_in_behind() {
     ( _fail "Could not do it. Nothing was changed." ) > "$HOME/out" 2>&1; t_eq 1 "$?"
     t_contains "$(t_shown < "$HOME/out")" "Could not do it. Nothing was changed."
 }
+
+# --- The keys of the apps in a Seerr that is not set up ----------------------------
+# An install of an earlier version of this script can hold the links to the apps in a Seerr that
+# nobody ever signed in to. Whoever signs in to it first would hold their keys. So the links are
+# taken out first, as a change of its own that is kept whatever the sign-in does, and made again
+# only once Seerr is set up.
+
+P_OLD_KEYS=(RADARRKEY0123456789 SONARRKEY0123456789 TAUTULLIKEY0123456789)
+
+# Links to the three apps in settings.json, as an earlier install wrote them  $1 = the file (default
+# settings.json)
+p_linked() {
+    local file="${1:-$(p_settings)}"
+    jq --arg r "${P_OLD_KEYS[0]}" --arg s "${P_OLD_KEYS[1]}" --arg t "${P_OLD_KEYS[2]}" '
+        .radarr = [{id: 0, name: "Radarr", hostname: "host.test", port: 443, apiKey: $r, useSsl: true, baseUrl: "/u/radarr",
+            activeProfileId: 7, activeProfileName: "Ultra", activeDirectory: "/data/m", is4k: false, isDefault: true}]
+        | .sonarr = [{id: 0, name: "Sonarr", hostname: "127.0.0.1", port: 8989, apiKey: $s, useSsl: false, is4k: false, isDefault: true}]
+        | .tautulli = {hostname: "127.0.0.1", port: 8181, apiKey: $t, useSsl: false, urlBase: "/u/tautulli"}
+        | .main.applicationTitle = "Mine"' "$file" > "$HOME/t" && mv "$HOME/t" "$file"
+}
+# Print the keys of the apps that a settings file holds  $1 = the file (default settings.json)
+p_app_keys() {
+    jq -r '[(.radarr // [])[].apiKey, (.sonarr // [])[].apiKey, .tautulli.apiKey] | map(select(. != null and . != "")) | join(",")' "${1:-$(p_settings)}"
+}
+# Fails when one of the keys from before is in a file  $@ = the files
+p_no_old_key_in() {
+    local key file
+    for key in "${P_OLD_KEYS[@]}"; do
+        for file in "$@"; do
+            [[ ! -f "$file" ]] || ! grep -qF -- "$key" "$file" || _t_die "$key is in $file"
+        done
+    done
+}
+# Print the backups an action took, oldest first  $1 = the action
+p_backups_of() {
+    local dir
+    while IFS= read -r dir; do
+        [[ "$(_manifest_get "$dir" ACTION)" != "$1" ]] || printf '%s\n' "$dir"
+    done < <(_backup_list) | sort
+}
+# The one box that says which links were taken out  $1 = the apps  $2 = the backup
+p_said_that_the_links_were_taken_out() {
+    local out; out="$(t_shown < "$HOME/out")"
+    t_eq "1" "$(grep -c 'were taken out of its settings' <<< "$out")" "boxes about the links"
+    t_contains "$out" "Seerr is not set up, so its links to these apps were taken out of its settings: $1."
+    t_contains "$out" "becomes its administrator, and would hold the API keys of the apps"
+    t_contains "$out" 'Once Seerr is set up, "Auto-Configure Apps" links them again.'
+    t_contains "$out" "The settings as they were are in the backup $2"
+}
+
+# Without a sign-in the action ends as before, once the links are out: and says what it did change
+test_auto_config_takes_the_links_out_of_a_seerr_that_is_not_set_up_before_it_refuses() {
+    p_running_ours standalone; p_radarr; p_not_set_up; p_linked
+    local ledger; ledger="$(p_sum "$HOME/.config/seerr/install.conf")"
+    # shellcheck disable=SC2154 # set by seerr.sh
+    printf 'before\n' > "$log"
+    ( trap _cleanup EXIT; _action_auto_config ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    local out b; out="$(t_shown < "$HOME/out")"; b="$(p_backups_of auto-config)"
+    t_eq "" "$(p_app_keys)"; p_no_old_key_in "$(p_settings)" "$HOME/out" "$log"
+    t_eq '[]|[]|{}|Mine|false' "$(jq -r '[(.radarr | tojson), (.sonarr | tojson), (.tautulli | tojson), .main.applicationTitle, (.public.initialized | tostring)] | join("|")' "$(p_settings)")"
+    # Backed up first, and written as every change is: Seerr stopped for it and started again
+    t_eq "1" "$(wc -l <<< "$b" | tr -d ' ')" "backups"; t_eq "${P_OLD_KEYS[0]},${P_OLD_KEYS[1]},${P_OLD_KEYS[2]}" "$(p_app_keys "$b/config-home/settings.json")"
+    t_called '^systemctl --user stop seerr$'; t_eq "active" "$(systemctl --user is-active seerr)"
+    p_said_that_the_links_were_taken_out "Radarr, Sonarr, Tautulli" "$b"
+    # That backup alone holds what was chosen for the apps: it is marked as one to keep
+    t_eq "1" "$(_manifest_get "$b" LINKS_TAKEN_OUT)" "the mark in the manifest"
+    t_contains "$(_backup_describe "$b")" "settings only  + the links to the apps"
+    # Then what it said before, but for "Nothing was changed."
+    t_contains "$out" "Seerr is not set up yet, so the apps were not linked. Complete its setup in your browser"
+    t_contains "$out" "The links to Radarr, Sonarr, Tautulli were taken out of Seerr's settings, and nothing else was changed."
+    [[ "$out" != *"Nothing was changed."* ]] || _t_die "it says that nothing was changed"
+    local taken refused; taken="$(p_row_of 'were taken out of its settings')"; refused="$(p_row_of 'Seerr is not set up yet, so the apps were not linked')"
+    [[ -n "$taken" && -n "$refused" && "$taken" -lt "$refused" ]] || _t_die "taken out at row [$taken], refused at row [$refused]"
+    # The tick is as it was, nothing was sent, and nothing is left behind
+    t_eq "$ledger" "$(p_sum "$HOME/.config/seerr/install.conf")"; t_not_called '/api/v1/auth/'
+    [[ "$out" != *"Radarr: added"* ]] || _t_die "an app was linked"
+    t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"; t_eq "" "$(find "$HOME/.config/seerr" -name '.seerr-work.*')"
+    t_boxes_stand_alone "$(cat "$HOME/out")"
+}
+
+# A Seerr that was down is started for settings without the links, as for any new settings: this
+# action goes on to its sign-in, or says what is left to do
+test_auto_config_starts_a_seerr_that_was_down_once_the_links_are_taken_out() {
+    fx_ours standalone; fake_unit seerr.service inactive enabled; p_answers 12345; p_radarr; p_not_set_up; p_linked
+    ( trap _cleanup EXIT; _action_auto_config ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_eq "" "$(p_app_keys)"; t_eq 1 "$(p_count '^systemctl --user start seerr$')"; t_eq "active" "$(systemctl --user is-active seerr)"
+    t_eq "" "$(grep -F 'left stopped' "$HOME/out" || true)"
+    t_contains "$(t_shown < "$HOME/out")" "Seerr is not set up yet, so the apps were not linked."
+}
+
+# With a sign-in ready: the links out, the sign-in, the links anew, in that order
+test_auto_config_takes_the_links_out_before_it_signs_in_and_links_the_apps_anew_afterwards() {
+    p_running_ours standalone; p_radarr; p_not_set_up; p_linked; p_plex_ready; fake_seerr_first_signin
+    _action_auto_config > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    # Radarr is linked as it is found now. What is not found now stays out.
+    t_eq "KEY1" "$(p_app_keys)"; p_no_old_key_in "$(p_settings)" "$HOME/out"
+    t_eq "true" "$(jq -r '.public.initialized' "$(p_settings)")"; t_eq 'false|true|false' "$(p_login_options)"
+    local b; b="$(p_backups_of auto-config | head -n 1)"
+    t_eq "2" "$(p_backups_of auto-config | wc -l | tr -d ' ')" "backups"
+    t_eq "${P_OLD_KEYS[0]},${P_OLD_KEYS[1]},${P_OLD_KEYS[2]}" "$(p_app_keys "$b/config-home/settings.json")"
+    p_said_that_the_links_were_taken_out "Radarr, Sonarr, Tautulli" "$b"
+    # Only the backup from before the links were taken out is one to keep, not that of the links made anew
+    t_eq "1|1" "$(_manifest_get "$b" LINKS_TAKEN_OUT)|$(grep -l '^LINKS_TAKEN_OUT=1$' "$BACKUP_ROOT"/*/manifest | wc -l | tr -d ' ')" "the mark, and the backups that have it"
+    local taken set_up linked
+    taken="$(p_row_of 'were taken out of its settings')"; set_up="$(p_row_of 'Seerr is set up with Plex')"; linked="$(p_row_of 'Radarr: added')"
+    [[ -n "$taken" && -n "$set_up" && -n "$linked" && "$taken" -lt "$set_up" && "$set_up" -lt "$linked" ]] ||
+        _t_die "taken out at row [$taken], set up at row [$set_up], linked at row [$linked]"
+    # Seerr was stopped for the write that took the links out before anything of the sign-in was sent
+    local stopped sent
+    stopped="$(grep -n -m1 '^systemctl --user stop seerr$' "$HOME/.fake/calls" | cut -d: -f1)"
+    sent="$(grep -n -m1 '^curl .*/api/v1/auth/plex$' "$HOME/.fake/calls" | cut -d: -f1)"
+    [[ -n "$stopped" && -n "$sent" && "$stopped" -lt "$sent" ]] || _t_die "stopped at call [$stopped], signed in at call [$sent]"
+    t_eq "0|0|" "$SETTINGS_LOGIN_DEFAULTS|$SETTINGS_UNLINK_APPS|$FAIL_KEPT_CHANGE"; t_eq "active" "$(systemctl --user is-active seerr)"
+    t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"; t_eq "" "$(find "$HOME/.config/seerr" -name '.seerr-work.*')"
+    t_boxes_stand_alone "$(cat "$HOME/out")"
+}
+
+# The links stay out when the sign-in fails: a Seerr that is still not set up holds no key
+test_auto_config_keeps_the_links_out_when_its_sign_in_fails() {
+    p_running_ours standalone; p_radarr; p_not_set_up; p_linked; p_plex_ready; fake_seerr_first_signin
+    fake_http 'POST /api/v1/auth/plex$' 500 '{"message":"boom"}'
+    _action_auto_config > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    local out; out="$(t_shown < "$HOME/out")"
+    t_contains "$out" "Seerr refused the sign-in with Plex (HTTP 500: boom)"
+    t_eq "" "$(p_app_keys)"; p_said_that_the_links_were_taken_out "Radarr, Sonarr, Tautulli" "$(p_backups_of auto-config)"
+    t_eq "1" "$(p_backups_of auto-config | wc -l | tr -d ' ')" "backups"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+    t_boxes_stand_alone "$(cat "$HOME/out")"
+}
+
+# A change that fails after the links were taken out is undone: they are back as they were
+test_auto_config_that_fails_after_the_links_were_taken_out_puts_them_back() {
+    p_running_ours standalone; p_radarr; p_not_set_up; p_linked; p_plex_ready; fake_seerr_first_signin
+    local before; before="$(p_sum "$(p_settings)")"
+    # Seerr does not start on settings without the links
+    systemctl() {
+        if [[ "$*" == "--user start seerr" ]] && ! grep -qF -- "${P_OLD_KEYS[0]}" "$(p_settings)"; then
+            fake_unit seerr.service failed enabled
+            return 1
+        fi
+        t_systemctl "$@"
+    }
+    ( trap _cleanup EXIT; _action_auto_config ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    local out; out="$(t_shown < "$HOME/out")"
+    t_contains "$out" "The change was undone"; t_eq "" "$(grep -F 'taken out' <<< "$out" || true)"
+    t_eq "$before" "$(p_sum "$(p_settings)")"; t_eq "active" "$(t_systemctl --user is-active seerr)"
+    t_not_called '/api/v1/auth/'; p_no_old_key_in "$HOME/out"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+    # That they are back, in a Seerr that is anybody's to take, is said with the undoing
+    t_eq "1" "$(grep -c "in Seerr's settings again" <<< "$out")" "rows about the links that are back"
+    t_contains "$out" "The links to Radarr, Sonarr, Tautulli are in Seerr's settings again, and Seerr is not set up: whoever signs in first becomes its administrator."
+    # The backup of a change that was undone is an ordinary one
+    t_eq "0" "$(grep -c '^LINKS_TAKEN_OUT=' "$(p_backups_of auto-config)/manifest")" "the mark in the manifest"
+    t_boxes_stand_alone "$(cat "$HOME/out")"
+}
+
+# What a change that is undone says of the links is read from the settings that were put back, and
+# only where that change had taken links out
+test_links_are_said_to_be_back_only_where_the_change_took_them_out_and_they_are_there() {
+    p_running_ours standalone; p_not_set_up; p_linked; _detect
+    TXN_UNLINKED=""
+    t_eq "" "$(_txn_links_put_back)" "after a change that took no link out"
+    TXN_UNLINKED="Radarr"
+    t_eq "Radarr, Sonarr, Tautulli" "$(_txn_links_put_back)" "the links in the settings that were put back"
+    p_edit '.sonarr = [] | .tautulli = {}'
+    t_eq "Radarr" "$(_txn_links_put_back)"
+    # A Seerr that is set up is nobody's to take, and settings without a link hold no key
+    p_edit '.public.initialized = true'
+    t_eq "" "$(_txn_links_put_back)" "of a Seerr that is set up"
+    p_edit '.public.initialized = false | .radarr = []'
+    t_eq "" "$(_txn_links_put_back)" "of settings without a link"
+    echo '{broken' > "$(p_settings)"
+    t_eq "0" "$(_txn_links_put_back; echo "$?")" "of settings that cannot be read"
+}
+
+# A Seerr that is set up has an administrator: its links are its own
+test_auto_config_keeps_the_links_of_a_seerr_that_is_set_up() {
+    p_running_ours standalone; p_no_apps; p_linked
+    local before; before="$(p_sum "$(p_settings)")"
+    _action_auto_config > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    t_eq "$before" "$(p_sum "$(p_settings)")"; t_contains "$(cat "$HOME/out")" "nothing to change"
+    t_eq "" "$(grep -F 'taken out' "$HOME/out" || true)"; p_nothing_changed
+}
+
+# Nothing says whether this one is set up, so nothing is taken out of it
+test_auto_config_keeps_the_links_of_a_seerr_whose_setup_could_not_be_read() {
+    p_running_ours standalone; p_radarr; p_linked
+    fake_http ":12345/api/v1/settings/public" 500 '{"message":"boom"}'
+    cp "$(p_settings)" "$HOME/.config/seerr/settings.old.json"; echo '{broken' > "$(p_settings)"
+    local old; old="$(p_sum "$HOME/.config/seerr/settings.old.json")"
+    ( trap _cleanup EXIT; _action_auto_config ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(t_shown < "$HOME/out")" "Could not tell whether Seerr is set up"
+    t_eq "{broken" "$(cat "$(p_settings)")"; t_eq "$old" "$(p_sum "$HOME/.config/seerr/settings.old.json")"; p_nothing_changed
+}
+
+# With nothing to take out the action refuses as it did
+test_auto_config_without_a_link_to_take_out_refuses_a_seerr_that_is_not_set_up_as_before() {
+    p_running_ours standalone; p_radarr; p_not_set_up
+    ( trap _cleanup EXIT; _action_auto_config ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    local out; out="$(t_shown < "$HOME/out")"
+    t_contains "$out" "Seerr is not set up yet, so the apps were not linked."; t_contains "$out" "Nothing was changed."
+    t_eq "" "$(grep -F 'taken out' <<< "$out" || true)"; p_nothing_changed
+}
+
+# Data in the app folder is carried over with the change that takes the links out, as by any change
+test_auto_config_takes_the_links_out_of_a_setup_in_the_app_folder_that_was_never_finished() {
+    p_running_base; p_radarr
+    fake_http ":2725/api/v1/settings/public" 200 '{"initialized":false,"mediaServerType":4}'
+    jq '.public.initialized = false' "$HOME/seerr/config/settings.json" > "$HOME/t" && mv "$HOME/t" "$HOME/seerr/config/settings.json"
+    p_linked "$HOME/seerr/config/settings.json"
+    ( trap _cleanup EXIT; _action_auto_config ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    local out b; out="$(t_shown < "$HOME/out")"; b="$(p_backups_of auto-config)"
+    t_eq "" "$(p_app_keys)"; t_eq "Mine|fx_base" "$(jq -r '.main.applicationTitle' "$(p_settings)")|$(cat "$HOME/.config/seerr/db/db.sqlite3")"
+    t_eq "${P_OLD_KEYS[0]},${P_OLD_KEYS[1]},${P_OLD_KEYS[2]}" "$(p_app_keys "$b/app-config/settings.json")"
+    p_said_that_the_links_were_taken_out "Radarr, Sonarr, Tautulli" "$b"
+    t_contains "$out" "Seerr is not set up yet, so the apps were not linked."
+    t_contains "$out" "Seerr's data was carried over to $HOME/.config/seerr, the links to Radarr, Sonarr, Tautulli were taken out of the settings, and nothing else was changed."
+    [[ "$out" != *"Nothing was changed."* ]] || _t_die "it says that nothing was changed"
+    t_eq "active" "$(systemctl --user is-active seerr)"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+    _detect; t_eq "home 0" "$DET_DATA_KIND $DET_LEGACY_HAS_DATA"
+}
+
+# --- The settings without the links, worked out on a copy ---------------------------
+
+test_settings_without_apps_takes_out_the_links_and_nothing_else() {
+    p_running_ours standalone; p_linked
+    local was; was="$(jq -cS 'del(.radarr, .sonarr, .tautulli)' "$(p_settings)")"
+    _settings_without_apps "$(p_settings)" > "$HOME/work.json"; t_eq 0 "$?"
+    t_eq '[]|[]|{}' "$(jq -r '[.radarr, .sonarr, .tautulli] | map(tojson) | join("|")' "$HOME/work.json")"
+    t_eq "$was" "$(jq -cS 'del(.radarr, .sonarr, .tautulli)' "$HOME/work.json")" "everything else"
+    p_no_old_key_in "$HOME/work.json"
+    # The file read is not touched, and a file that is no settings file gives nothing
+    t_eq "${P_OLD_KEYS[0]},${P_OLD_KEYS[1]},${P_OLD_KEYS[2]}" "$(p_app_keys)"
+    echo '{broken' > "$HOME/broken.json"
+    local out; out="$(_settings_without_apps "$HOME/broken.json" 2> /dev/null)"; t_eq "1|" "$?|$out"
+}
+
+test_settings_linked_apps_names_the_apps_that_are_linked() {
+    p_running_ours standalone
+    _settings_linked_apps "$(p_settings)" > "$HOME/apps"; t_eq "0|" "$?|$(cat "$HOME/apps")"
+    p_linked
+    t_eq "Radarr, Sonarr, Tautulli" "$(_settings_linked_apps "$(p_settings)")"
+    p_edit '.sonarr = [] | .tautulli = {"hostname": "", "apiKey": ""}'
+    t_eq "Radarr" "$(_settings_linked_apps "$(p_settings)")"
+    # Whatever stands where a link is kept counts, also a shape that Seerr does not write
+    p_edit '.radarr = [] | .tautulli = "TAUTULLIKEY0123456789" | .sonarr = {"apiKey": "x"}'
+    t_eq "Sonarr, Tautulli" "$(_settings_linked_apps "$(p_settings)")"
+    p_edit 'del(.radarr, .sonarr, .tautulli)'
+    t_eq "" "$(_settings_linked_apps "$(p_settings)")"
+    echo '{broken' > "$HOME/broken.json"
+    _settings_linked_apps "$HOME/broken.json" > /dev/null 2>&1; t_eq 1 "$?"
+    _settings_linked_apps "$HOME/none.json" > /dev/null 2>&1; t_eq 1 "$?"
+}
+
+# The settings a working copy is made of lose the links only while the run says so, and are given
+# none then, whatever was asked for
+test_auto_config_compute_takes_the_links_out_only_when_told() {
+    p_running_ours standalone; p_radarr; p_linked; p_edit '.sonarr = [] | .tautulli = {} | .public.initialized = false'
+    _auto_config_compute 0 0 "$(p_settings)" "$HOME/work.json"; t_eq 0 "$?"
+    t_eq "${P_OLD_KEYS[0]}|" "$(p_app_keys "$HOME/work.json")|$AUTO_UNLINKED"
+    SETTINGS_UNLINK_APPS=1
+    _auto_config_compute 0 1 "$(p_settings)" "$HOME/work.json"; t_eq 0 "$?"
+    t_eq "|Radarr" "$(p_app_keys "$HOME/work.json")|$AUTO_UNLINKED"
+    t_eq "0" "${#AUTO_NOTES[@]}" "notes about links"; t_not_called '^curl '
+    # Without a link there is nothing to take out
+    p_edit '.radarr = []'
+    _auto_config_compute 0 0 "$(p_settings)" "$HOME/work.json"; t_eq 0 "$?"
+    t_eq "" "$AUTO_UNLINKED"; t_eq "$(jq -cS . "$(p_settings)")" "$(jq -cS . "$HOME/work.json")" "the settings worked out"
+}
+
+# Settings that say "set up" by the time they are worked out are those of a Seerr that has an
+# administrator, whatever Seerr said when the run looked: their links stay, and none is named
+test_auto_config_compute_takes_no_link_out_of_settings_that_say_set_up() {
+    p_running_ours standalone; p_radarr; p_linked
+    local keys="${P_OLD_KEYS[0]},${P_OLD_KEYS[1]},${P_OLD_KEYS[2]}"
+    t_eq "true" "$(jq -r '.public.initialized' "$(p_settings)")"
+    SETTINGS_UNLINK_APPS=1
+    _auto_config_compute 0 1 "$(p_settings)" "$HOME/work.json"; t_eq 0 "$?"
+    t_eq "$keys|" "$(p_app_keys "$HOME/work.json")|$AUTO_UNLINKED"
+    t_eq "$(jq -cS . "$(p_settings)")" "$(jq -cS . "$HOME/work.json")" "the settings worked out"
+    # No app is linked either, whatever was asked for: nothing says who set this Seerr up
+    t_eq "0" "${#AUTO_NOTES[@]}" "notes about links"; t_not_called '^curl '
+    # The same settings, not set up: out they go
+    p_edit '.public.initialized = false'
+    _auto_config_compute 0 1 "$(p_settings)" "$HOME/work.json"; t_eq 0 "$?"
+    t_eq "|Radarr, Sonarr, Tautulli" "$(p_app_keys "$HOME/work.json")|$AUTO_UNLINKED"
+    # And settings without a word on the setup are not set up
+    p_edit 'del(.public)'
+    _auto_config_compute 0 1 "$(p_settings)" "$HOME/work.json"; t_eq 0 "$?"
+    t_eq "|Radarr, Sonarr, Tautulli" "$(p_app_keys "$HOME/work.json")|$AUTO_UNLINKED"
+    # Settings that are made those of a new Seerr lose their links whatever they say
+    p_edit '.public.initialized = true'
+    SETTINGS_UNLINK_APPS=0 SETTINGS_AS_NEW=1
+    _auto_config_compute 0 1 "$(p_settings)" "$HOME/work.json"; t_eq 0 "$?"
+    t_eq "|Radarr, Sonarr, Tautulli|false" "$(p_app_keys "$HOME/work.json")|$AUTO_UNLINKED|$(jq -r '.public.initialized' "$HOME/work.json")"
+}
+
+# Seerr is set up while this runs: it said "not set up" when it was asked, and its settings say
+# "set up" by the time they are written. The links are its administrator's by then, and stay.
+test_auto_config_takes_no_link_out_of_a_seerr_that_is_set_up_by_the_time_of_the_write() {
+    p_running_ours standalone; p_radarr; p_not_set_up; p_linked
+    # Seerr writes its settings as it stops
+    systemctl() {
+        [[ "$*" != "--user stop seerr" ]] || p_edit '.public.initialized = true'
+        t_systemctl "$@"
+    }
+    ( trap _cleanup EXIT; _action_auto_config ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    local out; out="$(t_shown < "$HOME/out")"
+    t_eq "${P_OLD_KEYS[0]},${P_OLD_KEYS[1]},${P_OLD_KEYS[2]}|true" "$(p_app_keys)|$(jq -r '.public.initialized' "$(p_settings)")"
+    t_eq "" "$(grep -F 'taken out' <<< "$out" || true)" "what was said of links that were taken out"
+    [[ "$out" != *"The change was undone"* ]] || _t_die "the change was undone"
+    # The backup of a change that took nothing out is an ordinary one
+    t_eq "0" "$(grep -c '^LINKS_TAKEN_OUT=' "$(p_backups_of auto-config)/manifest")" "the mark in the manifest"
+    t_eq "active" "$(t_systemctl --user is-active seerr)"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+    t_eq "" "$(find "$HOME/.config/seerr" -name '.seerr-work.*')"
+}

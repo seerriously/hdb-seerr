@@ -367,6 +367,41 @@ test_prune_keeps_the_backup_of_a_setup_that_was_set_aside() {
     _backup_prune
     t_eq "20260101-000001-a 20260101-000004-a 20260101-000005-a 20260101-000006-a" "$(_backup_names)"
 }
+
+# The backup from before the links to the apps were taken out of a Seerr that is not set up alone
+# holds what the user chose for the apps, so it is kept however old it is, whatever its kind
+test_prune_keeps_the_backup_from_before_the_links_were_taken_out() {
+    fx_ours standalone; mkdir -p "$BACKUP_ROOT"
+    local n
+    for n in 1 2 3 4 5 6; do _fake_backup "20260101-00000$n-a" settings 0 0; done
+    for n in 1 2 3 4 5 6; do _fake_backup "20260102-00000$n-a" full 0 0; done
+    echo 'LINKS_TAKEN_OUT=1' >> "$BACKUP_ROOT/20260101-000001-a/manifest"
+    echo 'LINKS_TAKEN_OUT=1' >> "$BACKUP_ROOT/20260102-000001-a/manifest"
+    # Only the mark itself counts
+    echo 'LINKS_TAKEN_OUT=0' >> "$BACKUP_ROOT/20260101-000002-a/manifest"
+    echo 'LINKS_TAKEN_OUT=' >> "$BACKUP_ROOT/20260102-000002-a/manifest"
+    BACKUP_DIR=""
+    _backup_prune
+    t_eq "20260101-000001-a 20260101-000004-a 20260101-000005-a 20260101-000006-a 20260102-000001-a 20260102-000004-a 20260102-000005-a 20260102-000006-a" "$(_backup_names)"
+}
+test_backup_mark_adds_one_line_with_the_key_to_the_manifest() {
+    fx_ours standalone; _detect; _backup_create update settings; t_eq 0 "$?"
+    local before; before="$(< "$BACKUP_DIR/manifest")"
+    t_eq "1" "$(_manifest_get "$BACKUP_DIR" LINKS_TAKEN_OUT > /dev/null; echo $?)" "the mark of an ordinary backup"
+    _backup_mark "$BACKUP_DIR" LINKS_TAKEN_OUT; t_eq 0 "$?"
+    t_eq "$before"$'\n'"LINKS_TAKEN_OUT=1" "$(< "$BACKUP_DIR/manifest")" "the manifest"
+    _expect_mode 600 "$BACKUP_DIR/manifest"; t_nofile "$BACKUP_DIR/manifest.tmp"
+    _restore_usable "$BACKUP_DIR" || _t_die "the marked backup cannot be restored"
+    # Marked once, however often it is asked for, and each mark is a line of its own
+    _backup_mark "$BACKUP_DIR" LINKS_TAKEN_OUT; t_eq 0 "$?"
+    t_eq "1" "$(grep -c '^LINKS_TAKEN_OUT=' "$BACKUP_DIR/manifest")" "lines of the mark"
+    _backup_mark_set_aside "$BACKUP_DIR"; t_eq 0 "$?"
+    t_eq "$before"$'\n'"LINKS_TAKEN_OUT=1"$'\n'"SETUP_SET_ASIDE=1" "$(< "$BACKUP_DIR/manifest")" "the manifest with both marks"
+    # Nothing but a key is written, and nothing but a backup is written to
+    _backup_mark "$BACKUP_DIR" ""; t_eq 1 "$?"; _backup_mark "$BACKUP_DIR" $'A=1\nKIND'; t_eq 1 "$?"
+    _backup_mark "" LINKS_TAKEN_OUT; t_eq 1 "$?"
+    t_eq "$before"$'\n'"LINKS_TAKEN_OUT=1"$'\n'"SETUP_SET_ASIDE=1" "$(< "$BACKUP_DIR/manifest")" "the manifest after marks that were refused"
+}
 test_backup_mark_set_aside_adds_one_line_to_the_manifest() {
     fx_ours standalone; _detect; _backup_create update settings; t_eq 0 "$?"
     local before; before="$(< "$BACKUP_DIR/manifest")"

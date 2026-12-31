@@ -19,6 +19,8 @@ s_healthy_proxy() {
     fake_http /api/v1/status 200 '{"version":"3.5.2"}'
     fake_http /api/v1/settings/public 200 '{"initialized":true}'
     fake_listen 5054 node 4300
+    # While its unit runs, Seerr is the program on its port: only then is it asked about its setup
+    fake_seerr_listens
     loginctl() { echo "Linger=yes"; }
 }
 
@@ -27,6 +29,7 @@ s_healthy_standalone() {
     fake_unit seerr.service active enabled 4242 0
     fake_http /api/v1/status 200 '{"version":"3.5.2"}'
     fake_http /api/v1/settings/public 200 '{"initialized":true}'
+    fake_seerr_listens
     loginctl() { echo "Linger=yes"; }
 }
 
@@ -417,12 +420,12 @@ test_status_explains_a_setup_that_could_not_be_read() {
     local why="Why:  Seerr gave no usable answer, so its setup state could not be read."
     local fix="Fix:  start Seerr if it is not running (systemctl --user start seerr), then open Status / Help again"
     local out; out="$(_action_status)"
-    t_contains "$out" "$(printf '?%s  %-20s %s' "$C_RESET" Setup "no usable answer (HTTP 000)")"
-    t_contains "$out" "$why"; t_contains "$out" "$fix"
+    t_contains "$out" "$(printf '?%s  %-20s %s' "$C_RESET" Setup "could not tell: Seerr is not running")"
+    t_contains "$out" "Why:  Seerr is not running, so it was not asked whether it is set up."; t_contains "$out" "$fix"
     t_contains "$out" "$(_t_field "Newest backup" none)"
     [[ "$out" != *"lost its settings"* && "$out" != *"Restore Backup"* ]] || _t_die "a stopped Seerr was said to have lost its settings"
     # Running, and answering with an error
-    fake_unit seerr.service active enabled 4242 0
+    fake_unit seerr.service active enabled 4242 0; fake_seerr_listens
     fake_http /api/v1/status 200 '{"version":"3.5.2"}'
     fake_http /api/v1/settings/public 500 '{"message":"boom"}'
     out="$(_action_status)"
@@ -430,6 +433,34 @@ test_status_explains_a_setup_that_could_not_be_read() {
     t_contains "$out" "$why"; t_contains "$out" "$fix"
     [[ "$out" != *"lost its settings"* && "$out" != *"Restore Backup"* ]] || _t_die "an error reply was said to be lost settings"
     [[ "$out" != *"problem(s)"* ]] || _t_die "an unknown check was counted as a problem"
+}
+
+# While Seerr is down another account of the host can listen on its port. What answers there is not
+# asked whether Seerr is set up: its "set up" would be shown as Seerr's own.
+test_status_does_not_take_the_word_of_another_program_on_the_port_of_seerr() {
+    s_healthy_standalone
+    fake_unit seerr.service inactive enabled; fake_listen 12345 - 1 10.0.0.5
+    local out; out="$(_action_status)"
+    t_contains "$out" "$(printf '?%s  %-20s %s' "$C_RESET" Setup "could not tell: the program on port 12345 is not known to be this")"
+    t_contains "$out" "Why:  Only this account's own seerr service is asked whether Seerr is set up"
+    t_contains "$out" "Fix:  check that Seerr was started by seerr.service"
+    [[ "$out" != *"$(printf '%-20s %s' Setup "set up")"* ]] || _t_die "Seerr was said to be set up"
+    t_not_called '^curl .*/api/v1/settings/public'
+}
+
+# A Seerr that keeps stopping as it starts has no program on its port: the row says what its
+# service does and where its log is, and speaks of no program
+test_status_says_that_a_seerr_which_keeps_stopping_is_starting() {
+    s_healthy_standalone
+    fake_unit seerr.service activating enabled 0
+    rm -rf "$HOME/.fake/http"; mkdir -p "$HOME/.fake/http"
+    local out; out="$(_action_status)"
+    t_contains "$out" "$(printf '?%s  %-20s %s' "$C_RESET" Setup "could not tell: Seerr is starting, or keeps stopping as it starts")"
+    t_contains "$out" "Why:  Seerr does not answer yet, so it was not asked whether it is set up."
+    t_contains "$out" "Fix:  wait a minute, then open Status / Help again."; t_contains "$out" "seerr-runtime.log"
+    [[ "$out" != *"the program on port"* && "$out" != *"is not known to be"* ]] || _t_die "a program on the port was spoken of"
+    [[ "$out" != *"lost its settings"* && "$out" != *"Restore Backup"* ]] || _t_die "a Seerr that is starting was said to have lost its settings"
+    t_not_called '^curl .*/api/v1/settings/public'
 }
 
 test_status_without_an_install_says_so_in_one_line() {

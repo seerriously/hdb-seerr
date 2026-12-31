@@ -36,6 +36,7 @@ Run the same command again to get the newest version of the script.
 - A Linux host with `systemd --user` services, such as a shared Swizzin host.
 - A terminal. The menu and every question need one.
 - `curl`, `jq`, `tar`, `ss` and the usual core tools. The script names any that are missing and stops.
+- To restore a backup that holds settings: `sqlite3`, with which the script reads whether anybody has signed in to Seerr.
 - For the subpath proxy: the host's `box` command, which installs, stops and disables Ombi.
 
 ## The Menu
@@ -119,14 +120,14 @@ On the screen, the arrow keys and Tab move, Space chooses a server or switches t
 > [!WARNING]
 > Without a sign-in, Seerr is not set up by the script: when no media server is found or chosen, Plex's account is not found, or no password is typed. Install still works. Open Seerr as soon as it runs and complete its setup yourself, since whoever signs in first becomes its administrator. Your apps are not linked until then, and **Auto-Configure Apps** stays off the menu until Seerr is set up.
 
-When the sign-in fails, for example for a wrong password, the install is kept, the script says why, and the apps are not linked. Correct it on the screen and run **Auto-Configure Apps Now** or **Reinstall / Update**, or set Seerr up in your browser.
+When the sign-in fails, the install is kept, the script says why, and the apps are not linked. A password the server did not accept is forgotten at once and is not sent again: the row on the menu says that it was refused, and **Auto-Configure Apps** stays off the menu until you have typed it again. After any other failure, such as a server that did not answer, the password is kept. Correct it on the screen and run **Auto-Configure Apps Now** or **Reinstall / Update**, or set Seerr up in your browser.
 
 ### An install made by the original script
 
 Where Seerr's data from the original script is found (see [Installs Made by the Original Script](#installs-made-by-the-original-script)), the screen has one more row, **Use the existing setup**, which is ticked:
 
 - **Ticked:** the data is carried over and Seerr goes on with it. When its setup was never finished, the chosen server signs in after that.
-- **Not ticked:** the data is set aside as `~/seerr/config.unused-<time>`, with a copy in the backup, and Seerr starts anew with the chosen server. The folder goes when the next Reinstall / Update replaces the app folder. The backup stays: later backups never push it out, and **Restore Backup** brings the setup back. Only **Install Seerr** and **Reinstall / Update** do this. **Configure Subpath Proxy** and **Auto-Configure Apps Now** refuse to run until the row is ticked again, or Install or Reinstall / Update has run.
+- **Not ticked:** the data is set aside as `~/seerr/config.unused-<time>`, with a copy in the backup, and Seerr starts anew with the chosen server. The folder goes when the next Reinstall / Update replaces the app folder. The backup stays: later backups never push it out, and **Restore Backup** brings the setup back. Only **Install Seerr** and **Reinstall / Update** do this. **Configure Subpath Proxy** and **Auto-Configure Apps Now** are off the menu until the row is ticked again, or Install or Reinstall / Update has run.
 
 ## Auto-Configure Apps
 
@@ -134,6 +135,7 @@ Links Radarr, Sonarr and Tautulli into `~/.config/seerr/settings.json`.
 
 - The apps are linked only to a Seerr that says it is set up. A new install starts without their API keys, so that nobody who takes over a Seerr without an administrator finds them there, and they are added after the first sign-in. See [Media Server](#media-server).
 - A Seerr that somebody else set up while the script ran is not linked. The script says so and asks you to check who its administrator is.
+- A Seerr that is not set up and already holds links, as an earlier install that nobody signed in to can, has them taken out by **Install Seerr**, **Reinstall / Update** and **Auto-Configure Apps Now**. The script names the apps, and the settings as they were are in the backup, which is kept and is listed under **Restore Backup** with "+ the links to the apps". The apps are linked again once Seerr is set up, as the script links them: a quality profile or folder you had chosen in Seerr is in the backup alone.
 - Existing links that work are left as they are, and every change is listed.
 - An app that answers on every address (a bind address of `*` or `0.0.0.0`) is linked at your subnet IP when one is found, and at `127.0.0.1` when none is. An app that names an address of its own keeps it.
 - When the apps are linked to a Seerr that the script has just set up, it is also set to sign-in through your media server alone, with local sign-in turned off. A Seerr that you set up keeps its sign-in options.
@@ -154,6 +156,8 @@ Links Radarr, Sonarr and Tautulli into `~/.config/seerr/settings.json`.
 ## Status / Help
 
 Checks every part of the install and lists each with a mark: the app, the data folder, the settings, the database, the service, Node.js, and behind the subpath proxy the Ombi route, the proxy and the public address. A problem comes with why it matters and how to fix it.
+
+Whether Seerr is set up is asked only of your own `seerr` service. Where the program on Seerr's port is not known to be that service, or Seerr is not running, the row says "could not tell" and nothing is asked of it.
 
 Behind the subpath proxy, the page first states what is configured, then the checks:
 
@@ -195,9 +199,21 @@ A backup comes first. Before they change anything, these actions copy your data 
 - A first install takes no backup: there is nothing to back up yet.
 - Auto-Configure Apps takes no backup when it has nothing to change.
 - If the change leaves Seerr worse than it was, it is undone from that backup.
-- Older backups are cleared away over time; the newest three are always kept.
+- Older backups are cleared away over time; the newest three are always kept, and so are the backup of a setup that was set aside and the backup from before the links to your apps were taken out.
 
 **Restore Backup** puts back the settings and database from a backup you pick. Your current data is backed up first. It is refused while Seerr still keeps its data in `~/seerr/config`: run **Reinstall / Update** first, which carries the data over, and then restore.
+
+Before it restores settings, the script reads whether anybody has signed in to the Seerr they go to. A backup that holds its database is restored with it, so the backup's own database is read. A backup that holds settings and no database is restored over the database you have now, so that one is read.
+
+- **Somebody has:** the backup is restored whole. This is also how a broken settings file is repaired.
+- **Nobody has** (the database has no user, or you have none yet): the settings are restored as those of a Seerr that is not set up. Otherwise whoever signed in first would become its administrator and hold what the settings hold. The script says what it took out:
+  - the media server and the links to your apps;
+  - the passwords, tokens and webhook addresses of the notification agents, which are switched off: type them in again in Seerr's settings once it is set up;
+  - the name and the password of a proxy in Seerr's network settings, which is switched off as well and keeps its address: type them in again there too;
+  - Seerr's own API key, Web Push keys and session secret, which are made anew: whatever used the old API key needs the new one, from Seerr's settings.
+
+  The script then signs in and links the apps as after an install. See [Media Server](#media-server).
+- **It cannot tell** (`sqlite3` is not installed, the database cannot be read, or Seerr keeps its users in PostgreSQL): the restore is refused, nothing is changed, and the script says why.
 
 > [!NOTE]
 > Backups hold your API keys, so the folder is readable by you alone.

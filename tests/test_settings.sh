@@ -573,6 +573,25 @@ test_report_masks_private_keys() {
     [[ "$out" != *pgp-key* && "$out" != *upper-* ]] || _t_die "a private key was printed"
 }
 
+# What a notification agent holds is shown without any part of it: a password can be short enough
+# for its last four characters to be half of it, and an address can hold a token in any place. What
+# is no text, as a port or a switch, is shown as it is.
+test_report_shows_nothing_of_the_text_a_notification_agent_holds() {
+    printf '%s' '{"notifications":{"agents":{"email":{"enabled":true,"options":{"authPass":"hunter2xy","smtpHost":"smtp.mail.test","smtpPort":465}},"gotify":{"options":{"url":"https://gotify.test/app-5678","token":"tok"}},"webhook":{"options":{"customHeaders":[{"key":"X-Token","value":"headervalue-1234"}]}}}}}' > "$HOME/old"
+    printf '%s' '{"notifications":{"agents":{"email":{"enabled":false,"options":{"smtpHost":"","smtpPort":587}},"gotify":{"options":{"url":"","token":"newtoken-9999"}},"webhook":{"options":{}}}}}' > "$HOME/new"
+    local out; out="$(_settings_diff_report "$HOME/old" "$HOME/new")"
+    t_contains "$out" 'notifications.agents.email.options.authPass: **** → (not set)'
+    t_contains "$out" 'notifications.agents.email.options.smtpHost: **** → ""'
+    t_contains "$out" 'notifications.agents.email.options.smtpPort: 465 → 587'
+    t_contains "$out" 'notifications.agents.email.enabled: true → false'
+    t_contains "$out" 'notifications.agents.gotify.options.url: **** → ""'
+    t_contains "$out" 'notifications.agents.gotify.options.token: **** → ****'
+    t_contains "$out" 'notifications.agents.webhook.options.customHeaders[0].key: **** → (not set)'
+    t_contains "$out" 'notifications.agents.webhook.options.customHeaders[0].value: **** → (not set)'
+    t_eq "8" "$(wc -l <<< "$out" | tr -d ' ')"
+    t_eq "" "$(grep -E 'r2xy|mail\.test|5678|9999|1234|X-Token' <<< "$out" || true)" "parts of what the agents hold"
+}
+
 test_api_keys_are_not_printed_or_put_on_a_command_line() {
     local key=0123456789abcdef0123456789abcdef
     s_radarr; _t_radarr_xml "$key"

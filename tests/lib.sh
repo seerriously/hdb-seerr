@@ -134,6 +134,7 @@ _t_fakes() {
     pgrep() { _t_pgrep "$@"; }
     pkill() { _t_pkill "$@"; }
     ss() { _t_ss "$@"; }
+    sqlite3() { _t_sqlite3 "$@"; }
     curl() { _t_curl "$@"; }
     hostname() { _t_record "hostname $*"; printf 'host.test\n'; }
     loginctl() { _t_record "loginctl $*"; }
@@ -618,6 +619,48 @@ fake_proc_stat() {
     mkdir -p "$SEERR_PROC_ROOT/$1"
     printf '%s (%s) S 1 %s %s 0 -1 4194560 100 0 0 0 1 1 0 0 20 0 1 0 %s 1000000 100\n' \
         "$1" "${3:-bash}" "$1" "$1" "$2" > "$SEERR_PROC_ROOT/$1/stat"
+}
+
+# --- sqlite3 -----------------------------------------------------------------
+
+# What the sqlite3 program answers when it is asked how many users Seerr's database has. Until this
+# is called it answers as it does of a file that is no database, which the databases of the fixtures
+# are: with an error. An answer for one database counts before the answer for all of them, and of
+# those the last one given.  $1 = the number of users, or "error"  $2 = text in the name of the
+# database this is the answer for (default: every database without an answer of its own)
+fake_seerr_users() {
+    if [[ -n "${2:-}" ]]; then
+        printf '%s\t%s\n' "$2" "$1" >> "$HOME/.fake/seerr_users_of"
+    else
+        printf '%s\n' "$1" > "$HOME/.fake/seerr_users"
+    fi
+}
+
+# The host has no sqlite3 program, also where the machine of the tests has one
+# shellcheck disable=SC2329 # command is called by seerr.sh
+fake_no_sqlite3() {
+    command() {
+        [[ "${1:-} ${2:-}" != "-v sqlite3" ]] || return 1
+        builtin command "$@"
+    }
+}
+
+# It answers one question, the one Seerr's users are counted with, and fails for any other
+_t_sqlite3() {
+    _t_record "sqlite3 $*"
+    local users="" text answer database=""
+    (($# < 2)) || database="${*: -2:1}"
+    [[ ! -f "$HOME/.fake/seerr_users" ]] || users="$(< "$HOME/.fake/seerr_users")"
+    if [[ -f "$HOME/.fake/seerr_users_of" ]]; then
+        while IFS=$'\t' read -r text answer; do
+            [[ "$database" != *"$text"* ]] || users="$answer"
+        done < "$HOME/.fake/seerr_users_of"
+    fi
+    if [[ "${!#}" != 'select count(*) from "user"' || ! "$users" =~ ^[0-9]+$ ]]; then
+        printf 'Error: in prepare, file is not a database (26)\n' >&2
+        return 1
+    fi
+    printf '%s\n' "$users"
 }
 
 # --- curl --------------------------------------------------------------------

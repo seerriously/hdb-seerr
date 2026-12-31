@@ -1813,3 +1813,276 @@ test_the_key_bar_names_the_keys_of_the_options_that_are_drawn() {
     # The digits still jump
     _menu < <(printf 'o5\n') > "$HOME/out"; t_eq "status" "$MENU_ACTION"
 }
+
+# --- A password that the media server refused ----------------------------------
+# The action is a process of its own. The password it was given is emptied there when the server
+# refuses it, and the menu that comes back has emptied its own: its row says that the password was
+# refused, and the option for the apps is gone until one is typed again.
+
+# A Seerr that is not set up, an app to link, and Jellyfin with a name and a password. Seerr answers
+# the sign-in as it is told to.  $1 = the status of the sign-in  $2 = its reply
+s_jellyfin_signin_answers() {
+    s_not_set_up_with_an_app
+    s_media_ready jellyfin
+    # shellcheck disable=SC2034 # read by seerr.sh
+    MEDIA_USER="someone" MEDIA_PASSWORD="pass-WORD-123"
+    fake_http ":9030/System/Info/Public" 302 "http://127.0.0.1:9030/$(whoami)/jellyfin/System/Info/Public"
+    fake_http 'GET /api/v1/settings/public$' 200 '{"initialized":false,"mediaServerType":4}'
+    fake_http 'POST /api/v1/auth/jellyfin$' "$1" "$2"
+}
+
+# Print the menu that a whole run drew last, as a terminal shows it, without what the action before
+# it printed
+s_menu_after_the_action() {
+    local drawing
+    drawing="$(s_last_drawing)"
+    printf '%s' "${drawing##*$'\033[H'}" | t_shown
+}
+
+# Print the files of the home folder that hold a text, but for what the stand-in for curl keeps of
+# the requests it was sent  $1 = the text
+s_files_with() {
+    grep -rlF -- "$1" "$HOME" 2> /dev/null | grep -v "^$HOME/.fake/sent/" || true
+}
+
+test_a_refused_password_is_forgotten_by_the_menu_that_comes_back() {
+    s_jellyfin_signin_answers 401 '{"message":"INVALID_CREDENTIALS"}'
+    # The third action is "Auto-Configure Apps Now"; Enter runs it, Enter brings the menu back
+    s_run_with_the_menu < <(printf '3\n\n'); t_eq 0 "$?" "$(tail -n 20 "$HOME/out" | t_shown)"
+    local out menu
+    out="$(t_shown < "$HOME/out")"
+    t_contains "$out" "Auto-Configure Apps Now"
+    t_contains "$out" "Jellyfin did not accept the name or the password (HTTP 401: INVALID_CREDENTIALS)"
+    t_contains "$out" "Open Media Server on the menu and type the password again."
+    t_eq 1 "$(grep -c '^curl .*/api/v1/auth/jellyfin$' "$HOME/.fake/calls")" "sign-ins sent"
+    menu="$(s_menu_after_the_action)"
+    t_eq "     $G_RING  Media Server   Jellyfin  password refused: type it again    m " "$(grep -a 'Media Server' <<< "$menu")"
+    [[ "$menu" != *"Auto-Configure Apps"* && "$(tail -n 1 <<< "$menu")" != *" a  Apps"* ]] ||
+        _t_die "the menu that came back still has the apps: [$menu]"
+    t_contains "$menu" "Reinstall / Update"
+    # Nothing of the password is left anywhere, and the file that told the menu is gone
+    t_eq "" "$(s_files_with pass-WORD-123)" "files that hold the password"
+    t_eq "" "$(find "$HOME/.logs" -name 'seerr-signin.*')" "the file that told the menu"
+}
+
+test_a_refused_password_is_typed_again_on_the_screen() {
+    s_jellyfin_signin_answers 401 '{"message":"INVALID_CREDENTIALS"}'
+    # The action, Enter for the menu, the screen, the password and Enter, and Exit
+    s_run_with_the_menu < <(printf '3\n\nmnew-PASS-9\nq'); t_eq 0 "$?" "$(tail -n 20 "$HOME/out" | t_shown)"
+    local out menu
+    out="$(t_shown < "$HOME/out")"
+    t_contains "$out" "Jellyfin did not accept the name or the password, and the password was forgotten."
+    menu="$(s_menu_after_the_action)"
+    t_eq "     $G_DOT  Media Server   Jellyfin  signs in with your password    m " "$(grep -a 'Media Server' <<< "$menu")"
+    t_contains "$menu" "Auto-Configure Apps Now"
+    t_eq "" "$(s_files_with pass-WORD-123)$(s_files_with new-PASS-9)" "files that hold a password"
+}
+
+test_a_password_is_kept_by_the_menu_when_the_sign_in_fails_otherwise() {
+    local reply
+    for reply in '403 {"message":"NOT_ADMIN"}' '500 {"message":"CONNECTION_ERROR"}' '500 {"message":"boom"}'; do
+        rm -rf "$HOME/.fake/http" "$HOME/.fake/sent"
+        # shellcheck disable=SC2034 # read by seerr.sh
+        MEDIA_DETECTED=0
+        s_jellyfin_signin_answers "${reply%% *}" "${reply#* }"
+        s_run_with_the_menu < <(printf '3\n\n'); t_eq 0 "$?" "$(tail -n 20 "$HOME/out" | t_shown)"
+        t_contains "$(t_shown < "$HOME/out")" "Seerr was not set up by this script, and the apps were not linked. The install is kept."
+        local menu
+        menu="$(s_menu_after_the_action)"
+        t_eq "     $G_DOT  Media Server   Jellyfin  signs in with your password    m " "$(grep -a 'Media Server' <<< "$menu")" "after [$reply]"
+        t_contains "$menu" "Auto-Configure Apps Now"
+        t_eq "" "$(find "$HOME/.logs" -name 'seerr-signin.*')" "the file that told the menu, after [$reply]"
+        # Only the stand-in for curl was given the password
+        t_eq "" "$(s_files_with pass-WORD-123)" "files that hold the password"
+    done
+}
+
+# What the menu's own process keeps, read where it ends: the run is one process, the action another
+test_a_refused_password_is_emptied_in_the_process_of_the_menu() {
+    s_jellyfin_signin_answers 401 '{"message":"INVALID_CREDENTIALS"}'
+    _detect; _menu_media_facts
+    # shellcheck disable=SC2034 # read by seerr.sh
+    MENU_ACTION=auto_config
+    _start_log() { :; }
+    _action_shown > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 20 "$HOME/out" | t_shown)"
+    t_contains "$(t_shown < "$HOME/out")" "Jellyfin did not accept the name or the password"
+    t_eq "|someone|jellyfin|" "$MEDIA_PASSWORD|$MEDIA_USER|$MEDIA_PASSWORD_REFUSED|$MEDIA_REFUSED_FILE"
+    t_eq "" "$(find "$HOME/.logs" -name 'seerr-signin.*')" "the file that told the menu"
+    ! _media_links_allowed || _t_die "the apps may still be linked"
+    # An action that is interrupted leaves no file either, and a password that was not refused stays
+    MEDIA_PASSWORD="another" MEDIA_PASSWORD_REFUSED=""
+    _action_auto_config() { exit 130; }
+    _action_shown > "$HOME/out" 2>&1; t_eq 130 "$?"
+    t_eq "another||" "$MEDIA_PASSWORD|$MEDIA_PASSWORD_REFUSED|$MEDIA_REFUSED_FILE"
+    t_eq "" "$(find "$HOME/.logs" -name 'seerr-signin.*')" "the file after an interrupt"
+    # A run that ends while the action runs removes it as it ends
+    _action_auto_config() {
+        find "$HOME/.logs" -name 'seerr-signin.*' > "$HOME/file-during"
+        builtin kill -TERM "$(< "$HOME/run-pid")"
+    }
+    (
+        trap _cleanup EXIT
+        trap 'exit 143' TERM
+        printf '%s\n' "$BASHPID" > "$HOME/run-pid"
+        _action_shown
+    ) > "$HOME/out" 2>&1
+    t_eq 143 "$?"
+    [[ -s "$HOME/file-during" ]] || _t_die "there was no file while the action ran"
+    t_eq "" "$(find "$HOME/.logs" -name 'seerr-signin.*')" "the file after the run was ended"
+}
+
+# --- The two actions about the Seerr in use, while that one is to be set aside ---
+# "Configure Subpath Proxy" and "Auto-Configure Apps Now" refuse while "Use the existing setup" is
+# not ticked, so the menu does not list them then: not by name, and not by number.
+
+# An install of the original script that is set up, with the proxy option to be turned on, an app
+# to link and a sign-in that is ready
+s_existing_setup_with_an_app() {
+    fx_base; fake_unit seerr.service inactive enabled
+    _detect_installed_apps_label() { echo "Radarr"; }
+    s_media_ready plex; s_plex_token
+}
+
+# Print the actions the menu drew last lists, in their order, as "Install Seerr,Reinstall / Update,..."
+s_actions_listed() {
+    s_last_drawing | t_shown | sed -n '/^  ACTIONS/,$p' |
+        grep -aoE '(Install Seerr|Reinstall / Update|Configure Subpath Proxy|Auto-Configure Apps Now|Status / Help|Restore Backup|Uninstall Seerr|Exit)' |
+        paste -sd,
+}
+
+test_the_two_actions_about_the_seerr_in_use_are_listed_while_the_existing_setup_is_used() {
+    s_existing_setup_with_an_app
+    _menu 1 1 < <(printf 'q') > "$HOME/out"
+    t_eq "1 1" "$MEDIA_HAS_EXISTING $MEDIA_USE_EXISTING"
+    t_eq "Install Seerr,Reinstall / Update,Configure Subpath Proxy,Auto-Configure Apps Now,Status / Help,Uninstall Seerr,Exit" "$(s_actions_listed)"
+    t_eq "option key action" "$(s_apps_shown)"
+    _menu 1 1 < <(printf '3\n') > "$HOME/out"; t_eq "proxy" "$MENU_ACTION"
+    _menu 1 1 < <(printf '4\n') > "$HOME/out"; t_eq "auto_config" "$MENU_ACTION"
+    _menu 1 1 < <(printf '5\n') > "$HOME/out"; t_eq "status" "$MENU_ACTION"
+}
+
+test_the_two_actions_about_the_seerr_in_use_are_hidden_while_the_existing_setup_is_set_aside() {
+    s_existing_setup_with_an_app
+    # shellcheck disable=SC2034 # read by seerr.sh
+    MEDIA_USE_EXISTING=0
+    _menu 1 1 < <(printf 'q') > "$HOME/out"
+    t_eq "1 0" "$MEDIA_HAS_EXISTING $MEDIA_USE_EXISTING"
+    t_eq "Install Seerr,Reinstall / Update,Status / Help,Uninstall Seerr,Exit" "$(s_actions_listed)"
+    local drawing
+    drawing="$(s_last_drawing | t_shown)"
+    [[ "$drawing" != *"Configure Subpath Proxy"* && "$drawing" != *"Auto-Configure Apps Now"* ]] ||
+        _t_die "an action that refuses is named: [$drawing]"
+    # The options stay: the proxy with its subnet row, and the apps with their tick and their key
+    t_eq "option key" "$(s_apps_shown)"
+    t_contains "$drawing" "Use Ombi Subpath Proxy"; t_contains "$drawing" "Subnet Everywhere"
+    t_contains "$(s_key_bar)" " o  Proxy"; t_contains "$(s_key_bar)" " s  Subnet"
+    # The numbers are those of the actions that are left, and none reaches an action that is hidden
+    _menu 1 1 < <(printf '3\n') > "$HOME/out"; t_eq "status" "$MENU_ACTION"
+    _menu 1 1 < <(printf '4\n') > "$HOME/out"; t_eq "uninstall" "$MENU_ACTION"
+    _menu 1 1 < <(printf '5\n') > "$HOME/out"; t_eq "exit" "$MENU_ACTION"
+    _menu 1 1 < <(printf 'jj\n') > "$HOME/out"; t_eq "status" "$MENU_ACTION"
+    local n
+    for n in 1 2 3 4 5 6 7 8 9; do
+        _menu 1 1 < <(printf '%s\n' "$n") > "$HOME/out"
+        [[ "$MENU_ACTION" != "proxy" && "$MENU_ACTION" != "auto_config" ]] || _t_die "number $n runs $MENU_ACTION"
+    done
+    # With the options off there was nothing to hide
+    _menu 0 0 < <(printf 'q') > "$HOME/out"
+    t_eq "Install Seerr,Reinstall / Update,Status / Help,Uninstall Seerr,Exit" "$(s_actions_listed)"
+}
+
+# The tick is taken away on the screen for the media server: the menu that comes back has neither
+# action, and has both again once the tick is given back
+test_the_two_actions_go_and_come_back_with_the_tick_on_the_screen() {
+    s_existing_setup_with_an_app
+    # The screen opens on the row of the existing setup: Space takes the tick away, Enter keeps that
+    _menu 1 1 < <(printf 'm \nq') > "$HOME/out"
+    t_eq "0" "$MEDIA_USE_EXISTING"
+    t_contains "$(t_shown < "$HOME/out")" '"Configure Subpath Proxy" and "Auto-Configure Apps Now" are off the menu'
+    t_eq "Install Seerr,Reinstall / Update,Status / Help,Uninstall Seerr,Exit" "$(s_actions_listed)"
+    # The highlight was on an action that went: it goes to the first row
+    MEDIA_USE_EXISTING=1
+    _menu 1 1 < <(printf 'jjm \n\n') > "$HOME/out"; t_eq "0 install" "$MEDIA_USE_EXISTING $MENU_ACTION"
+    # And stays on one that is still listed
+    MEDIA_USE_EXISTING=1
+    _menu 1 1 < <(printf 'jm \n\n') > "$HOME/out"; t_eq "0 reinstall" "$MEDIA_USE_EXISTING $MENU_ACTION"
+    # With the tick away the screen opens on the server that is chosen: one row up is the tick
+    _menu 1 1 < <(printf 'm\033[A \nq') > "$HOME/out"
+    t_eq "1 plex" "$MEDIA_USE_EXISTING $MEDIA_CHOICE"
+    t_eq "Install Seerr,Reinstall / Update,Configure Subpath Proxy,Auto-Configure Apps Now,Status / Help,Uninstall Seerr,Exit" "$(s_actions_listed)"
+}
+
+# The rows counted are the rows drawn, with both actions hidden
+test_the_rows_of_the_menu_are_counted_without_the_actions_that_are_hidden() {
+    s_existing_setup_with_an_app
+    loginctl() { echo "Linger=yes"; }
+    # shellcheck disable=SC2034 # read by seerr.sh
+    MEDIA_USE_EXISTING=0
+    local size layout problems rows
+    for size in 24 50; do
+        s_term "$size" 80
+        layout=compact; [[ "$size" -eq 24 ]] || layout=full
+        _menu 1 1 < <(printf 'q') > "$HOME/out"
+        rows="$(($(s_drawing | wc -l) + 1))"
+        problems=0; [[ "$(cat "$HOME/out")" != *"Problems found"* ]] || problems=1
+        t_eq "$(_menu_rows "$layout" 5 1 1 "$problems" 0)" "$rows" "$size rows, set aside"
+        # The compact drawing cuts an action short that is too wide; the full one lets it run on
+        [[ "$layout" == "full" ]] || (($(s_widest_row) < 80)) || _t_die "a line is $(s_widest_row) columns wide and runs on"
+        MEDIA_USE_EXISTING=1
+        _menu 1 1 < <(printf 'q') > "$HOME/out"
+        rows="$(($(s_drawing | wc -l) + 1))"
+        t_eq "$(_menu_rows "$layout" 7 1 1 "$problems" 0)" "$rows" "$size rows, in use"
+        MEDIA_USE_EXISTING=0
+    done
+}
+
+# Status / Help and the checks of a change name an action only while the menu lists it
+test_what_names_the_two_actions_follows_the_tick_of_the_existing_setup() {
+    s_existing_setup_with_an_app; _detect
+    t_eq 'run "Configure Subpath Proxy"' "$(_chk_fix_proxy)"
+    _menu_opens_with_auto_config || _t_die "not named though the existing setup is used"
+    t_contains "$(_chk_fix_old_settings)" 'run "Auto-Configure Apps Now"'
+    # shellcheck disable=SC2034 # read by seerr.sh
+    MEDIA_USE_EXISTING=0
+    t_eq 'run "Reinstall / Update"' "$(_chk_fix_proxy)"
+    if _menu_opens_with_auto_config; then _t_die "named while the existing setup is to be set aside"; fi
+    t_eq 'run "Reinstall / Update", which offers to use settings.old.json in place of settings.json' "$(_chk_fix_old_settings)"
+    # Every check of the proxy, each as it is when it fails
+    local check
+    for check in _chk_ombi_route _chk_ombi_stopped _chk_proxy_service _chk_proxy_config _chk_port_owner _chk_trust_proxy _chk_proxy_answers; do
+        _chk_reset
+        "$check" > /dev/null 2>&1
+        t_eq 1 "${#CHK_FIX[@]}" "results of $check"
+        [[ "${CHK_FIX[0]}" != *"Configure Subpath Proxy"* ]] || _t_die "$check names an action that is not listed: [${CHK_FIX[0]}]"
+        MEDIA_USE_EXISTING=1
+        _chk_reset
+        "$check" > /dev/null 2>&1
+        [[ "${CHK_FIX[0]}" != 'run "Reinstall / Update"' ]] || _t_die "$check names the update while the action is listed"
+        MEDIA_USE_EXISTING=0
+    done
+    # The whole of Status / Help, with the install recorded as behind the proxy
+    mkdir -p "$HOME/.config/seerr"
+    printf '%s\n' USE_OMBI_PROXY=1 AUTO_CONFIG_APPS=1 SEERR_PORT=2725 SEERR_HOST=127.0.0.1 PROXY_PORT=5054 \
+        "BASE_PATH=$OMBI_BASE_PATH" > "$HOME/.config/seerr/install.conf"
+    local out
+    out="$(_action_status 2>&1 | t_shown)"
+    t_contains "$out" "Reinstall / Update"
+    [[ "$out" != *"Configure Subpath Proxy"* && "$out" != *"Auto-Configure Apps Now"* ]] ||
+        _t_die "Status / Help names an action that is not listed: [$out]"
+    # shellcheck disable=SC2034 # read by seerr.sh
+    MEDIA_USE_EXISTING=1
+    out="$(_action_status 2>&1 | t_shown)"
+    t_contains "$out" 'run "Configure Subpath Proxy"'
+}
+
+# Without an existing setup the tick says nothing, whatever it was left as: both actions are listed
+test_the_two_actions_are_listed_where_there_is_no_existing_setup() {
+    s_not_set_up_with_an_app
+    s_media_ready plex; s_plex_token
+    # shellcheck disable=SC2034 # read by seerr.sh
+    MEDIA_USE_EXISTING=0
+    _menu 1 1 < <(printf 'q') > "$HOME/out"
+    t_eq "0 1" "$MEDIA_HAS_EXISTING $MEDIA_USE_EXISTING"
+    t_eq "Install Seerr,Reinstall / Update,Configure Subpath Proxy,Auto-Configure Apps Now,Status / Help,Uninstall Seerr,Exit" "$(s_actions_listed)"
+    t_eq 'run "Configure Subpath Proxy"' "$(_chk_fix_proxy)"
+}

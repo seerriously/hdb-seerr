@@ -645,6 +645,41 @@ test_first_install_refuses_a_route_without_a_port_when_no_port_is_known_before_o
         'install Seerr with "Use Ombi Subpath Proxy" turned off, then run "Configure Subpath Proxy" at a terminal'
     t_nofile "$HOME/seerr"; t_nofile "$HOME/.config/seerr/install.conf"
 }
+# While the existing setup is to be set aside, "Configure Subpath Proxy" is not on the menu. The way
+# on that is named then begins with the build that sets the setup aside, made without the proxy.
+test_update_names_a_build_without_the_proxy_first_while_the_existing_setup_is_set_aside() {
+    s_ombi_on; _t_running_base; _t_nothing_shows_the_port; MEDIA_USE_EXISTING=0
+    local before action; before="$(_t_app_tree)"
+    for action in "_action_update 1 0 1" "_action_install 1 0"; do
+        : > "$HOME/.fake/calls"
+        # shellcheck disable=SC2086 # the action and its arguments
+        ( trap _cleanup EXIT; $action <<< "y" ) > "$HOME/out" 2>&1; t_eq 1 "$?" "$action"
+        _t_the_unknown_port_was_refused_before_anything_else \
+            'run this again with "Use Ombi Subpath Proxy" turned off, then run "Configure Subpath Proxy" at a terminal'
+        t_eq "" "$(grep -F ', or run "Configure Subpath Proxy"' "$HOME/out" || true)" "$action"
+        t_eq "$before" "$(_t_app_tree)" "$action"; t_eq "active" "$(systemctl --user is-active seerr)"
+    done
+    # A port that is recorded and cannot be used
+    _t_port_is_recorded_in install.conf 80; : > "$HOME/.fake/calls"
+    ( trap _cleanup EXIT; _action_update 1 0 1 <<< "y" ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "$(_t_said_of_the_recorded_port install.conf 80) and the host's route for Ombi ($HOME/.install/.ombi.lock) names none. Run this again with \"Use Ombi Subpath Proxy\" turned off, then run \"Configure Subpath Proxy\" at a terminal: it asks for the port and writes the record anew. Nothing was changed."
+    _t_no_backup_and_nothing_stopped
+    # With the existing setup in use the action is on the menu, and is named as it was
+    MEDIA_USE_EXISTING=1
+    ( trap _cleanup EXIT; _action_update 1 0 1 <<< "y" ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "names none. $T_ASK_FOR_THE_PORT Nothing was changed."
+}
+test_the_proxy_port_check_names_a_build_without_the_proxy_first_while_the_existing_setup_is_set_aside() {
+    _t_running_base; _detect
+    mkdir -p "$HOME/.install"; echo 'OMBI=installed' > "$HOME/.install/.ombi.lock"
+    MEDIA_USE_EXISTING=0
+    ( _action_proxy_port_usable 70000 process ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" 'names none. Run this again with "Use Ombi Subpath Proxy" turned off, then run "Configure Subpath Proxy" at a terminal: it asks for the port and records it.'
+    # Not where no setup is in use in the app folder, whatever the tick was left as
+    rm -rf "$HOME/seerr/config"; _detect
+    ( _action_proxy_port_usable 70000 process ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" 'names none. Run "Configure Subpath Proxy" at a terminal: it asks for the port and records it.'
+}
 # The port is read together with where it was read, in the order the sources are read: the route,
 # install.conf, the proxy's unit, the running Ombi process
 test_the_known_port_is_read_with_where_it_was_read() {
@@ -2551,4 +2586,488 @@ test_first_install_does_not_say_that_there_is_nothing_to_change() {
     s_actions; fx_none; _t_radarr; _t_not_set_up
     _action_install 0 1 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 20 "$HOME/out")"
     t_eq "" "$(grep -F 'nothing to change' "$HOME/out" || true)"; t_contains "$(cat "$HOME/out")" "Ready:"
+}
+
+# --- The keys of the apps in a Seerr that is not set up -----------------------------
+# An install of an earlier version of this script linked the apps as it installed Seerr, whether or
+# not anybody ever signed in to it. Whoever signs in first to a Seerr that is not set up becomes its
+# administrator, and would hold those keys. So an update takes the links out of one inside its
+# change, and says so. They are made again once Seerr is set up.
+
+T_OLD_KEYS=(RADARRKEY0123456789 SONARRKEY0123456789 TAUTULLIKEY0123456789)
+T_OLD_KEYS_JOINED="RADARRKEY0123456789,SONARRKEY0123456789,TAUTULLIKEY0123456789"
+
+# Links to the three apps, with choices of the user's own, and one more setting of theirs
+# $1 = the settings file (default settings.json)
+_t_linked() {
+    local file="${1:-$(_t_settings)}"
+    jq --arg r "${T_OLD_KEYS[0]}" --arg s "${T_OLD_KEYS[1]}" --arg t "${T_OLD_KEYS[2]}" '
+        .radarr = [{id: 0, name: "Radarr", hostname: "127.0.0.1", port: 7878, apiKey: $r, useSsl: false,
+            activeProfileId: 7, activeProfileName: "Ultra", activeDirectory: "/data/m", is4k: false, isDefault: true}]
+        | .sonarr = [{id: 0, name: "Sonarr", hostname: "127.0.0.1", port: 8989, apiKey: $s, useSsl: false, is4k: false, isDefault: true}]
+        | .tautulli = {hostname: "127.0.0.1", port: 8181, apiKey: $t, useSsl: false, urlBase: "/u/tautulli"}
+        | .main.applicationTitle = "Mine"' "$file" > "$HOME/.fake/settings.new" && mv "$HOME/.fake/settings.new" "$file"
+}
+# Fails when one of those keys is in a file  $@ = the files, of which one that is not there holds none
+_t_no_old_key_in() {
+    local key file
+    for key in "${T_OLD_KEYS[@]}"; do
+        for file in "$@"; do
+            [[ ! -f "$file" ]] || ! grep -qF -- "$key" "$file" || _t_die "$key is in $file"
+        done
+    done
+}
+# The one box that says which links were taken out, why, and where the settings from before are
+# $1 = the apps  $2 = the backup
+_t_said_that_the_links_were_taken_out() {
+    local out; out="$(t_shown < "$HOME/out")"
+    t_eq "1" "$(grep -c 'were taken out of its settings' <<< "$out")" "boxes about the links"
+    t_contains "$out" "Seerr is not set up, so its links to these apps were taken out of its settings: $1."
+    t_contains "$out" "becomes its administrator, and would hold the API keys of the apps"
+    t_contains "$out" 'Once Seerr is set up, "Auto-Configure Apps" links them again.'
+    t_contains "$out" "The settings as they were are in the backup $2"
+}
+_t_nothing_said_of_links_taken_out() {
+    t_eq "" "$(grep -F 'taken out' "$HOME/out" || true)" "what was said of links that were taken out"
+}
+
+test_update_takes_the_links_out_of_a_seerr_that_is_not_set_up() {
+    s_actions; _t_running_ours; _t_never_finished; _t_linked; _t_radarr; _t_seerr_starts; _t_note_auto_config
+    # shellcheck disable=SC2154 # set by seerr.sh
+    printf 'before\n' > "$log"
+    _action_update 0 1 1 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    # No key as the new version started and none now, in no file that was written and in nothing said
+    t_file "$HOME/settings-at-start.json"; t_eq "" "$(_t_app_keys "$HOME/settings-at-start.json")"; t_eq "" "$(_t_app_keys)"
+    _t_no_old_key_in "$HOME/settings-at-start.json" "$(_t_settings)" "$HOME/out" "$log"
+    t_eq '[]|[]|{}' "$(jq -r '[.radarr, .sonarr, .tautulli] | map(tojson) | join("|")' "$(_t_settings)")"
+    # Nothing else of the settings is touched, and the backup holds them as they were
+    t_eq "Mine|SEERRKEY|false" "$(jq -r '[.main.applicationTitle, .main.apiKey, .public.initialized] | map(tostring) | join("|")' "$(_t_settings)")"
+    local b; b="$(_t_backup_of update)"
+    t_eq "$T_OLD_KEYS_JOINED" "$(_t_app_keys "$b/config-home/settings.json")" "the keys in the backup"
+    t_eq "1" "$(_backup_list | wc -l | tr -d ' ')" "backups"
+    _t_said_that_the_links_were_taken_out "Radarr, Sonarr, Tautulli" "$b"
+    # Without a sign-in nothing is linked, which is now so
+    local out; out="$(t_shown < "$HOME/out")"
+    t_contains "$out" "Seerr is not set up yet"; t_contains "$out" "Not linked yet: Radarr"
+    t_not_called '^auto config$'; t_not_called '/api/v1/auth/'
+    # The tick is as it was given
+    t_eq "1" "$(_t_ledger AUTO_CONFIG_APPS=1)"; t_contains "$out" "Ready:"
+    t_eq '{"commitTag":"v9.9.9"}' "$(cat "$HOME/seerr/committag.json")"; t_eq "active" "$(systemctl --user is-active seerr)"
+    t_eq "0" "$SETTINGS_UNLINK_APPS"; t_eq "" "$(find "$HOME/.config/seerr" -name '.seerr-work.*')"
+    t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"; t_boxes_stand_alone "$(cat "$HOME/out")"
+}
+
+# The backup of that update is the one its box names. It holds the settings with the links, and the
+# database of a Seerr that nobody signed in to: restored, it does not bring the keys back.
+test_restore_of_the_backup_of_an_update_that_took_the_links_out_does_not_bring_them_back() {
+    s_actions; _t_running_ours; _t_never_finished; _t_linked; _t_radarr; _t_seerr_starts; _t_note_auto_config
+    _action_update 0 1 1 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    local b; b="$(_t_backup_of update)"
+    _t_said_that_the_links_were_taken_out "Radarr, Sonarr, Tautulli" "$b"
+    t_eq "$T_OLD_KEYS_JOINED" "$(_t_app_keys "$b/config-home/settings.json")" "the keys in the backup"
+    t_file "$b/config-home/db/db.sqlite3"
+    # Its database has no user
+    fake_seerr_users 0
+    _can_ask() { return 0; }
+    # shellcheck disable=SC2154 # set by seerr.sh
+    printf 'before\n' > "$log"
+    _action_restore "$b" config-home < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    t_called "^sqlite3 .* -readonly file:$b/config-home/db/db\.sqlite3\?immutable=1 select count"
+    t_eq "" "$(_t_app_keys)"; _t_no_old_key_in "$(_t_settings)" "$HOME/out" "$log"
+    t_eq '[]|[]|{}|false' "$(jq -r '[.radarr, .sonarr, .tautulli, .public.initialized] | map(tojson) | join("|")' "$(_t_settings)")"
+    local out; out="$(t_shown < "$HOME/out")"
+    t_contains "$out" "Nobody has signed in to this Seerr (the database of the backup has no user), so the settings were restored as those of a Seerr that is not set up: without the media server and without the links to Radarr, Sonarr, Tautulli."
+    t_contains "$out" "Seerr is not set up yet"; [[ "$out" != *"Undoing the change"* ]] || _t_die "the restore was undone"
+    t_eq "$T_OLD_KEYS_JOINED" "$(_t_app_keys "$b/config-home/settings.json")" "the keys in the backup afterwards"
+    t_eq "active" "$(systemctl --user is-active seerr)"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+}
+
+# Only the apps that were linked are named
+test_update_names_only_the_apps_whose_links_it_took_out() {
+    s_actions; _t_running_ours; _t_never_finished; _t_linked; _t_seerr_starts
+    jq '.radarr = [] | .tautulli = {}' "$(_t_settings)" > "$HOME/t" && mv "$HOME/t" "$(_t_settings)"
+    _action_update 0 0 1 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    _t_said_that_the_links_were_taken_out "Sonarr" "$(_t_backup_of update)"; t_eq "" "$(_t_app_keys)"
+    t_eq "1" "$(_t_ledger AUTO_CONFIG_APPS=0)"
+}
+
+# With a sign-in ready the order is: the links out, the sign-in, the links anew
+test_update_takes_the_links_out_before_it_signs_in_and_links_the_apps_anew_afterwards() {
+    s_actions; _t_running_ours; _t_never_finished; _t_linked; _t_radarr; _t_plex_ready; _t_signin_works
+    _t_seerr_starts; _t_note_auto_config
+    _action_update 0 1 1 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    t_eq "" "$(_t_app_keys "$HOME/settings-at-start.json")"; t_called '^bootstrap$'
+    t_eq "" "$(_t_app_keys "$HOME/settings-at-sign-in.json")"; _called_in_order '^bootstrap$' '^auto config$'
+    # Radarr is linked as it is found now. What is not found now stays out.
+    t_eq "KEY1" "$(_t_app_keys)"; _t_no_old_key_in "$(_t_settings)" "$HOME/out"
+    _t_said_that_the_links_were_taken_out "Radarr, Sonarr, Tautulli" "$(_t_backup_of update)"
+    local taken linked; taken="$(_t_row_of 'were taken out of its settings')"; linked="$(_t_row_of 'Radarr: added')"
+    [[ -n "$taken" && -n "$linked" && "$taken" -lt "$linked" ]] || _t_die "taken out at row [$taken], linked at row [$linked]"
+    t_contains "$(cat "$HOME/out")" "Ready:"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+}
+
+test_install_over_an_install_takes_the_links_out_of_a_seerr_that_is_not_set_up() {
+    s_actions; _t_running_ours; _t_never_finished; _t_linked; _t_seerr_starts
+    _action_install 0 0 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    t_eq "" "$(_t_app_keys "$HOME/settings-at-start.json")"; t_eq "" "$(_t_app_keys)"
+    _t_said_that_the_links_were_taken_out "Radarr, Sonarr, Tautulli" "$(_t_backup_of update)"
+    t_eq "$T_OLD_KEYS_JOINED" "$(_t_app_keys "$(_t_backup_of update)/config-home/settings.json")" "the keys in the backup"
+}
+
+test_install_over_an_install_takes_the_links_out_before_it_signs_in_and_links_the_apps_anew_afterwards() {
+    s_actions; _t_running_ours; _t_never_finished; _t_linked; _t_radarr; _t_plex_ready; _t_signin_works
+    _t_seerr_starts; _t_note_auto_config
+    _action_install 0 1 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    t_eq "" "$(_t_app_keys "$HOME/settings-at-start.json")"; t_eq "" "$(_t_app_keys "$HOME/settings-at-sign-in.json")"
+    _called_in_order '^bootstrap$' '^auto config$'; t_eq "KEY1" "$(_t_app_keys)"; _t_no_old_key_in "$(_t_settings)" "$HOME/out"
+    _t_said_that_the_links_were_taken_out "Radarr, Sonarr, Tautulli" "$(_t_backup_of update)"
+}
+
+# Data that an uninstall left, of a Seerr nobody signed in to: no Seerr runs to be asked, and its
+# settings say that it is not set up
+test_install_over_data_alone_takes_the_links_out_of_a_seerr_that_is_not_set_up() {
+    s_actions; fx_data_only; _t_never_finished; _t_linked; _t_seerr_starts
+    _action_install 0 0 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    t_eq "" "$(_t_app_keys "$HOME/settings-at-start.json")"; t_eq "" "$(_t_app_keys)"
+    t_eq "fx_data_only|Mine" "$(cat "$HOME/.config/seerr/db/db.sqlite3")|$(jq -r '.main.applicationTitle' "$(_t_settings)")"
+    local b; b="$(_t_backup_of update)"
+    t_eq "$T_OLD_KEYS_JOINED" "$(_t_app_keys "$b/config-home/settings.json")" "the keys in the backup"
+    _t_said_that_the_links_were_taken_out "Radarr, Sonarr, Tautulli" "$b"
+}
+
+# Data in the app folder is carried over first, and the links are out before Seerr reads it
+test_update_takes_the_links_out_of_a_setup_in_the_app_folder_that_was_never_finished() {
+    s_actions; _t_running_base; _t_never_finished "$HOME/seerr/config"; _t_linked "$HOME/seerr/config/settings.json"; _t_seerr_starts
+    _action_update 0 0 1 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    t_eq "" "$(_t_app_keys "$HOME/settings-at-start.json")"; t_eq "" "$(_t_app_keys)"
+    t_eq "Mine|fx_base" "$(jq -r '.main.applicationTitle' "$(_t_settings)")|$(cat "$HOME/.config/seerr/db/db.sqlite3")"
+    local b; b="$(_t_backup_of update)"
+    t_eq "$T_OLD_KEYS_JOINED" "$(_t_app_keys "$b/app-config/settings.json")" "the keys in the backup"
+    _t_said_that_the_links_were_taken_out "Radarr, Sonarr, Tautulli" "$b"
+}
+
+# A Seerr that is set up has an administrator: its links are its own
+test_update_keeps_the_links_of_a_seerr_that_is_set_up() {
+    s_actions; _t_running_ours; _t_linked; _t_seerr_starts
+    _action_update 0 0 1 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    t_eq "$T_OLD_KEYS_JOINED" "$(_t_app_keys "$HOME/settings-at-start.json")"; t_eq "$T_OLD_KEYS_JOINED" "$(_t_app_keys)"
+    _t_nothing_said_of_links_taken_out
+}
+
+# Nothing says whether this one is set up: its settings are broken, the older ones are used in their
+# place, and Seerr gives no usable answer. Nothing is taken out of a Seerr that may be set up: the
+# new version starts with the links, and keeps them when it says that it is set up.
+test_update_keeps_the_links_of_a_seerr_whose_setup_could_not_be_read() {
+    s_actions; _t_running_ours; _t_never_finished; _t_linked; _t_seerr_starts
+    cp "$(_t_settings)" "$HOME/.config/seerr/settings.old.json"; echo '{broken' > "$(_t_settings)"
+    fake_http /api/v1/settings/public 500 '{"message":"boom"}'
+    eval "_t_service_recording() $(declare -f _service | tail -n +2)"
+    _service() { _t_service_recording "$@" || return 1; fake_http /api/v1/settings/public 200 '{"initialized":true}'; }
+    _can_ask() { return 0; }
+    _action_update 0 0 1 < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    t_eq "$T_OLD_KEYS_JOINED" "$(_t_app_keys "$HOME/settings-at-start.json")"; t_eq "$T_OLD_KEYS_JOINED" "$(_t_app_keys)"
+    _t_nothing_said_of_links_taken_out
+    t_contains "$(t_shown < "$HOME/out")" "Seerr's setup could not be read before the update."
+}
+
+# Seerr gives no usable answer after the update either. The older settings, which are in use by
+# then, say that it is not set up, and the user is told to sign in: nothing was taken out inside the
+# change, and the links go once that is known.
+test_update_takes_the_links_out_afterwards_when_the_settings_in_use_say_not_set_up() {
+    s_actions; _t_running_ours; _t_never_finished; _t_linked; _t_seerr_starts
+    cp "$(_t_settings)" "$HOME/.config/seerr/settings.old.json"; echo '{broken' > "$(_t_settings)"
+    fake_http /api/v1/settings/public 500 '{"message":"boom"}'
+    _can_ask() { return 0; }
+    _action_update 0 0 1 < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    t_eq "$T_OLD_KEYS_JOINED" "$(_t_app_keys "$HOME/settings-at-start.json")" "the keys as the new version started"
+    t_eq "" "$(_t_app_keys)"; _t_no_old_key_in "$(_t_settings)" "$HOME/out"
+    local b; b="$(_t_backup_of auto-config)"
+    t_eq "$T_OLD_KEYS_JOINED" "$(_t_app_keys "$b/config-home/settings.json")" "the keys in the backup"
+    _t_said_that_the_links_were_taken_out "Radarr, Sonarr, Tautulli" "$b"
+    t_contains "$(t_shown < "$HOME/out")" "Seerr is not set up yet"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+}
+
+# A setup that is set aside is not read again: the new Seerr starts empty, and nothing was taken out
+test_update_that_sets_the_existing_setup_aside_says_nothing_of_links_taken_out() {
+    s_actions; _t_running_base; _t_never_finished "$HOME/seerr/config"; _t_linked "$HOME/seerr/config/settings.json"
+    _t_seerr_starts; MEDIA_USE_EXISTING=0
+    _action_update 0 0 1 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    t_eq "" "$(_t_app_keys)"; _t_no_old_key_in "$(_t_settings)"; _t_nothing_said_of_links_taken_out
+    t_eq "$T_OLD_KEYS_JOINED" "$(_t_app_keys "$(_t_backup_of update)/app-config/settings.json")" "the keys in the backup"
+}
+
+# A step that fails after the links were taken out undoes that with the rest: the settings are back
+test_update_that_fails_after_the_links_were_taken_out_puts_them_back() {
+    s_actions; _t_running_ours; _t_never_finished; _t_linked; _t_seerr_starts
+    local before; before="$(_t_sum "$(_t_settings)")"
+    ( _save_ledger() { return 1; }; _action_update 0 1 1 ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    # They were out as the new version started
+    t_file "$HOME/settings-at-start.json"; t_eq "" "$(_t_app_keys "$HOME/settings-at-start.json")"
+    t_contains "$(cat "$HOME/out")" "The change was undone"; _t_nothing_said_of_links_taken_out
+    t_eq "$before" "$(_t_sum "$(_t_settings)")"; t_eq "$T_OLD_KEYS_JOINED" "$(_t_app_keys)"
+    t_eq '{"commitTag":"v3.5.2"}' "$(cat "$HOME/seerr/committag.json")"; t_eq "active" "$(systemctl --user is-active seerr)"
+    _t_no_old_key_in "$HOME/out"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+    # That they are back, in a Seerr that is anybody's to take, is said with the undoing
+    _t_said_that_the_links_are_back "Radarr, Sonarr, Tautulli"
+    # The backup of a change that was undone is an ordinary one
+    t_eq "0" "$(grep -c '^LINKS_TAKEN_OUT=' "$(_t_backup_of update)/manifest")" "the mark in the manifest"
+}
+
+# An update that its checks undo has put the links back: nothing is said of links taken out
+test_update_that_is_undone_by_its_checks_does_not_say_that_the_links_were_taken_out() {
+    s_actions; _t_running_ours; _t_never_finished; _t_linked
+    local before; before="$(_t_sum "$(_t_settings)")"
+    _service() { fake_unit seerr.service failed enabled; return 0; }
+    ( _action_update 0 1 1 ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "The change was undone"; _t_nothing_said_of_links_taken_out
+    t_eq "$before" "$(_t_sum "$(_t_settings)")"; t_eq "$T_OLD_KEYS_JOINED" "$(_t_app_keys)"
+    _t_no_old_key_in "$HOME/out"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+    _t_said_that_the_links_are_back "Radarr, Sonarr, Tautulli"
+    t_eq "0" "$(grep -c '^LINKS_TAKEN_OUT=' "$(_t_backup_of update)/manifest")" "the mark in the manifest"
+}
+
+# The one row that says so, in the box of the change that was undone  $1 = the apps
+_t_said_that_the_links_are_back() {
+    local out; out="$(t_shown < "$HOME/out")"
+    t_eq "1" "$(grep -c "in Seerr's settings again" <<< "$out")" "rows about the links that are back"
+    t_contains "$out" "The links to $1 are in Seerr's settings again, and Seerr is not set up: whoever signs in first becomes its administrator."
+    t_boxes_stand_alone "$(cat "$HOME/out")"
+}
+
+# Only links that this change had taken out are said to be back: those of a Seerr that is set up
+# were never out, and an update that took none out has put none back
+test_update_that_is_undone_says_nothing_of_links_it_did_not_take_out() {
+    s_actions; _t_running_ours; _t_linked
+    _service() { fake_unit seerr.service failed enabled; return 0; }
+    ( _action_update 0 0 1 ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "The change was undone"; t_eq "$T_OLD_KEYS_JOINED" "$(_t_app_keys)"
+    t_eq "" "$(grep -F "settings again" "$HOME/out" || true)" "rows about links that are back"
+}
+test_update_of_a_seerr_without_a_link_that_is_undone_says_nothing_of_links() {
+    s_actions; _t_running_ours; _t_never_finished
+    _service() { fake_unit seerr.service failed enabled; return 0; }
+    ( _action_update 0 0 1 ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "The change was undone"
+    t_eq "" "$(grep -F "settings again" "$HOME/out" || true)" "rows about links that are back"
+}
+
+# --- A setup that is completed while the update runs ---------------------------------
+# Whether Seerr is set up is read before the release is downloaded, and the settings are written
+# after the build. A setup that its user completes in the browser in between is in the settings by
+# then: the links of a Seerr that says "set up" at the time of the write are its administrator's.
+
+test_update_keeps_the_links_of_a_seerr_that_was_set_up_while_the_release_was_fetched() {
+    s_actions; _t_running_ours; _t_never_finished; _t_linked; _t_seerr_starts
+    # Seerr said "not set up" when it was asked: its user completes the setup during the download
+    _deps() { SEERR_NODE_BIN="$T_NODE"; fake_seerr_set_up; }
+    _action_update 0 0 1 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    t_eq "$T_OLD_KEYS_JOINED" "$(_t_app_keys "$HOME/settings-at-start.json")" "the keys as the new version started"
+    t_eq "$T_OLD_KEYS_JOINED|true|Mine" "$(_t_app_keys)|$(jq -r '[.public.initialized, .main.applicationTitle] | map(tostring) | join("|")' "$(_t_settings)")"
+    _t_nothing_said_of_links_taken_out
+    # No backup is one to keep for good for links that were never out
+    local b; b="$(_t_backup_of update)"; t_eq "0" "$(grep -c '^LINKS_TAKEN_OUT=' "$b/manifest")" "the mark in the manifest"
+    t_eq '{"commitTag":"v9.9.9"}' "$(cat "$HOME/seerr/committag.json")"; t_contains "$(cat "$HOME/out")" "Ready:"
+    t_eq "0" "$SETTINGS_UNLINK_APPS"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"; t_boxes_stand_alone "$(cat "$HOME/out")"
+}
+
+# --- An update that is not made after all ---------------------------------------------
+# "Reinstall anyway?" answered with no builds nothing, so no change of the update takes the links
+# out. A Seerr that is not set up holds no key of an app all the same: they are taken out as
+# "Auto-Configure Apps Now" does it, as a change of their own.
+
+test_update_that_is_not_made_takes_the_links_out_of_a_seerr_that_is_not_set_up() {
+    s_actions; _t_running_ours; _t_never_finished; _t_linked; _t_radarr; LATEST_RELEASE_TAG=v3.5.2
+    _can_ask() { return 0; }
+    _action_update 0 1 0 < <(printf 'n\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    local out b; out="$(t_shown < "$HOME/out")"; b="$(_t_backup_of auto-config)"
+    t_contains "$out" "Skipping reinstall"; t_not_called '^build'; t_not_called '^release fetch$'
+    t_eq '{"commitTag":"v3.5.2"}' "$(cat "$HOME/seerr/committag.json")"
+    # Out of the settings, and nothing else of them touched: backed up first, Seerr stopped for the write
+    t_eq "" "$(_t_app_keys)"; _t_no_old_key_in "$(_t_settings)" "$HOME/out"
+    t_eq "Mine|SEERRKEY|false" "$(jq -r '[.main.applicationTitle, .main.apiKey, .public.initialized] | map(tostring) | join("|")' "$(_t_settings)")"
+    t_eq "1" "$(_backup_list | wc -l | tr -d ' ')" "backups"
+    t_eq "$T_OLD_KEYS_JOINED" "$(_t_app_keys "$b/config-home/settings.json")" "the keys in the backup"
+    t_called '^systemctl --user stop seerr$'; t_eq "active" "$(systemctl --user is-active seerr)"
+    _t_said_that_the_links_were_taken_out "Radarr, Sonarr, Tautulli" "$b"
+    local skipped taken; skipped="$(_t_row_of 'Skipping reinstall')"; taken="$(_t_row_of 'were taken out of its settings')"
+    [[ -n "$skipped" && -n "$taken" && "$skipped" -lt "$taken" ]] || _t_die "skipped at row [$skipped], taken out at row [$taken]"
+    # Nothing is signed in to and nothing linked: the update was not made
+    t_not_called '/api/v1/auth/'; t_eq "" "$(grep -F 'Radarr: added' "$HOME/out" || true)"
+    t_eq "0||0" "$SETTINGS_UNLINK_APPS|$FAIL_KEPT_CHANGE|$SETTINGS_LOGIN_DEFAULTS"
+    t_eq "" "$(find "$HOME/.config/seerr" -name '.seerr-work.*')"
+    t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"; t_boxes_stand_alone "$(cat "$HOME/out")"
+}
+
+# A Seerr that was not running is left stopped: started, it would be one that is not set up, with
+# nobody signed in to it and nobody told to
+test_update_that_is_not_made_leaves_a_stopped_seerr_that_is_not_set_up_stopped() {
+    s_actions; fx_ours standalone; fake_unit seerr.service inactive enabled; _t_never_finished; _t_linked; LATEST_RELEASE_TAG=v3.5.2
+    _can_ask() { return 0; }
+    _action_update 0 1 0 < <(printf 'n\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    local out b; out="$(t_shown < "$HOME/out")"; b="$(_t_backup_of auto-config)"
+    t_contains "$out" "Skipping reinstall"; t_not_called '^build'
+    # The links are out all the same, and the backup from before is the one that is kept for good
+    t_eq "" "$(_t_app_keys)"; _t_no_old_key_in "$(_t_settings)" "$HOME/out"
+    t_eq "Mine|SEERRKEY|false" "$(jq -r '[.main.applicationTitle, .main.apiKey, .public.initialized] | map(tostring) | join("|")' "$(_t_settings)")"
+    t_eq "1" "$(_backup_list | wc -l | tr -d ' ')" "backups"
+    t_eq "$T_OLD_KEYS_JOINED" "$(_t_app_keys "$b/config-home/settings.json")" "the keys in the backup"
+    t_eq "1" "$(grep -c '^LINKS_TAKEN_OUT=1$' "$b/manifest")" "the mark in the manifest"
+    _t_said_that_the_links_were_taken_out "Radarr, Sonarr, Tautulli" "$b"
+    # Not started, which is said, and no reason to undo the change
+    t_not_called '^systemctl --user (start|restart) seerr'; t_eq "inactive" "$(systemctl --user is-active seerr)"
+    t_contains "$out" "Seerr was not running, so it was left stopped."
+    t_eq "" "$(grep -E 'Starting Seerr|Undoing the change|Seerr is running' <<< "$out" || true)"
+    t_eq "0||0" "$SETTINGS_UNLINK_APPS|$FAIL_KEPT_CHANGE|$SETTINGS_LOGIN_DEFAULTS"
+    t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"; t_boxes_stand_alone "$(cat "$HOME/out")"
+}
+
+# Without a terminal the answer is no as well
+test_update_that_is_not_made_without_a_terminal_takes_the_links_out_too() {
+    s_actions; _t_running_ours; _t_never_finished; _t_linked; LATEST_RELEASE_TAG=v3.5.2
+    _action_update 0 0 0 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    t_contains "$(cat "$HOME/out")" "Skipping reinstall"; t_eq "" "$(_t_app_keys)"
+    _t_said_that_the_links_were_taken_out "Radarr, Sonarr, Tautulli" "$(_t_backup_of auto-config)"
+    t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+}
+
+# A Seerr that is set up has an administrator, and one without a link has nothing to take out:
+# nothing is backed up, stopped or said
+test_update_that_is_not_made_leaves_every_other_seerr_as_it_is() {
+    s_actions; _t_running_ours; _t_linked; LATEST_RELEASE_TAG=v3.5.2
+    local before; before="$(_t_sum "$(_t_settings)")"
+    _action_update 0 0 0 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    t_contains "$(cat "$HOME/out")" "Skipping reinstall"; t_eq "$before" "$(_t_sum "$(_t_settings)")"
+    _t_nothing_said_of_links_taken_out; _t_no_backup_and_nothing_stopped
+    # Not set up, and without a link
+    fx_ours standalone; _t_never_finished; before="$(_t_sum "$(_t_settings)")"; : > "$HOME/.fake/calls"
+    _action_update 0 0 0 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    t_eq "$before" "$(_t_sum "$(_t_settings)")"; _t_nothing_said_of_links_taken_out; _t_no_backup_and_nothing_stopped
+}
+
+# --- "Not set up" only after the update -----------------------------------------------
+# Nothing said whether Seerr was set up before the update, so nothing was taken out of it. Updated,
+# it says that it is not set up: the links go then, before the user is told to sign in, and what
+# the notice says of the apps is so.
+
+test_update_takes_the_links_out_afterwards_of_a_seerr_whose_setup_could_not_be_read_before() {
+    s_actions; _t_running_ours; _t_never_finished; _t_linked; _t_radarr; _t_seerr_starts; _t_note_auto_config
+    cp "$(_t_settings)" "$HOME/.config/seerr/settings.old.json"; echo '{broken' > "$(_t_settings)"
+    fake_http /api/v1/settings/public 500 '{"message":"boom"}'
+    # The new version reads the older settings, and says as they do that it is not set up
+    eval "_t_service_recording() $(declare -f _service | tail -n +2)"
+    _service() { _t_service_recording "$@" || return 1; _t_not_set_up; }
+    _can_ask() { return 0; }
+    _action_update 0 1 1 < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    # In as the new version started, as nothing said that it was not set up: and out now
+    t_eq "$T_OLD_KEYS_JOINED" "$(_t_app_keys "$HOME/settings-at-start.json")" "the keys as the new version started"
+    t_eq "" "$(_t_app_keys)"; _t_no_old_key_in "$(_t_settings)" "$HOME/out"
+    t_eq "Mine|false" "$(jq -r '[.main.applicationTitle, .public.initialized] | map(tostring) | join("|")' "$(_t_settings)")"
+    local out b; out="$(t_shown < "$HOME/out")"; b="$(_t_backup_of auto-config)"
+    t_eq "$T_OLD_KEYS_JOINED" "$(_t_app_keys "$b/config-home/settings.json")" "the keys in the backup"
+    t_eq "2" "$(_backup_list | wc -l | tr -d ' ')" "backups"
+    _t_said_that_the_links_were_taken_out "Radarr, Sonarr, Tautulli" "$b"
+    # Then the notice, which is now so
+    t_contains "$out" "Seerr is not set up yet"; t_contains "$out" "Not linked yet: Radarr"
+    local taken notice; taken="$(_t_row_of 'were taken out of its settings')"; notice="$(_t_row_of 'Not linked yet')"
+    [[ -n "$taken" && -n "$notice" && "$taken" -lt "$notice" ]] || _t_die "taken out at row [$taken], the notice at row [$notice]"
+    t_not_called '^auto config$'; t_not_called '/api/v1/auth/'
+    t_eq '{"commitTag":"v9.9.9"}' "$(cat "$HOME/seerr/committag.json")"; t_contains "$out" "Ready:"
+    t_eq "0||0" "$SETTINGS_UNLINK_APPS|$FAIL_KEPT_CHANGE|$SETTINGS_LOGIN_DEFAULTS"; t_eq "active" "$(systemctl --user is-active seerr)"
+    t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"; t_boxes_stand_alone "$(cat "$HOME/out")"
+}
+
+# With a sign-in ready the order is as in every other place: the links out, the sign-in, the links anew
+test_update_takes_the_links_out_afterwards_before_it_signs_in() {
+    s_actions; _t_running_ours; _t_never_finished; _t_linked; _t_radarr; _t_plex_ready; _t_signin_works
+    _t_seerr_starts; _t_note_auto_config
+    cp "$(_t_settings)" "$HOME/.config/seerr/settings.old.json"; echo '{broken' > "$(_t_settings)"
+    fake_http /api/v1/settings/public 500 '{"message":"boom"}'
+    eval "_t_service_recording() $(declare -f _service | tail -n +2)"
+    _service() { _t_service_recording "$@" || return 1; _t_not_set_up; }
+    _can_ask() { return 0; }
+    _action_update 0 1 1 < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    t_called '^bootstrap$'; t_eq "" "$(_t_app_keys "$HOME/settings-at-sign-in.json")" "the keys as the sign-in was made"
+    _called_in_order '^bootstrap$' '^auto config$'; t_eq "KEY1" "$(_t_app_keys)"; _t_no_old_key_in "$(_t_settings)" "$HOME/out"
+    t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+}
+
+# --- The backup from before the links were taken out -----------------------------------
+# It alone holds what the user chose for the apps in Seerr, and the box that says the links were
+# taken out names it: so it is never removed with the old ones, and the list of backups says what
+# it holds.
+
+test_the_backup_from_before_the_links_were_taken_out_is_kept_through_later_updates() {
+    s_actions; _t_running_ours; _t_never_finished; _t_linked; _t_seerr_starts; fake_clock
+    local b n
+    _action_update 0 0 1 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    b="$(_t_backup_of update)"; t_eq "1" "$(_manifest_get "$b" LINKS_TAKEN_OUT)" "the mark in the manifest"
+    _t_said_that_the_links_were_taken_out "Radarr, Sonarr, Tautulli" "$b"
+    for n in 1 2 3 4; do
+        fake_clock_step 60
+        _action_update 0 0 1 > "$HOME/out" 2>&1; t_eq 0 "$?" "update $n after it: $(tail -n 30 "$HOME/out")"
+    done
+    t_eq "$T_OLD_KEYS_JOINED" "$(_t_app_keys "$b/config-home/settings.json" 2>&1)" "the keys in the backup after four more updates"
+    t_eq "7|Ultra|/data/m" "$(jq -r '.radarr[0] | [.activeProfileId, .activeProfileName, .activeDirectory] | map(tostring) | join("|")' "$b/config-home/settings.json")"
+    _restore_usable "$b" || _t_die "the backup from before the links were taken out can no longer be restored"
+    t_eq "4" "$(_backup_list | wc -l | tr -d ' ')" "backups: the newest three, and that one"
+    t_contains "$(_backup_list | tail -n 1)" "$b"
+    # Only that one is marked, and the list says what it holds
+    t_eq "1" "$(grep -l '^LINKS_TAKEN_OUT=1$' "$BACKUP_ROOT"/*/manifest | wc -l | tr -d ' ')" "backups with the mark"
+    t_contains "$(_backup_describe "$b")" "with database  + the links to the apps"
+}
+
+# The mark is written while the record of the change is still there, as for a setup that was set aside
+test_the_backup_from_before_the_links_were_taken_out_is_marked_before_the_record_of_the_change_is_removed() {
+    s_actions; _t_running_ours; _t_never_finished; _t_linked; _t_seerr_starts
+    _marker_clear() {
+        [[ ! -f "$MARKER_FILE" ]] ||
+            printf '%s %s\n' "$(_marker_get PHASE)" "$(_manifest_get "$BACKUP_ROOT/$(_marker_get BACKUP)" LINKS_TAKEN_OUT)" >> "$HOME/mark-at-clear"
+        rm -f "$MARKER_FILE" "$MARKER_FILE.tmp"
+    }
+    _action_update 0 0 1 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    t_eq "started 1" "$(tail -n 1 "$HOME/mark-at-clear")" "the phase of the change and the mark of its backup as the record was removed"
+}
+
+# A mark that cannot be written is said, and the change is kept all the same
+test_update_says_when_the_backup_from_before_the_links_were_taken_out_cannot_be_marked() {
+    s_actions; _t_running_ours; _t_never_finished; _t_linked; _t_seerr_starts
+    _backup_mark() { return 1; }
+    _action_update 0 0 1 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    local out b; out="$(t_shown < "$HOME/out")"; b="$(_t_backup_of update)"
+    t_contains "$out" "Could not record in $b/manifest that this backup holds the links to the apps that were taken out."
+    t_contains "$out" "It is removed like any other backup once three newer ones have been taken: copy the folder elsewhere to keep what was chosen for the apps."
+    t_eq "" "$(_t_app_keys)"; t_contains "$out" "Ready:"; t_boxes_stand_alone "$(cat "$HOME/out")"
+}
+
+# An update that takes no link out leaves an ordinary backup
+test_the_backup_of_an_update_that_took_no_link_out_is_an_ordinary_one() {
+    s_actions; _t_running_ours; _t_linked; _t_seerr_starts
+    _action_update 0 0 1 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    local b; b="$(_t_backup_of update)"
+    t_file "$b/manifest"; t_eq "0" "$(grep -c '^LINKS_TAKEN_OUT=' "$b/manifest")" "the mark in the manifest"
+    [[ "$(_backup_describe "$b")" != *"links"* ]] || _t_die "an ordinary backup is said to hold links: [$(_backup_describe "$b")]"
+}
+
+# --- An update and a program on Seerr's port that is not known to be Seerr ------------
+
+# The update's own checks ask only this user's Seerr whether it is set up. Where the program on its
+# port cannot be confirmed afterwards, the setup could not be told: that alone undoes nothing.
+test_update_is_kept_when_the_program_on_the_port_of_seerr_cannot_be_confirmed_afterwards() {
+    s_actions; _t_running_ours; _t_seerr_starts
+    eval "_t_service_started() $(declare -f _service | tail -n +2)"
+    _service() {
+        _t_service_started "$@" || return 1
+        # From here on ss names another process for the listener on Seerr's port
+        ss() { _t_ss "$@"; }
+        fake_listen "$(_env_conf_get PORT)" node 999 10.0.0.5
+        # What answers there says that Seerr is not set up
+        fake_http /api/v1/settings/public 200 '{"initialized":false}'
+        : > "$HOME/.fake/calls"
+    }
+    _action_update 0 0 1 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    local out; out="$(t_shown < "$HOME/out")"
+    [[ "$out" != *"Undoing the change"* && "$out" != *"The change was undone"* ]] || _t_die "the update was undone"
+    t_not_called '^curl .*/api/v1/settings/public'
+    t_eq '{"commitTag":"v9.9.9"}' "$(cat "$HOME/seerr/committag.json")"; t_contains "$out" "Ready:"
+    t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
 }

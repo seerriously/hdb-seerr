@@ -14,12 +14,14 @@ _t_db() {
     printf '%s\n' "$HOME/.config/seerr/db/db.sqlite3"
 }
 
-# A running standalone install that answers
+# A running standalone install that answers, and is the program on its port: only then is Seerr
+# asked whether it is set up
 _t_running() {
     fx_ours standalone
     fake_unit seerr.service active enabled 4242 0
     fake_http /api/v1/status 200 '{"version":"3.5.2"}'
     fake_http /api/v1/settings/public 200 '{"initialized":true}'
+    fake_seerr_listens
 }
 
 # Back up the install with this as its database, and set BACKUP_DIR  $1 = content  $2 = kind
@@ -36,6 +38,13 @@ _t_backup_of() {
 
 _t_count() {
     _backup_list | wc -l | tr -d ' '
+}
+
+# Somebody has signed in to the Seerr of every backup here. A restore asks the database that a backup
+# holds for its users, and gives the data back whole only where it has one: the databases of the
+# fixtures are no databases, and sqlite3 says so until it is told what to answer.
+_t_signed_in() {
+    fake_seerr_users 1
 }
 
 # An unfinished change whose backup is $1
@@ -167,7 +176,38 @@ test_restore_lists_the_backup_of_a_setup_that_was_set_aside_as_that() {
     t_contains "$out" "$(_backup_describe "$marked")"
 }
 
+# The backup from before the links to the apps were taken out is never removed with the old ones
+# either: the list says what it holds, in a row no wider than the widest it had
+test_backup_describe_names_the_links_that_were_taken_out_afterwards() {
+    _t_running
+    _t_backup_of OLD settings
+    local plain widest described; plain="$(_backup_describe "$BACKUP_DIR")"
+    [[ "$plain" != *"links"* ]] || _t_die "an ordinary backup is said to hold links: [$plain]"
+    sed -i 's/^HAS_UNUSED_DATA=.*/HAS_UNUSED_DATA=1/' "$BACKUP_DIR/manifest"
+    widest="$(_backup_describe "$BACKUP_DIR")"
+    sed -i 's/^HAS_UNUSED_DATA=.*/HAS_UNUSED_DATA=0/' "$BACKUP_DIR/manifest"
+    _backup_mark "$BACKUP_DIR" LINKS_TAKEN_OUT; t_eq 0 "$?"
+    described="$(_backup_describe "$BACKUP_DIR")"
+    t_eq "$plain  + the links to the apps" "$described"
+    ((${#described} <= ${#widest})) || _t_die "the row is ${#described} wide, and the widest before was ${#widest}"
+    # A mark that says no is none
+    sed -i 's/^LINKS_TAKEN_OUT=.*/LINKS_TAKEN_OUT=0/' "$BACKUP_DIR/manifest"
+    t_eq "$plain" "$(_backup_describe "$BACKUP_DIR")"
+}
+
+test_restore_lists_the_backup_from_before_the_links_were_taken_out_as_that() {
+    _t_terminal
+    _t_running; fake_clock
+    _t_backup_of ONE; local marked="$BACKUP_DIR"
+    _backup_mark "$marked" LINKS_TAKEN_OUT; t_eq 0 "$?"
+    fake_clock_step 1; _t_backup_of TWO
+    local out; out="$(_action_restore < <(printf '\n') 2>&1)"
+    t_eq 1 "$(grep -c -F '+ the links to the apps' <<< "$out")" "rows that name the links to the apps"
+    t_contains "$out" "$(_backup_describe "$marked")"
+}
+
 test_restore_lists_the_backups_and_takes_the_chosen_number() {
+    _t_signed_in
     _t_terminal
     _t_running; fake_clock
     # The list is ordered by the time in each name, newest first
@@ -180,6 +220,7 @@ test_restore_lists_the_backups_and_takes_the_chosen_number() {
 }
 
 test_restore_never_offers_or_accepts_an_incomplete_backup() {
+    _t_signed_in
     _t_terminal
     _t_running
     _t_backup_of GOOD; local good="$BACKUP_DIR"
@@ -200,6 +241,7 @@ test_restore_never_offers_or_accepts_an_incomplete_backup() {
 # --- Restoring ---------------------------------------------------------------
 
 test_restore_puts_back_data_and_keeps_mode_and_port() {
+    _t_signed_in
     _t_terminal
     fx_ours proxy; fake_unit seerr.service active enabled 4242 0; fake_unit seerr-proxy.service active enabled 4300 0
     fake_http /api/v1/status 200 '{"version":"3.5.2"}'; fake_http /api/v1/settings/public 200 '{"initialized":true}'
@@ -217,6 +259,7 @@ test_restore_puts_back_data_and_keeps_mode_and_port() {
 # A database is its file together with its -wal and -shm: rows that were committed can be in the
 # -wal alone, as after a Seerr that was killed. A backup that holds them gives them back.
 test_restore_puts_back_a_stored_wal_and_shm() {
+    _t_signed_in
     _t_terminal
     _t_running
     echo OLDWAL > "$(_t_db)-wal"; echo OLDSHM > "$(_t_db)-shm"
@@ -230,6 +273,7 @@ test_restore_puts_back_a_stored_wal_and_shm() {
 
 # One that holds neither leaves neither: a -wal of the newer database would corrupt the older one
 test_restore_of_a_backup_without_wal_and_shm_leaves_none() {
+    _t_signed_in
     _t_terminal
     _t_running
     _t_backup_of OLD; local b="$BACKUP_DIR"
@@ -244,10 +288,13 @@ test_restore_from_a_settings_backup_leaves_the_database() {
     _t_terminal
     fx_ours standalone; fake_unit seerr.service active enabled 4242 0; fake_http /api/v1/status 200 '{}'
     _detect; _backup_create auto-config settings; local b="$BACKUP_DIR"; echo LATER > "$HOME/.config/seerr/db/db.sqlite3"
+    # Somebody has signed in to this Seerr
+    fake_seerr_users 1
     _action_restore "$b" config-home < <(printf 'y\n') >/dev/null; t_eq 0 "$?"; t_eq "LATER" "$(cat "$HOME/.config/seerr/db/db.sqlite3")"
 }
 
 test_restore_the_unused_data_set() {
+    _t_signed_in
     _t_terminal
     fx_base_after_proxy; fake_unit seerr.service inactive enabled; fake_http /api/v1/status 200 '{}'
     _detect; _backup_create proxy full; local b="$BACKUP_DIR"
@@ -256,6 +303,7 @@ test_restore_the_unused_data_set() {
 }
 
 test_restore_asks_which_of_two_data_sets() {
+    _t_signed_in
     _t_terminal
     fx_base_after_proxy; fake_unit seerr.service inactive enabled; fake_http /api/v1/status 200 '{}'
     _detect; _backup_create proxy full; local b="$BACKUP_DIR"
@@ -276,6 +324,7 @@ test_restore_asks_which_of_two_data_sets() {
 }
 
 test_restore_names_both_folders_when_neither_data_set_was_in_use() {
+    _t_signed_in
     _t_terminal
     fx_base_after_proxy; fake_unit seerr.service inactive enabled; fake_http /api/v1/status 200 '{}'
     _detect; _backup_create proxy full; local b="$BACKUP_DIR"
@@ -290,6 +339,7 @@ test_restore_names_both_folders_when_neither_data_set_was_in_use() {
 }
 
 test_restore_does_not_ask_when_only_one_folder_held_data() {
+    _t_signed_in
     _t_terminal
     _t_running
     _t_backup_of OLD; local b="$BACKUP_DIR"
@@ -300,6 +350,7 @@ test_restore_does_not_ask_when_only_one_folder_held_data() {
 }
 
 test_restore_without_an_app_points_to_install() {
+    _t_signed_in
     _t_terminal
     fx_ours standalone; _detect; _backup_create uninstall full; local b="$BACKUP_DIR"
     rm -rf "$HOME/seerr" "$HOME/.config/seerr" "$HOME/.config/systemd/user/seerr.service"
@@ -318,6 +369,7 @@ test_restore_warns_about_a_newer_backup() {
 }
 
 test_restore_of_a_newer_backup_needs_both_answers() {
+    _t_signed_in
     _t_terminal
     _t_running
     _t_backup_of OLD; local b="$BACKUP_DIR"
@@ -363,6 +415,7 @@ test_restore_is_refused_while_seerr_uses_another_folder() {
 }
 
 test_restore_that_leaves_seerr_worse_is_undone() {
+    _t_signed_in
     _t_terminal
     _t_running
     _t_backup_of BAD; local b="$BACKUP_DIR"
@@ -395,6 +448,7 @@ _t_setup_as_settings() {
 # A backup from before the setup was finished gives back a Seerr that is not set up. That is what
 # was chosen and confirmed, and no sign that settings were lost.
 test_restore_to_data_that_was_not_set_up_is_kept() {
+    _t_signed_in
     _t_terminal
     _t_running; _t_setup_as_settings
     local settings="$HOME/.config/seerr/settings.json" was
@@ -410,6 +464,7 @@ test_restore_to_data_that_was_not_set_up_is_kept() {
 
 # The data of a Seerr that was set up, which then starts as a new install: the settings were lost
 test_restore_that_loses_the_setup_is_undone() {
+    _t_signed_in
     _t_terminal
     _t_running; _t_setup_as_settings
     _t_backup_of OLD; local b="$BACKUP_DIR"
@@ -424,6 +479,1024 @@ test_restore_that_loses_the_setup_is_undone() {
     t_contains "$out" "Undoing the change: these checks failed after the change: initialized"
     t_eq fx_ours "$(cat "$(_t_db)")"; t_eq true "$(jq '.public.initialized' "$settings")"
     t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+}
+
+# --- A backup of settings alone, over a Seerr that nobody has signed in to ----------
+# Such a backup leaves the database as it is. Settings that say "set up", over a database without a
+# user, would be a Seerr whose first visitor becomes its administrator and holds the keys of the
+# apps. So the database in use is asked for its users, read only: without one, the settings are
+# restored as those of a Seerr that is not set up, without the apps. With one, they are restored
+# whole, as a broken settings file is repaired. Where that cannot be told, nothing is restored.
+
+T_APP_KEYS="RADARRKEY0123456789,SONARRKEY0123456789,TAUTULLIKEY0123456789"
+# What the settings of s_settings_backup hold besides those keys that is a secret: Seerr's own API
+# key, what the notification agents sign in and send with, the private Web Push key and the secret
+# that signs the sessions
+T_OTHER_SECRETS=(SEERRKEY SMTPPASS0123456789 PGPKEY0123456789 PGPPASS0123456789 DISCORDHOOK0123456789
+    WEBHOOKURL0123456789 AUTHHEADER0123456789 CUSTOMHEADER0123456789 TELEGRAMTOKEN0123456789
+    GOTIFYURL0123456789 GOTIFYTOKEN0123456789 VAPIDPRIVATE0123456789 SESSIONSECRET0123456789)
+
+_t_settings_file() {
+    printf '%s\n' "$HOME/.config/seerr/settings.json"
+}
+# Make the settings in use those of a Seerr that is set up with Plex, linked to the apps, and that
+# sends notifications by five agents: with choices of the user's own beside every secret
+_t_set_up_with_links_and_secrets() {
+    local settings; settings="$(_t_settings_file)"
+    jq '.main.mediaServerType = 1 | .main.applicationTitle = "Mine" | .main.mediaServerLogin = true
+        | .clientId = "client-1" | .vapidPrivate = "VAPIDPRIVATE0123456789" | .vapidPublic = "VAPIDPUBLIC0123456789"
+        | .sessionSecret = "SESSIONSECRET0123456789"
+        | .plex = {name: "Home", ip: "127.0.0.1", port: 9030, useSsl: false, machineId: "abc123",
+            libraries: [{id: "1", name: "Movies", enabled: true}]}
+        | .jellyfin = {name: "Jelly", ip: "10.0.0.9", port: 8096, useSsl: false, urlBase: "/j", externalHostname: "",
+            jellyfinForgotPasswordUrl: "", libraries: [], serverId: "srv1", apiKey: "JELLYFINKEY0123456789"}
+        | .radarr = [{id: 0, name: "Radarr", hostname: "127.0.0.1", port: 7878, apiKey: "RADARRKEY0123456789", useSsl: false,
+            activeProfileId: 7, activeProfileName: "Ultra", activeDirectory: "/data/m", is4k: false, isDefault: true}]
+        | .sonarr = [{id: 0, name: "Sonarr", hostname: "127.0.0.1", port: 8989, apiKey: "SONARRKEY0123456789", useSsl: false, is4k: false, isDefault: true}]
+        | .tautulli = {hostname: "127.0.0.1", port: 8181, apiKey: "TAUTULLIKEY0123456789", useSsl: false, urlBase: "/u/tautulli"}
+        | .notifications = {agents: {
+            discord: {enabled: true, embedPoster: true, types: 4094, options: {botUsername: "Seerrbot",
+                webhookUrl: "https://discord.test/api/webhooks/1/DISCORDHOOK0123456789", webhookRoleId: "role7",
+                enableMentions: true, locale: "en", useUserLocale: true}},
+            email: {enabled: true, embedPoster: true, options: {userEmailRequired: false, emailFrom: "seerr@mail.test",
+                smtpHost: "smtp.mail.test", smtpPort: 465, secure: true, ignoreTls: false, requireTls: false,
+                authUser: "mailuser", authPass: "SMTPPASS0123456789", allowSelfSigned: false, senderName: "Mine",
+                usePublicLogo: false, pgpPrivateKey: "PGPKEY0123456789", pgpPassword: "PGPPASS0123456789"}},
+            gotify: {enabled: true, embedPoster: false, types: 2, options: {url: "https://gotify.test/GOTIFYURL0123456789",
+                token: "GOTIFYTOKEN0123456789", priority: 5, locale: "en"}},
+            slack: {enabled: false, embedPoster: true, types: 0, options: {webhookUrl: "", locale: "en"}},
+            telegram: {enabled: true, embedPoster: true, types: 6, options: {botUsername: "mybot",
+                botAPI: "123456:TELEGRAMTOKEN0123456789", chatId: "-100200300", messageThreadId: "", sendSilently: true}},
+            webhook: {enabled: true, embedPoster: true, types: 8, options: {webhookUrl: "https://hooks.test/WEBHOOKURL0123456789",
+                jsonPayload: "PAYLOAD", authHeader: "Bearer AUTHHEADER0123456789",
+                customHeaders: [{key: "X-Token", value: "CUSTOMHEADER0123456789"}], supportVariables: true}},
+            webpush: {enabled: true, embedPoster: true, options: {}}}}' \
+        "$settings" > "$HOME/t" && mv "$HOME/t" "$settings"
+}
+# Print the keys of the apps that a settings file holds  $1 = the file (default settings.json)
+_t_keys_in() {
+    jq -r '[(.radarr // [])[].apiKey, (.sonarr // [])[].apiKey, .tautulli.apiKey] | map(select(. != null and . != "")) | join(",")' "${1:-$(_t_settings_file)}"
+}
+# A running install that is set up with Plex and linked to the apps, a backup of its settings alone
+# (T_BACKUP), and other settings and another database in use since then
+s_settings_backup() {
+    _t_terminal
+    _t_running; _t_setup_as_settings
+    local settings; settings="$(_t_settings_file)"
+    _t_set_up_with_links_and_secrets
+    _detect; _backup_create auto-config settings || _t_die "no backup"
+    T_BACKUP="$BACKUP_DIR"
+    t_nofile "$T_BACKUP/config-home/db/db.sqlite3"
+    jq '.main.applicationTitle = "Later" | .radarr = [] | .sonarr = [] | .tautulli = {}' "$settings" > "$HOME/t" && mv "$HOME/t" "$settings"
+    echo LATER > "$(_t_db)"
+    # shellcheck disable=SC2154 # set by seerr.sh
+    printf 'before\n' > "$log"
+    : > "$HOME/.fake/calls"
+}
+# The same install, a backup of it that holds its database as well (T_BACKUP), and other settings
+# and another database in use since then  $1 = wal for a database that has a -wal and a -shm
+s_full_backup() {
+    _t_terminal
+    _t_running; _t_setup_as_settings
+    local settings; settings="$(_t_settings_file)"
+    _t_set_up_with_links_and_secrets
+    if [[ "${1:-}" == "wal" ]]; then
+        echo OLDWAL > "$(_t_db)-wal"; echo OLDSHM > "$(_t_db)-shm"
+    fi
+    _t_backup_of OLD
+    T_BACKUP="$BACKUP_DIR"
+    t_eq OLD "$(cat "$T_BACKUP/config-home/db/db.sqlite3")"
+    rm -f "$(_t_db)-wal" "$(_t_db)-shm"
+    jq '.main.applicationTitle = "Later" | .radarr = [] | .sonarr = [] | .tautulli = {}' "$settings" > "$HOME/t" && mv "$HOME/t" "$settings"
+    echo LATER > "$(_t_db)"
+    # shellcheck disable=SC2154 # set by seerr.sh
+    printf 'before\n' > "$log"
+    : > "$HOME/.fake/calls"
+}
+# Print every folder and file of the backup with what each file holds: it is the same before and
+# after whatever only reads the backup
+_t_backup_sum() {
+    (cd "$T_BACKUP" && find . | sort && find . -type f -exec cksum {} + | sort)
+}
+# No other secret of the backup's settings is in the settings in use, in what was said or in the
+# log: Seerr has a new API key, made as Seerr makes one, the notification agents that held a secret
+# are off without it, and the Web Push keys and the secret of the sessions are left for Seerr to make
+_t_other_secrets_are_out() {
+    local settings key secret file agents
+    settings="$(_t_settings_file)"
+    key="$(jq -r '.main.apiKey' "$settings")"
+    [[ "$(printf '%s' "$key" | base64 -d 2> /dev/null)" =~ ^[0-9]{13}[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] \
+        || _t_die "the API key is not one as Seerr makes it: [$key]"
+    t_eq '||' "$(jq -r '[.vapidPrivate, .vapidPublic, .sessionSecret] | join("|")' "$settings")" "the keys that Seerr makes anew"
+    agents="$(jq -cS '.notifications.agents' "$settings")"
+    t_eq 'false|false|false|false|false|false|true' \
+        "$(jq -r '[.discord, .email, .gotify, .slack, .telegram, .webhook, .webpush] | map(.enabled | tostring) | join("|")' <<< "$agents")" "the agents that are on"
+    t_eq '{"botUsername":"Seerrbot","enableMentions":true,"locale":"en","useUserLocale":true,"webhookRoleId":"role7","webhookUrl":""}' \
+        "$(jq -cS '.discord.options' <<< "$agents")"
+    t_eq '{"allowSelfSigned":false,"authUser":"mailuser","emailFrom":"seerr@mail.test","ignoreTls":false,"requireTls":false,"secure":true,"senderName":"Mine","smtpHost":"smtp.mail.test","smtpPort":465,"usePublicLogo":false,"userEmailRequired":false}' \
+        "$(jq -cS '.email.options' <<< "$agents")"
+    t_eq '{"locale":"en","priority":5,"token":"","url":""}' "$(jq -cS '.gotify.options' <<< "$agents")"
+    t_eq '{"botAPI":"","botUsername":"mybot","chatId":"-100200300","messageThreadId":"","sendSilently":true}' \
+        "$(jq -cS '.telegram.options' <<< "$agents")"
+    t_eq '{"jsonPayload":"PAYLOAD","supportVariables":true,"webhookUrl":""}' "$(jq -cS '.webhook.options' <<< "$agents")"
+    # What is no secret stays with each agent, and the agents that held none are as they were
+    t_eq '4094|2|6|8' "$(jq -r '[.discord, .gotify, .telegram, .webhook] | map(.types | tostring) | join("|")' <<< "$agents")" "the kinds of notification"
+    t_eq "$(jq -cS '.notifications.agents | [.slack, .webpush]' "$T_BACKUP/config-home/settings.json")" "$(jq -cS '[.slack, .webpush]' <<< "$agents")"
+    # shellcheck disable=SC2154 # set by seerr.sh
+    for secret in "${T_OTHER_SECRETS[@]}"; do
+        for file in "$settings" "$HOME/out" "$log"; do
+            ! grep -qF -- "$secret" "$file" || _t_die "$secret is in $file"
+        done
+        grep -qF -- "$secret" "$T_BACKUP/config-home/settings.json" || _t_die "$secret is no longer in the backup"
+    done
+    # The new key is in the settings alone
+    ! grep -qF -- "$key" "$HOME/out" "$log" "$HOME/.fake/calls" || _t_die "the new API key was printed, logged or given to a command"
+}
+# The settings in use are those of the backup as a Seerr that is not set up holds them: no media
+# server, no link to an app, no other secret, and everything else as the backup has it
+_t_restored_as_not_set_up() {
+    local settings; settings="$(_t_settings_file)"
+    local rest='del(.radarr, .sonarr, .tautulli, .plex, .jellyfin, .public.initialized, .main.mediaServerType, .main.apiKey, .notifications, .vapidPrivate, .vapidPublic, .sessionSecret)'
+    t_eq "" "$(_t_keys_in)" "the keys of the apps"
+    t_eq '[]|[]|{}' "$(jq -r '[.radarr, .sonarr, .tautulli] | map(tojson) | join("|")' "$settings")"
+    t_eq "false|4" "$(jq -r '[.public.initialized, .main.mediaServerType] | map(tostring) | join("|")' "$settings")"
+    t_eq '{"ip":"","libraries":[],"name":"","port":32400,"useSsl":false}' "$(jq -cS '.plex' "$settings")"
+    t_eq '{"apiKey":"","externalHostname":"","ip":"","jellyfinForgotPasswordUrl":"","libraries":[],"name":"","port":8096,"serverId":"","urlBase":"","useSsl":false}' \
+        "$(jq -cS '.jellyfin' "$settings")"
+    # Nothing else of the backup's settings is touched
+    t_eq "$(jq -cS "$rest" "$T_BACKUP/config-home/settings.json")" "$(jq -cS "$rest" "$settings")" "the other settings"
+    t_eq "Mine|client-1|true" "$(jq -r '[.main.applicationTitle, .clientId, .main.mediaServerLogin] | map(tostring) | join("|")' "$settings")"
+    _t_other_secrets_are_out
+    # No key of an app, and none of the media server, in a file that was written or in what was said
+    local key file
+    # shellcheck disable=SC2154 # set by seerr.sh
+    for key in RADARRKEY0123456789 SONARRKEY0123456789 TAUTULLIKEY0123456789 JELLYFINKEY0123456789; do
+        for file in "$settings" "$HOME/out" "$log"; do
+            ! grep -qF -- "$key" "$file" || _t_die "$key is in $file"
+        done
+    done
+    t_eq "" "$(find "$HOME/.config/seerr" -name '.seerr-work.*' -o -name '*.restore-*')"
+    # The backup itself is as it was
+    t_eq "$T_APP_KEYS" "$(_t_keys_in "$T_BACKUP/config-home/settings.json")" "the keys in the backup"
+}
+# The one box that says so, and what else was taken out, by its kind and never by its value
+# $1 = how it is known that nobody has signed in
+_t_said_restored_as_not_set_up() {
+    local out; out="$(t_shown < "$HOME/out")"
+    t_eq "1" "$(grep -c 'restored as those of a Seerr that is not set up' <<< "$out")" "boxes about the settings"
+    t_contains "$out" "Nobody has signed in to this Seerr ($1), so the settings were restored as those of a Seerr that is not set up: without the media server and without the links to Radarr, Sonarr, Tautulli."
+    t_contains "$out" "becomes its administrator, and would hold the API keys of the apps"
+    t_contains "$out" 'Once Seerr is set up, "Auto-Configure Apps" links them again.'
+    t_contains "$out" "For the same reason Seerr gets a new API key, new Web Push keys and a new session secret: whatever used the old API key needs the new one, from Seerr's settings."
+    t_contains "$out" "Also taken out: the passwords, tokens and webhook addresses of these notification agents, which are switched off: Discord, Email, Gotify, Telegram, Webhook. Type them in again in Seerr's settings once it is set up."
+    t_contains "$out" "The backup itself was not changed: $T_BACKUP"
+    # What went is shown without any part of it
+    t_contains "$out" 'notifications.agents.discord.options.webhookUrl: **** → ""'
+    t_contains "$out" 'notifications.agents.email.options.authPass: **** → (not set)'
+}
+# The restore was refused before anything was touched  $1 = the settings before  $2 = the reason
+_t_refused_before_anything_changed() {
+    local out; out="$(t_shown < "$HOME/out")"
+    t_contains "$out" "Could not tell whether anybody has signed in to this Seerr: $2."
+    t_contains "$out" "This backup holds settings and no database, and over a Seerr that nobody has signed in to those are restored as not set up, without the links to the apps."
+    t_contains "$out" "Nothing was changed."
+    t_eq "$1" "$(cksum < "$(_t_settings_file)")" "the settings"; t_eq LATER "$(cat "$(_t_db)")"
+    t_eq "1" "$(_t_count)" "backups"; t_not_called '^systemctl --user (stop|start|restart)'
+    t_eq active "$(t_systemctl --user is-active seerr)"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+    t_eq "" "$(find "$HOME/.config/seerr" -name '.seerr-work.*' -o -name '*.restore-*' -o -name '*-wal' -o -name '*-shm')"
+}
+
+test_restore_of_settings_alone_over_a_database_without_a_user_is_restored_as_not_set_up() {
+    s_settings_backup; fake_seerr_users 0
+    _action_restore "$T_BACKUP" config-home < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    _t_restored_as_not_set_up; _t_said_restored_as_not_set_up "its database has no user"
+    # The database was read, not written: opened read only, and so that no file is made beside it
+    t_eq "1" "$(grep -c '^sqlite3 ' "$HOME/.fake/calls")" "calls of sqlite3"
+    t_called "^sqlite3 -batch -init /dev/null -noheader -list -readonly file:$HOME/\.config/seerr/db/db\.sqlite3\?immutable=1 select count\(\*\) from \"user\"\$"
+    t_eq LATER "$(cat "$(_t_db)")"; t_nofile "$(_t_db)-wal"; t_nofile "$(_t_db)-shm"
+    # The links that were left out are those of the backup that was restored, which is as it was:
+    # no backup is marked as the one from before links were taken out
+    t_eq "" "$(grep -l '^LINKS_TAKEN_OUT=' "$BACKUP_ROOT"/*/manifest || true)" "backups with the mark"
+    # What was there before is in the backup of the restore, and Seerr runs
+    local out; out="$(t_shown < "$HOME/out")"
+    [[ "$out" != *"Undoing the change"* ]] || _t_die "the restore was undone"
+    t_eq "2" "$(_t_count)" "backups"; t_contains "$out" "Restored the data from"
+    t_eq active "$(t_systemctl --user is-active seerr)"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+    # Nobody has signed in, and no sign-in is ready: said once
+    t_eq "1" "$(grep -c 'Seerr is not set up yet' <<< "$out")" "notices to sign in"; t_contains "$out" "sign in now"
+    t_not_called '/api/v1/auth/'; t_boxes_stand_alone "$(cat "$HOME/out")"
+}
+
+# A database that Seerr has open, or was killed with, has rows in its -wal: read with it
+test_restore_of_settings_alone_reads_a_database_together_with_its_wal() {
+    s_settings_backup; fake_seerr_users 0; echo WAL > "$(_t_db)-wal"
+    _action_restore "$T_BACKUP" config-home < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    t_called "^sqlite3 -batch -init /dev/null -noheader -list -readonly $HOME/\.config/seerr/db/db\.sqlite3 select count\(\*\) from \"user\"\$"
+    t_not_called '^sqlite3 .*immutable'
+    _t_restored_as_not_set_up; t_eq "LATER WAL" "$(cat "$(_t_db)") $(cat "$(_t_db)-wal")"
+}
+
+# The user's own start file for sqlite3 (~/.sqliterc) can turn headers on, choose another layout or
+# open another database: the count would not be read as a number, or a file would be made. So
+# sqlite3 is told to read no start file, to ask nothing, and how to print the one number.
+test_users_are_counted_without_the_start_file_of_the_users_own_sqlite3() {
+    local wal call
+    _t_running; fake_seerr_users 2; _detect
+    for wal in "" wal; do
+        : > "$HOME/.fake/calls"
+        [[ -z "$wal" ]] || echo WAL > "$(_t_db)-wal"
+        _seerr_db_users; t_eq "some" "$SEERR_DB_USERS"
+        t_eq "1" "$(grep -c '^sqlite3 ' "$HOME/.fake/calls")" "calls of sqlite3"
+        call=" $(grep '^sqlite3 ' "$HOME/.fake/calls") "
+        t_contains "$call" " -init /dev/null "; t_contains "$call" " -batch "; t_contains "$call" " -readonly "
+        t_contains "$call" " -noheader "; t_contains "$call" " -list "
+    done
+}
+
+# A path with characters that mean something in an address is still the file that is read
+test_restore_of_settings_alone_names_the_database_whatever_its_path_holds() {
+    t_eq "file:/home/a%20b/x%3Fy%23z%25/db.sqlite3?immutable=1" "$(_sqlite_immutable "/home/a b/x?y#z%/db.sqlite3")"
+}
+
+test_restore_of_settings_alone_without_a_database_is_restored_as_not_set_up() {
+    s_settings_backup; rm "$(_t_db)"
+    _action_restore "$T_BACKUP" config-home < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    _t_restored_as_not_set_up; _t_said_restored_as_not_set_up "it has no database yet"
+    t_not_called '^sqlite3 '; t_nofile "$(_t_db)"
+    t_eq active "$(t_systemctl --user is-active seerr)"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+}
+
+# Settings without a link to an app: nothing is said of apps
+test_restore_as_not_set_up_of_settings_without_a_link_names_no_app() {
+    s_settings_backup; fake_seerr_users 0
+    # The settings in use hold no link by now: a backup of those, and others in use since
+    t_eq "" "$(_t_keys_in)"
+    _detect; _backup_create auto-config settings || _t_die "no backup"
+    local b="$BACKUP_DIR"
+    jq '.main.applicationTitle = "Other"' "$(_t_settings_file)" > "$HOME/t" && mv "$HOME/t" "$(_t_settings_file)"
+    _action_restore "$b" config-home < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    local out; out="$(t_shown < "$HOME/out")"
+    t_contains "$out" "so the settings were restored as those of a Seerr that is not set up: without the media server."
+    t_contains "$out" "Whoever signs in first to a Seerr that is not set up becomes its administrator."
+    t_contains "$out" "The backup itself was not changed: $b"
+    t_eq "" "$(grep -E 'links to|API keys|Auto-Configure' <<< "$out" || true)" "rows about apps"
+    t_eq "false|4|Later" "$(jq -r '[.public.initialized, .main.mediaServerType, .main.applicationTitle] | map(tostring) | join("|")' "$(_t_settings_file)")"
+}
+
+# A Seerr that has users keeps them, and gets its settings back whole: a broken file is repaired
+test_restore_of_settings_alone_over_a_database_with_a_user_is_restored_whole() {
+    s_settings_backup; fake_seerr_users 3
+    echo '{broken' > "$(_t_settings_file)"
+    _action_restore "$T_BACKUP" config-home < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    t_eq "$(jq -cS . "$T_BACKUP/config-home/settings.json")" "$(jq -cS . "$(_t_settings_file)")" "the settings"
+    t_eq "$T_APP_KEYS|true|1" "$(_t_keys_in)|$(jq -r '[.public.initialized, .main.mediaServerType] | map(tostring) | join("|")' "$(_t_settings_file)")"
+    t_eq LATER "$(cat "$(_t_db)")"
+    local out; out="$(t_shown < "$HOME/out")"
+    t_eq "" "$(grep -E 'not set up|sign in now|Nobody has signed in' <<< "$out" || true)" "rows about a Seerr that is not set up"
+    t_not_called '/api/v1/auth/'; t_contains "$out" "Restored the data from"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+}
+
+test_restore_of_settings_alone_is_refused_without_sqlite3() {
+    s_settings_backup; fake_seerr_users 0; fake_no_sqlite3
+    local before; before="$(cksum < "$(_t_settings_file)")"
+    ( _action_restore "$T_BACKUP" config-home ) < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 1 "$?"
+    _t_refused_before_anything_changed "$before" "the sqlite3 program, which reads Seerr's database, is not installed"
+    t_contains "$(t_shown < "$HOME/out")" 'Restore a backup that is listed "with database" instead, or run this again once sqlite3 is installed.'
+    t_not_called '^sqlite3 '; t_boxes_stand_alone "$(cat "$HOME/out")"
+}
+
+test_restore_of_settings_alone_is_refused_when_the_users_cannot_be_counted() {
+    s_settings_backup
+    local before reply; before="$(cksum < "$(_t_settings_file)")"
+    # A file that is no database or a database without the table, as sqlite3 says it: and answers
+    # that are no number, or come with a failure
+    for reply in "fake" "1:" "0:" "0:two\n" "0:-1\n" "0:1\n2\n" "0: \n" "1:0\n"; do
+        : > "$HOME/.fake/calls"
+        if [[ "$reply" != "fake" ]]; then
+            T_REPLY="$reply"
+            sqlite3() { _t_record "sqlite3 $*"; printf '%b' "${T_REPLY#*:}"; return "${T_REPLY%%:*}"; }
+        fi
+        ( _action_restore "$T_BACKUP" config-home ) < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 1 "$?" "[$reply]"
+        _t_refused_before_anything_changed "$before" "sqlite3 could not count the users in $(_t_db)"
+        t_contains "$(t_shown < "$HOME/out")" 'Restore a backup that is listed "with database" instead.'
+        t_called '^sqlite3 .* -readonly '
+    done
+}
+
+test_restore_of_settings_alone_is_refused_when_the_database_cannot_be_read() {
+    s_settings_backup; fake_seerr_users 0
+    local before; before="$(cksum < "$(_t_settings_file)")"
+    chmod 000 "$(_t_db)"
+    ( _action_restore "$T_BACKUP" config-home ) < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 1 "$?"
+    chmod 600 "$(_t_db)"
+    _t_refused_before_anything_changed "$before" "$(_t_db) cannot be read"
+    t_contains "$(t_shown < "$HOME/out")" 'Restore a backup that is listed "with database" instead, or run this again once that file can be read.'
+    t_not_called '^sqlite3 '
+}
+
+# Seerr's users are then in a database this script does not read
+test_restore_of_settings_alone_is_refused_for_a_seerr_that_uses_postgresql() {
+    s_settings_backup; fake_seerr_users 0
+    printf 'DB_TYPE=postgres\n' >> "$HOME/seerr/env.conf"
+    local before; before="$(cksum < "$(_t_settings_file)")"
+    ( _action_restore "$T_BACKUP" config-home ) < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 1 "$?"
+    _t_refused_before_anything_changed "$before" "Seerr keeps its users in PostgreSQL, which this script does not read"
+    t_not_called '^sqlite3 '
+}
+
+# Restored as not set up and then worse than before: undone like any restore
+test_restore_as_not_set_up_that_leaves_seerr_worse_is_undone() {
+    s_settings_backup; fake_seerr_users 0
+    local before; before="$(cksum < "$(_t_settings_file)")"
+    systemctl() {
+        if [[ "$*" == "--user start seerr" && "$(jq -r '.main.applicationTitle' "$(_t_settings_file)")" == "Mine" ]]; then
+            fake_unit seerr.service failed enabled
+            return 1
+        fi
+        t_systemctl "$@"
+    }
+    ( _action_restore "$T_BACKUP" config-home ) < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 1 "$?"
+    local out; out="$(t_shown < "$HOME/out")"
+    t_contains "$out" "Undoing the change"; t_eq "" "$(grep -F 'Nobody has signed in' <<< "$out" || true)"
+    t_eq "$before" "$(cksum < "$(_t_settings_file)")" "the settings"; t_eq LATER "$(cat "$(_t_db)")"
+    t_eq active "$(t_systemctl --user is-active seerr)"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+}
+
+# A Seerr that was not running is not started, so nothing is asked of it and no sign-in is made
+test_restore_as_not_set_up_of_a_seerr_that_is_stopped_makes_no_sign_in() {
+    s_settings_backup; fake_seerr_users 0; fake_unit seerr.service inactive enabled
+    _media_signin_ready() { return 0; }
+    _media_bootstrap() { _t_record "bootstrap"; }
+    _action_restore "$T_BACKUP" config-home < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    _t_restored_as_not_set_up; _t_said_restored_as_not_set_up "its database has no user"
+    local out; out="$(t_shown < "$HOME/out")"
+    t_contains "$out" "Seerr was not running, so it was not started."; t_not_called '^bootstrap$'
+    t_eq "" "$(grep -F 'sign in now' <<< "$out" || true)"; t_eq inactive "$(t_systemctl --user is-active seerr)"
+    t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+}
+
+# Without a build there is no Seerr to start: the data is restored, as not set up, and that is said
+test_restore_as_not_set_up_without_an_app_says_so() {
+    s_settings_backup; fake_seerr_users 0
+    rm -rf "$HOME/seerr" "$HOME/.config/systemd/user/seerr.service"; fake_unit seerr.service inactive disabled
+    _media_bootstrap() { _t_record "bootstrap"; }
+    _action_restore "$T_BACKUP" config-home < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    _t_restored_as_not_set_up; _t_said_restored_as_not_set_up "its database has no user"
+    t_contains "$(cat "$HOME/out")" 'The data is restored. Run "Install Seerr" to build the app.'
+    t_not_called '^bootstrap$'; t_not_called '^systemctl --user (start|enable|restart)'
+    t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+}
+
+# With a sign-in ready, the restore is followed by it, as an update is: and by the links only where
+# the tick for the apps is recorded
+_t_signin_after_restore() {
+    _media_signin_ready() { return 0; }
+    _media_bootstrap() {
+        _t_record "bootstrap"
+        cp "$(_t_settings_file)" "$HOME/settings-at-sign-in.json"
+        [[ ! -e "$LOCK_FILE" ]] || : > "$HOME/lock-at-sign-in"
+        fake_seerr_set_up
+        # shellcheck disable=SC2034 # read by seerr.sh
+        MEDIA_BOOTSTRAPPED=1
+    }
+    _detect_installed_apps_label() { printf 'Radarr\n'; }
+    _action_auto_config() { _t_record "auto config"; }
+}
+
+test_restore_as_not_set_up_is_followed_by_the_sign_in_and_the_links_when_the_tick_is_recorded() {
+    s_settings_backup; fake_seerr_users 0; _t_signin_after_restore
+    sed -i 's/^AUTO_CONFIG_APPS=.*/AUTO_CONFIG_APPS=1/' "$HOME/.config/seerr/install.conf"
+    _action_restore "$T_BACKUP" config-home < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    _t_said_restored_as_not_set_up "its database has no user"
+    # The sign-in met settings without a key, under the lock, once the restore was kept
+    t_called '^bootstrap$'; t_eq "" "$(_t_keys_in "$HOME/settings-at-sign-in.json")"; t_file "$HOME/lock-at-sign-in"
+    t_eq "false" "$(jq -r '.public.initialized' "$HOME/settings-at-sign-in.json")"
+    local first second
+    first="$(grep -n -m1 '^bootstrap$' "$HOME/.fake/calls" | cut -d: -f1)"; second="$(grep -n -m1 '^auto config$' "$HOME/.fake/calls" | cut -d: -f1)"
+    [[ -n "$first" && -n "$second" && "$first" -lt "$second" ]] || _t_die "signed in at call [$first], linked at call [$second]"
+    t_eq "1" "$(grep -c '^AUTO_CONFIG_APPS=1$' "$HOME/.config/seerr/install.conf")" "the tick"
+    t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+}
+
+test_restore_as_not_set_up_is_followed_by_the_sign_in_alone_without_the_tick() {
+    s_settings_backup; fake_seerr_users 0; _t_signin_after_restore
+    _action_restore "$T_BACKUP" config-home < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    t_called '^bootstrap$'; t_not_called '^auto config$'
+    t_eq "1" "$(grep -c '^AUTO_CONFIG_APPS=0$' "$HOME/.config/seerr/install.conf")" "the tick"; t_nofile "$LOCK_FILE"
+}
+
+# The tick is read as the menu reads it: where nothing is recorded of it, it is on with an app to
+# link, and off without one
+test_restore_as_not_set_up_is_followed_by_the_links_when_no_tick_is_recorded_and_an_app_is_found() {
+    s_settings_backup; fake_seerr_users 0; _t_signin_after_restore
+    find "$HOME" -name install.conf -exec sed -i '/^AUTO_CONFIG_APPS=/d' {} +
+    t_eq "0" "$(grep -c '^AUTO_CONFIG_APPS=' "$HOME/.config/seerr/install.conf")" "lines of the tick before"
+    _load_ledger; t_eq "1" "$(_menu_auto_option "Radarr")" "the tick as the menu reads it"
+    _action_restore "$T_BACKUP" config-home < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    _t_said_restored_as_not_set_up "its database has no user"
+    t_eq "0" "$(grep -c '^AUTO_CONFIG_APPS=' "$HOME/.config/seerr/install.conf")" "lines of the tick after"
+    local first second
+    first="$(grep -n -m1 '^bootstrap$' "$HOME/.fake/calls" | cut -d: -f1)"; second="$(grep -n -m1 '^auto config$' "$HOME/.fake/calls" | cut -d: -f1)"
+    [[ -n "$first" && -n "$second" && "$first" -lt "$second" ]] || _t_die "signed in at call [$first], linked at call [$second]"
+    t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+}
+
+test_restore_as_not_set_up_is_followed_by_the_sign_in_alone_when_no_tick_is_recorded_and_no_app_is_found() {
+    s_settings_backup; fake_seerr_users 0; _t_signin_after_restore
+    _detect_installed_apps_label() { :; }
+    find "$HOME" -name install.conf -exec sed -i '/^AUTO_CONFIG_APPS=/d' {} +
+    _load_ledger; t_eq "0" "$(_menu_auto_option "")" "the tick as the menu reads it"
+    _action_restore "$T_BACKUP" config-home < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    t_called '^bootstrap$'; t_not_called '^auto config$'; t_nofile "$LOCK_FILE"
+}
+
+# A restore that is whole makes no sign-in: that Seerr has its users
+test_restore_that_is_whole_makes_no_sign_in() {
+    s_settings_backup; fake_seerr_users 1; _t_signin_after_restore
+    sed -i 's/^AUTO_CONFIG_APPS=.*/AUTO_CONFIG_APPS=1/' "$HOME/.config/seerr/install.conf"
+    _action_restore "$T_BACKUP" config-home < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    t_not_called '^bootstrap$'; t_not_called '^auto config$'; t_eq "$T_APP_KEYS" "$(_t_keys_in)"
+}
+
+# Both restores end with the same call for the sign-in: the mode, the tick for the apps, and that
+# Seerr's setup was not known before
+test_restore_as_not_set_up_asks_for_the_sign_in_in_one_way() {
+    s_settings_backup; fake_seerr_users 0
+    _media_finish() { _t_record "media finish $*"; }
+    _detect_installed_apps_label() { printf 'Radarr\n'; }
+    sed -i 's/^AUTO_CONFIG_APPS=.*/AUTO_CONFIG_APPS=1/' "$HOME/.config/seerr/install.conf"
+    _action_restore "$T_BACKUP" config-home < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    t_eq "media finish 0 1 1" "$(grep '^media finish' "$HOME/.fake/calls")"
+}
+
+# --- A backup with its database, of a Seerr that nobody has signed in to ------------
+# Such a backup brings its database with it, and that one decides: it is asked for its users where
+# it lies in the backup, read only, before anything is changed. Without one, the settings are
+# restored as those of a Seerr that is not set up, as over a database in use that has none. With
+# one, everything is restored whole. Where that cannot be told, nothing is restored. The backup
+# that an update takes of a Seerr nobody signed in to is such a one.
+
+# The restore was refused before anything was touched, the backup included
+# $1 = the settings before  $2 = the backup before  $3 = the reason
+_t_backup_refused_before_anything_changed() {
+    local out; out="$(t_shown < "$HOME/out")"
+    t_contains "$out" "Could not tell whether anybody has signed in to the Seerr of this backup: $3."
+    t_contains "$out" "A backup whose database has no user is restored as not set up, without the links to the apps."
+    t_contains "$out" "Nothing was changed."
+    # A backup "with database" is what this one is: that advice is not given
+    t_eq "" "$(grep -F 'with database' <<< "$out" | grep -v 'Restore the data from' || true)" "advice that does not fit"
+    t_eq "$1" "$(cksum < "$(_t_settings_file)")" "the settings"; t_eq LATER "$(cat "$(_t_db)")"
+    t_eq "$2" "$(_t_backup_sum)" "the backup"
+    t_eq "1" "$(_t_count)" "backups"; t_not_called '^systemctl --user (stop|start|restart)'
+    t_eq active "$(t_systemctl --user is-active seerr)"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+    t_eq "" "$(find "$HOME/.config/seerr" -name '.seerr-work.*' -o -name '*.restore-*' -o -name '*-wal' -o -name '*-shm')"
+}
+
+test_restore_of_a_backup_whose_database_has_no_user_is_restored_as_not_set_up() {
+    # The database in use has users: it is not the one that is asked
+    s_full_backup; fake_seerr_users 4; fake_seerr_users 0 "$T_BACKUP/"
+    local before; before="$(_t_backup_sum)"
+    _action_restore "$T_BACKUP" config-home < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    _t_restored_as_not_set_up; _t_said_restored_as_not_set_up "the database of the backup has no user"
+    # The database is the backup's, as it is there
+    t_eq OLD "$(cat "$(_t_db)")"; t_nofile "$(_t_db)-wal"; t_nofile "$(_t_db)-shm"
+    # It was read where it lies in the backup, once: read only, and so that no file is made beside it
+    t_eq "1" "$(grep -c '^sqlite3 ' "$HOME/.fake/calls")" "calls of sqlite3"
+    t_called "^sqlite3 -batch -init /dev/null -noheader -list -readonly file:$T_BACKUP/config-home/db/db\.sqlite3\?immutable=1 select count\(\*\) from \"user\"\$"
+    t_eq "$before" "$(_t_backup_sum)" "the backup"
+    t_eq "" "$(grep -l '^LINKS_TAKEN_OUT=' "$BACKUP_ROOT"/*/manifest || true)" "backups with the mark"
+    local out; out="$(t_shown < "$HOME/out")"
+    [[ "$out" != *"Undoing the change"* ]] || _t_die "the restore was undone"
+    t_eq "2" "$(_t_count)" "backups"; t_contains "$out" "Restored the data from"
+    t_eq active "$(t_systemctl --user is-active seerr)"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+    # Nobody has signed in, and no sign-in is ready: said once
+    t_eq "1" "$(grep -c 'Seerr is not set up yet' <<< "$out")" "notices to sign in"; t_contains "$out" "sign in now"
+    t_not_called '/api/v1/auth/'; t_boxes_stand_alone "$(cat "$HOME/out")"
+}
+
+# Settings that say "not set up" themselves, with the links in them, are no other case
+test_restore_of_a_backup_that_was_never_set_up_and_has_no_user_loses_its_links() {
+    _t_terminal; _t_running; _t_setup_as_settings; _t_set_up_with_links_and_secrets
+    jq '.public.initialized = false' "$(_t_settings_file)" > "$HOME/t" && mv "$HOME/t" "$(_t_settings_file)"
+    _t_backup_of OLD; T_BACKUP="$BACKUP_DIR"; fake_seerr_users 0
+    # shellcheck disable=SC2154 # set by seerr.sh
+    printf 'before\n' > "$log"
+    _action_restore "$T_BACKUP" config-home < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    _t_restored_as_not_set_up; _t_said_restored_as_not_set_up "the database of the backup has no user"
+}
+
+# A backup's database that was taken with a -wal has rows in it: both are read, from a copy, as
+# reading them where they lie would write the -shm beside them
+test_restore_reads_the_database_of_a_backup_together_with_its_wal_from_a_copy() {
+    s_full_backup wal; fake_seerr_users 0
+    local before call copy; before="$(_t_backup_sum)"
+    sqlite3() {
+        local database="${*: -2:1}"
+        printf '%s\n' "$(cat "$database") $(cat "$database-wal") $(find "${database%/*}" -mindepth 1 -printf '%f\n' | sort | tr '\n' ' ')" > "$HOME/copy-as-read"
+        _t_sqlite3 "$@"
+    }
+    _action_restore "$T_BACKUP" config-home < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    t_eq "1" "$(grep -c '^sqlite3 ' "$HOME/.fake/calls")" "calls of sqlite3"
+    call="$(grep '^sqlite3 ' "$HOME/.fake/calls")"
+    t_contains "$call" "sqlite3 -batch -init /dev/null -noheader -list -readonly /"
+    [[ "$call" != *"$BACKUP_ROOT"* && "$call" != *"$HOME/.config/seerr/"* && "$call" != *immutable* ]] \
+        || _t_die "the database was not read from a copy: $call"
+    # The copy held the database and its -wal and nothing else, and is gone
+    t_eq "OLD OLDWAL db.sqlite3 db.sqlite3-wal " "$(cat "$HOME/copy-as-read")"
+    copy="${call% select count*}"; copy="${copy##* }"
+    t_nofile "$copy"; t_nofile "${copy%/*}"
+    t_eq "$before" "$(_t_backup_sum)" "the backup"
+    _t_restored_as_not_set_up; t_eq "OLD OLDWAL OLDSHM" "$(cat "$(_t_db)") $(cat "$(_t_db)-wal") $(cat "$(_t_db)-shm")"
+}
+
+# The copy goes with a run that is ended while it counts
+test_the_copy_of_a_backups_database_is_removed_when_the_run_ends() {
+    s_full_backup wal
+    _sqlite_copy "$T_BACKUP/config-home/db/db.sqlite3"; t_eq 0 "$?"
+    local dir="$DB_COPY_DIR"
+    t_eq "OLD OLDWAL" "$(cat "$dir/db.sqlite3") $(cat "$dir/db.sqlite3-wal")"
+    t_eq "700" "$(stat -c %a "$dir")" "the mode of the folder"
+    ( _cleanup ) > /dev/null 2>&1
+    t_nofile "$dir"
+}
+
+test_restore_of_a_backup_is_refused_when_no_copy_of_its_database_can_be_made() {
+    s_full_backup wal; fake_seerr_users 0
+    local before settings; before="$(_t_backup_sum)"; settings="$(cksum < "$(_t_settings_file)")"
+    mktemp() {
+        [[ "${1:-}" != "-d" ]] || return 1
+        command mktemp "$@"
+    }
+    ( _action_restore "$T_BACKUP" config-home ) < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 1 "$?"
+    _t_backup_refused_before_anything_changed "$settings" "$before" \
+        "no copy of $T_BACKUP/config-home/db/db.sqlite3 and its -wal could be made in ${TMPDIR:-/tmp} to read them from"
+    t_not_called '^sqlite3 '
+}
+
+# A backup whose database has a user is the data of a Seerr that has its administrator: whole
+test_restore_of_a_backup_whose_database_has_a_user_is_restored_whole() {
+    # The database in use has no user: it is not the one that is asked
+    s_full_backup; fake_seerr_users 0; fake_seerr_users 2 "$T_BACKUP/"
+    local before; before="$(_t_backup_sum)"
+    _action_restore "$T_BACKUP" config-home < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    t_eq "$(jq -cS . "$T_BACKUP/config-home/settings.json")" "$(jq -cS . "$(_t_settings_file)")" "the settings"
+    t_eq "$T_APP_KEYS|true|1|SEERRKEY" "$(_t_keys_in)|$(jq -r '[.public.initialized, .main.mediaServerType, .main.apiKey] | map(tostring) | join("|")' "$(_t_settings_file)")"
+    t_eq OLD "$(cat "$(_t_db)")"; t_eq "$before" "$(_t_backup_sum)" "the backup"
+    t_eq "1" "$(grep -c '^sqlite3 ' "$HOME/.fake/calls")" "calls of sqlite3"; t_called "^sqlite3 .* -readonly file:$T_BACKUP/config-home/db/"
+    local out; out="$(t_shown < "$HOME/out")"
+    t_eq "" "$(grep -E 'not set up|sign in now|Nobody has signed in|taken out' <<< "$out" || true)" "rows about a Seerr that is not set up"
+    t_not_called '/api/v1/auth/'; t_contains "$out" "Restored the data from"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+}
+
+test_restore_of_a_backup_with_its_database_is_refused_without_sqlite3() {
+    s_full_backup; fake_seerr_users 0; fake_no_sqlite3
+    local before settings; before="$(_t_backup_sum)"; settings="$(cksum < "$(_t_settings_file)")"
+    ( _action_restore "$T_BACKUP" config-home ) < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 1 "$?"
+    _t_backup_refused_before_anything_changed "$settings" "$before" "the sqlite3 program, which reads Seerr's database, is not installed"
+    t_contains "$(t_shown < "$HOME/out")" "is restored as not set up, without the links to the apps. Run this again once sqlite3 is installed. Nothing was changed."
+    t_not_called '^sqlite3 '; t_boxes_stand_alone "$(cat "$HOME/out")"
+}
+
+test_restore_of_a_backup_with_its_database_is_refused_when_the_users_cannot_be_counted() {
+    s_full_backup
+    local before settings reply; before="$(_t_backup_sum)"; settings="$(cksum < "$(_t_settings_file)")"
+    # A file that is no database or a database without the table, as sqlite3 says it: and answers
+    # that are no number, or come with a failure
+    for reply in "fake" "1:" "0:" "0:two\n" "0:-1\n" "0:1\n2\n" "1:0\n"; do
+        : > "$HOME/.fake/calls"
+        if [[ "$reply" != "fake" ]]; then
+            T_REPLY="$reply"
+            sqlite3() { _t_record "sqlite3 $*"; printf '%b' "${T_REPLY#*:}"; return "${T_REPLY%%:*}"; }
+        fi
+        ( _action_restore "$T_BACKUP" config-home ) < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 1 "$?" "[$reply]"
+        _t_backup_refused_before_anything_changed "$settings" "$before" "sqlite3 could not count the users in $T_BACKUP/config-home/db/db.sqlite3"
+        # Nothing helps there, so nothing is advised
+        t_contains "$(t_shown < "$HOME/out")" "is restored as not set up, without the links to the apps. Nothing was changed."
+        t_called '^sqlite3 .* -readonly '
+    done
+}
+
+# Seerr's users are then in a database this script does not read, whatever file the backup holds
+test_restore_of_a_backup_with_its_database_is_refused_for_a_seerr_that_uses_postgresql() {
+    s_full_backup; fake_seerr_users 3
+    printf 'DB_TYPE=postgres\n' >> "$HOME/seerr/env.conf"
+    local before settings; before="$(_t_backup_sum)"; settings="$(cksum < "$(_t_settings_file)")"
+    ( _action_restore "$T_BACKUP" config-home ) < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 1 "$?"
+    _t_backup_refused_before_anything_changed "$settings" "$before" "Seerr keeps its users in PostgreSQL, which this script does not read"
+    t_not_called '^sqlite3 '
+}
+
+# What the count says of a file of a backup that cannot be read, which no restore gets as far as
+test_users_of_a_backups_database_that_cannot_be_read_are_not_known() {
+    s_full_backup; fake_seerr_users 0
+    local db="$T_BACKUP/config-home/db/db.sqlite3"
+    chmod 000 "$db"
+    _seerr_db_users "$db" backup
+    chmod 600 "$db"
+    t_eq "unknown|$db cannot be read|Run this again once that file can be read." "$SEERR_DB_USERS|$SEERR_DB_WHY|$SEERR_DB_HELP"
+    t_not_called '^sqlite3 '
+}
+
+test_restore_of_a_backup_whose_database_has_no_user_is_followed_by_the_sign_in_and_the_links() {
+    s_full_backup; fake_seerr_users 0; _t_signin_after_restore
+    sed -i 's/^AUTO_CONFIG_APPS=.*/AUTO_CONFIG_APPS=1/' "$HOME/.config/seerr/install.conf"
+    _action_restore "$T_BACKUP" config-home < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    _t_said_restored_as_not_set_up "the database of the backup has no user"
+    # The sign-in met settings without a key, under the lock, once the restore was kept
+    t_called '^bootstrap$'; t_eq "" "$(_t_keys_in "$HOME/settings-at-sign-in.json")"; t_file "$HOME/lock-at-sign-in"
+    t_eq "false" "$(jq -r '.public.initialized' "$HOME/settings-at-sign-in.json")"
+    local first second
+    first="$(grep -n -m1 '^bootstrap$' "$HOME/.fake/calls" | cut -d: -f1)"; second="$(grep -n -m1 '^auto config$' "$HOME/.fake/calls" | cut -d: -f1)"
+    [[ -n "$first" && -n "$second" && "$first" -lt "$second" ]] || _t_die "signed in at call [$first], linked at call [$second]"
+    t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+}
+
+# The same call as after a restore of settings alone
+test_restore_of_a_backup_whose_database_has_no_user_asks_for_the_sign_in_in_the_same_way() {
+    s_full_backup; fake_seerr_users 0
+    _media_finish() { _t_record "media finish $*"; }
+    _detect_installed_apps_label() { printf 'Radarr\n'; }
+    sed -i 's/^AUTO_CONFIG_APPS=.*/AUTO_CONFIG_APPS=1/' "$HOME/.config/seerr/install.conf"
+    _action_restore "$T_BACKUP" config-home < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    t_eq "media finish 0 1 1" "$(grep '^media finish' "$HOME/.fake/calls")"
+}
+
+test_restore_of_a_backup_whose_database_has_no_user_makes_no_sign_in_to_a_seerr_that_is_stopped() {
+    s_full_backup; fake_seerr_users 0; fake_unit seerr.service inactive enabled
+    _media_finish() { _t_record "media finish $*"; }
+    _action_restore "$T_BACKUP" config-home < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    _t_restored_as_not_set_up; _t_said_restored_as_not_set_up "the database of the backup has no user"
+    t_not_called '^media finish'; t_eq inactive "$(t_systemctl --user is-active seerr)"
+}
+
+# Restored as not set up and then worse than before: undone like any restore, database and all
+test_restore_of_a_backup_whose_database_has_no_user_that_leaves_seerr_worse_is_undone() {
+    s_full_backup; fake_seerr_users 0
+    local before; before="$(cksum < "$(_t_settings_file)")"
+    systemctl() {
+        if [[ "$*" == "--user start seerr" && "$(cat "$(_t_db)")" == OLD ]]; then
+            fake_unit seerr.service failed enabled
+            return 1
+        fi
+        t_systemctl "$@"
+    }
+    ( _action_restore "$T_BACKUP" config-home ) < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 1 "$?"
+    local out; out="$(t_shown < "$HOME/out")"
+    t_contains "$out" "Undoing the change"; t_eq "" "$(grep -F 'Nobody has signed in' <<< "$out" || true)"
+    t_eq "$before" "$(cksum < "$(_t_settings_file)")" "the settings"; t_eq LATER "$(cat "$(_t_db)")"
+    t_eq active "$(t_systemctl --user is-active seerr)"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+}
+
+# A backup that holds a database and no settings puts the database back and leaves the settings in
+# use as they are, as it always did: nothing is asked of it
+test_restore_of_a_database_without_settings_leaves_the_settings_in_use() {
+    _t_terminal; _t_running; _t_setup_as_settings; _t_set_up_with_links_and_secrets
+    cp "$(_t_settings_file)" "$HOME/settings.kept"; rm "$(_t_settings_file)"
+    _t_backup_of OLD; local b="$BACKUP_DIR"
+    t_nofile "$b/config-home/settings.json"; t_file "$b/config-home/db/db.sqlite3"
+    cp "$HOME/settings.kept" "$(_t_settings_file)"; fake_seerr_users 0
+    : > "$HOME/.fake/calls"
+    _action_restore "$b" config-home < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    t_not_called '^sqlite3 '; t_eq OLD "$(cat "$(_t_db)")"
+    t_eq "$(jq -cS . "$HOME/settings.kept")" "$(jq -cS . "$(_t_settings_file)")" "the settings"
+    t_eq "" "$(grep -E 'Nobody has signed in|sign in now' "$HOME/out" || true)"
+}
+
+# --- The other secrets of settings that are restored as not set up -------------------
+# Whoever signs in first to a Seerr that is not set up is its administrator, and reads in its
+# settings what the notification agents sign in and send with, and could use Seerr's own API key
+# without signing in at all. So none of that is in settings restored as not set up.
+
+# Settings with every notification agent of Seerr v3.5.2 switched on, each with all its secrets
+_t_every_agent() {
+    jq -n '{clientId: "client-1", vapidPrivate: "VAPIDPRIVATE0123456789", vapidPublic: "VAPIDPUBLIC0123456789",
+        sessionSecret: "SESSIONSECRET0123456789",
+        main: {apiKey: "SEERRKEY", applicationTitle: "Mine", mediaServerType: 1},
+        network: {proxy: {enabled: true, hostname: "proxy.test", port: 8080, user: "PROXYUSER0123456789", password: "PROXYPASS0123456789"}},
+        public: {initialized: true},
+        notifications: {agents: {
+            discord: {enabled: true, embedPoster: true, types: 2, options: {webhookUrl: "https://d.test/DISCORDHOOK0123456789",
+                webhookRoleId: "r", enableMentions: true, locale: "de", useUserLocale: false}},
+            email: {enabled: true, embedPoster: true, options: {userEmailRequired: true, emailFrom: "a@b.test", smtpHost: "smtp.test",
+                smtpPort: 25, secure: false, ignoreTls: false, requireTls: true, authUser: "mailuser", authPass: "SMTPPASS0123456789",
+                allowSelfSigned: false, senderName: "S", usePublicLogo: true, pgpPrivateKey: "PGPKEY0123456789", pgpPassword: "PGPPASS0123456789"}},
+            gotify: {enabled: true, embedPoster: false, types: 2, options: {url: "https://g.test/GOTIFYURL0123456789",
+                token: "GOTIFYTOKEN0123456789", priority: 7, locale: "en"}},
+            ntfy: {enabled: true, embedPoster: true, types: 2, options: {url: "https://n.test/NTFYURL0123456789", topic: "NTFYTOPIC0123456789",
+                tags: "tv", authMethodUsernamePassword: true, username: "NTFYUSER0123456789", password: "NTFYPASS0123456789",
+                authMethodToken: true, token: "NTFYTOKEN0123456789", priority: 4, locale: "en"}},
+            pushbullet: {enabled: true, embedPoster: false, types: 2, options: {accessToken: "PUSHBULLETTOKEN0123456789", channelTag: "tag"}},
+            pushover: {enabled: true, embedPoster: true, types: 2, options: {accessToken: "PUSHOVERAPP0123456789",
+                userToken: "PUSHOVERUSER0123456789", sound: "bike"}},
+            slack: {enabled: true, embedPoster: true, types: 2, options: {webhookUrl: "https://s.test/SLACKHOOK0123456789", locale: "fr"}},
+            telegram: {enabled: true, embedPoster: true, types: 2, options: {botUsername: "bot", botAPI: "1:TELEGRAMTOKEN0123456789",
+                chatId: "-42", messageThreadId: "9", sendSilently: true}},
+            webhook: {enabled: true, embedPoster: true, types: 2, options: {webhookUrl: "https://w.test/WEBHOOKURL0123456789",
+                jsonPayload: "PAYLOAD", authHeader: "AUTHHEADER0123456789", customHeaders: [{key: "X-K", value: "CUSTOMHEADER0123456789"}],
+                supportVariables: true}},
+            webpush: {enabled: true, embedPoster: true, options: {}}}}}' > "$1"
+}
+
+test_settings_as_new_takes_the_secrets_of_every_notification_agent_out() {
+    local file="$HOME/every.json" work="$HOME/work.json" before secret
+    _t_every_agent "$file"; before="$(cksum < "$file")"
+    _settings_as_new "$file" > "$work"; t_eq 0 "$?"
+    t_eq "$before" "$(cksum < "$file")" "the file read"
+    # Each agent that held a secret is off, with its secrets as a new install has them: "" for a
+    # field Seerr writes for a new install, and no field where it writes none. The rest stays.
+    _t_agent() { jq -cS --arg a "$1" '.notifications.agents[$a] | [.enabled, .types, .options]' "$work"; }
+    t_eq '[false,2,{"enableMentions":true,"locale":"de","useUserLocale":false,"webhookRoleId":"r","webhookUrl":""}]' "$(_t_agent discord)"
+    t_eq '[false,null,{"allowSelfSigned":false,"authUser":"mailuser","emailFrom":"a@b.test","ignoreTls":false,"requireTls":true,"secure":false,"senderName":"S","smtpHost":"smtp.test","smtpPort":25,"usePublicLogo":true,"userEmailRequired":true}]' \
+        "$(_t_agent email)"
+    t_eq '[false,2,{"locale":"en","priority":7,"token":"","url":""}]' "$(_t_agent gotify)"
+    t_eq '[false,2,{"locale":"en","priority":4,"tags":"tv","topic":"","url":""}]' "$(_t_agent ntfy)"
+    t_eq '[false,2,{"accessToken":"","channelTag":"tag"}]' "$(_t_agent pushbullet)"
+    t_eq '[false,2,{"accessToken":"","sound":"bike","userToken":""}]' "$(_t_agent pushover)"
+    t_eq '[false,2,{"locale":"fr","webhookUrl":""}]' "$(_t_agent slack)"
+    t_eq '[false,2,{"botAPI":"","botUsername":"bot","chatId":"-42","messageThreadId":"9","sendSilently":true}]' "$(_t_agent telegram)"
+    t_eq '[false,2,{"jsonPayload":"PAYLOAD","supportVariables":true,"webhookUrl":""}]' "$(_t_agent webhook)"
+    # Web Push has no secret among its own settings and stays on: its keys are made anew by Seerr
+    t_eq '[true,null,{}]' "$(_t_agent webpush)"
+    t_eq '|||client-1' "$(jq -r '[.vapidPrivate, .vapidPublic, .sessionSecret, .clientId] | join("|")' "$work")"
+    for secret in SEERRKEY SMTPPASS PGPKEY PGPPASS DISCORDHOOK GOTIFYURL GOTIFYTOKEN NTFYURL NTFYTOPIC NTFYUSER NTFYPASS NTFYTOKEN \
+        PUSHBULLETTOKEN PUSHOVERAPP PUSHOVERUSER SLACKHOOK TELEGRAMTOKEN WEBHOOKURL AUTHHEADER CUSTOMHEADER VAPIDPRIVATE VAPIDPUBLIC SESSIONSECRET \
+        PROXYUSER PROXYPASS; do
+        ! grep -qF -- "$secret" "$work" || _t_die "$secret is in the settings as new"
+    done
+    # The proxy of the network settings held a name and a password: off without them, the rest kept
+    t_eq '{"proxy":{"enabled":false,"hostname":"proxy.test","password":"","port":8080,"user":""}}' "$(jq -cS '.network' "$work")" "the network settings"
+    # The agents are named in one order, by the names Seerr gives them
+    t_eq "Discord, Email, Gotify, ntfy, Pushbullet, Pushover, Slack, Telegram, Webhook" "$(_settings_secret_agents "$file")"
+    t_eq "" "$(_settings_secret_agents "$work")" "the agents that still hold a secret"
+}
+
+# One secret is enough for an agent to be named and switched off, whichever it is
+test_settings_as_new_takes_each_secret_out_on_its_own() {
+    local file="$HOME/one.json" work="$HOME/work.json" field agent name
+    while read -r agent field name; do
+        jq -n --arg a "$agent" --arg f "$field" '{notifications: {agents: {($a): {enabled: true, options: {($f): "ONESECRET0123456789", kept: "yes"}}}}}' > "$file"
+        t_eq "$name" "$(_settings_secret_agents "$file")" "$agent $field"
+        _settings_as_new "$file" > "$work"; t_eq 0 "$?" "$agent $field"
+        ! grep -qF ONESECRET "$work" || _t_die "the $field of $agent is in the settings as new"
+        t_eq "false|yes" "$(jq -r --arg a "$agent" '.notifications.agents[$a] | [.enabled, .options.kept] | map(tostring) | join("|")' "$work")" "$agent $field"
+    done << 'EOF'
+discord webhookUrl Discord
+email authPass Email
+email pgpPrivateKey Email
+email pgpPassword Email
+gotify url Gotify
+gotify token Gotify
+ntfy url ntfy
+ntfy topic ntfy
+ntfy username ntfy
+ntfy password ntfy
+ntfy token ntfy
+pushbullet accessToken Pushbullet
+pushover accessToken Pushover
+pushover userToken Pushover
+slack webhookUrl Slack
+telegram botAPI Telegram
+webhook webhookUrl Webhook
+webhook authHeader Webhook
+webhook customHeaders Webhook
+EOF
+}
+
+# An agent that holds no secret is as it was, switched on or not
+test_settings_as_new_leaves_an_agent_without_a_secret_as_it_is() {
+    local file="$HOME/none.json" work="$HOME/work.json"
+    jq -n '{notifications: {agents: {
+        discord: {enabled: false, embedPoster: true, types: 0, options: {webhookUrl: "", webhookRoleId: "", enableMentions: true, locale: "en", useUserLocale: true}},
+        email: {enabled: true, embedPoster: true, options: {emailFrom: "a@b.test", smtpHost: "127.0.0.1", smtpPort: 25, authUser: "", senderName: "S"}},
+        ntfy: {enabled: false, embedPoster: true, types: 0, options: {url: "", topic: "", tags: "", authMethodToken: true, priority: 3, locale: "en"}},
+        telegram: {enabled: false, embedPoster: true, types: 0, options: {botAPI: "", chatId: "-42", messageThreadId: "", sendSilently: false}},
+        webhook: {enabled: false, embedPoster: true, types: 0, options: {webhookUrl: "", jsonPayload: "PAYLOAD", customHeaders: []}},
+        webpush: {enabled: true, embedPoster: true, options: {}}}}}' > "$file"
+    _settings_as_new "$file" > "$work"; t_eq 0 "$?"
+    t_eq "$(jq -cS '.notifications' "$file")" "$(jq -cS '.notifications' "$work")" "the notification settings"
+    t_eq "" "$(_settings_secret_agents "$file")"
+    # Settings without any notification settings get none
+    printf '%s\n' '{"main":{"apiKey":"SEERRKEY"}}' > "$file"
+    _settings_as_new "$file" > "$work"; t_eq 0 "$?"
+    t_eq "null|" "$(jq -c '.notifications' "$work")|$(_settings_secret_agents "$file")"
+}
+
+# An agent that Seerr v3.5.2 does not have, or one in a shape Seerr does not write, can hold anything:
+# it is removed whole, and Seerr writes its own for a new install in its place as it starts
+test_settings_as_new_removes_an_agent_that_is_not_known_or_not_in_its_shape() {
+    local file="$HOME/odd.json" work="$HOME/work.json"
+    jq -n '{notifications: {agents: {
+        lunasea: {enabled: true, types: 2, options: {webhookUrl: "https://l.test/LUNAHOOK0123456789"}},
+        later: {},
+        discord: "DISCORDTEXT0123456789",
+        slack: {enabled: true, options: "SLACKTEXT0123456789"},
+        telegram: {enabled: true, embedPoster: true, types: 2, options: {botAPI: "1:TELEGRAMTOKEN0123456789", chatId: "-42"}},
+        webpush: {enabled: true, embedPoster: true, options: {}}}}}' > "$file"
+    t_eq "Discord, Slack, Telegram, others that this script does not know" "$(_settings_secret_agents "$file")"
+    _settings_as_new "$file" > "$work"; t_eq 0 "$?"
+    t_eq '{"later":{},"telegram":{"embedPoster":true,"enabled":false,"options":{"botAPI":"","chatId":"-42"},"types":2},"webpush":{"embedPoster":true,"enabled":true,"options":{}}}' \
+        "$(jq -cS '.notifications.agents' "$work")"
+    # Notification settings that are no list of agents at all go whole
+    local odd
+    for odd in '{"notifications":"NOTIFTEXT0123456789"}' '{"notifications":{"agents":["AGENTTEXT0123456789"]}}'; do
+        printf '%s\n' "$odd" > "$file"
+        t_eq "others that this script does not know" "$(_settings_secret_agents "$file")" "$odd"
+        _settings_as_new "$file" > "$work"; t_eq 0 "$?" "$odd"
+        ! grep -qE 'NOTIFTEXT|AGENTTEXT' "$work" || _t_die "kept: $odd"
+    done
+}
+
+# Seerr makes a key of the time in milliseconds and a random UUID, in base64 (v3.5.2,
+# server/lib/settings/index.ts): the new one is made the same way, differs each time, and is given
+# to no command as an argument
+test_settings_as_new_gives_seerr_a_new_api_key_of_its_own_making() {
+    local file="$HOME/every.json" first second key seed
+    _t_every_agent "$file"
+    jq() { _t_record "jq $*"; command jq "$@"; }
+    first="$(_settings_as_new "$file" | command jq -r '.main.apiKey')"
+    second="$(_settings_as_new "$file" | command jq -r '.main.apiKey')"
+    [[ -n "$first" && "$first" != "$second" && "$first" != "SEERRKEY" ]] || _t_die "the keys: [$first] [$second]"
+    for key in "$first" "$second"; do
+        seed="$(printf '%s' "$key" | base64 -d)"
+        [[ "$seed" =~ ^[0-9]{13}[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$ ]] \
+            || _t_die "not a key as Seerr makes it: [$key]"
+        t_eq "68" "${#key}" "the length of the key"
+        # Neither the key nor the UUID it is made of
+        ! grep -qF -e "$key" -e "${seed:13}" "$HOME/.fake/calls" || _t_die "a key was given to a command as an argument"
+    done
+    t_called '^jq '
+}
+
+# Where the system gives no time or no UUID, the key is left empty: Seerr makes one itself when it
+# starts with none (the same file, load()). Never the key of the backup.
+test_settings_as_new_leaves_the_api_key_to_seerr_when_it_cannot_make_one() {
+    local file="$HOME/every.json"
+    _t_every_agent "$file"
+    _seerr_api_key_seed() { return 1; }
+    t_eq "" "$(_settings_as_new "$file" | jq -r '.main.apiKey')"
+}
+
+test_seerr_api_key_seed_is_the_time_in_milliseconds_and_a_uuid() {
+    fake_clock
+    local seed; seed="$(_seerr_api_key_seed)"; t_eq 0 "$?"
+    t_eq "1767268800000" "${seed:0:13}"
+    [[ "${seed:13}" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$ ]] || _t_die "no UUID: [${seed:13}]"
+    # A clock that gives no milliseconds is no time to make a key of
+    date() { printf '1767268800\n'; }
+    seed="$(_seerr_api_key_seed)"; t_eq "1|" "$?|$seed"
+}
+
+# The settings of a Seerr as not set up, worked out on a copy: the file read is not touched
+test_settings_as_new_marks_the_settings_as_not_set_up_and_keeps_the_rest() {
+    s_settings_backup
+    local file="$T_BACKUP/config-home/settings.json" before
+    before="$(cksum < "$file")"
+    _settings_as_new "$file" > "$HOME/work.json"; t_eq 0 "$?"
+    t_eq "$before" "$(cksum < "$file")" "the file read"
+    t_eq '[]|[]|{}|false|4' "$(jq -r '[(.radarr | tojson), (.sonarr | tojson), (.tautulli | tojson), (.public.initialized | tostring), (.main.mediaServerType | tostring)] | join("|")' "$HOME/work.json")"
+    t_eq "32400|8096||" "$(jq -r '[.plex.port, .jellyfin.port, .jellyfin.apiKey, .plex.machineId] | map(. // "" | tostring) | join("|")' "$HOME/work.json")"
+    t_eq "Mine|true" "$(jq -r '[.main.applicationTitle, .main.mediaServerLogin] | map(tostring) | join("|")' "$HOME/work.json")"
+    echo '{broken' > "$HOME/broken.json"
+    local out; out="$(_settings_as_new "$HOME/broken.json" 2> /dev/null)"; t_eq "1|" "$?|$out"
+}
+
+# --- The proxy of Seerr's network settings in settings that are restored as not set up ---
+# Seerr gives its network settings whole to an administrator, and with them the name and the
+# password it signs in to that proxy with. So neither is in settings restored as not set up, and the
+# proxy is off, as it could not be signed in to: which is said. Its address and the rest are kept.
+
+# One of the two is enough for both to go and for the proxy to be off, whatever it is written as
+test_settings_as_new_takes_the_name_and_the_password_of_the_proxy_out() {
+    local file="$HOME/proxy.json" work="$HOME/work.json" held
+    for held in '{"user":"PROXYUSER0123456789","password":"PROXYPASS0123456789"}' '{"user":"PROXYUSER0123456789","password":""}' \
+        '{"user":"","password":"PROXYPASS0123456789"}' '{"password":"PROXYPASS0123456789"}' '{"user":1234567890,"password":["PROXYPASS0123456789"]}'; do
+        jq -n --argjson held "$held" '{network: {csrfProtection: true, trustProxy: true, dnsCache: {enabled: true}, apiRequestTimeout: 5000,
+            proxy: ({enabled: true, hostname: "proxy.test", port: 3128, useSsl: true, bypassFilter: "*.lan", bypassLocalAddresses: false} + $held)}}' > "$file"
+        _settings_secret_proxy "$file"; t_eq 0 "$?" "$held"
+        _settings_as_new "$file" > "$work"; t_eq 0 "$?" "$held"
+        t_eq '{"apiRequestTimeout":5000,"csrfProtection":true,"dnsCache":{"enabled":true},"proxy":{"bypassFilter":"*.lan","bypassLocalAddresses":false,"enabled":false,"hostname":"proxy.test","password":"","port":3128,"useSsl":true,"user":""},"trustProxy":true}' \
+            "$(jq -cS '.network' "$work")" "$held"
+        ! grep -qE 'PROXYUSER|PROXYPASS|1234567890' "$work" || _t_die "kept: $held"
+        _settings_secret_proxy "$work"; t_eq 1 "$?" "$held"
+    done
+}
+
+# A proxy that holds neither is as it was, switched on or not: and settings without one get none
+test_settings_as_new_leaves_a_proxy_without_a_name_and_a_password_as_it_is() {
+    local file="$HOME/proxy.json" work="$HOME/work.json" network
+    for network in '{"trustProxy":true,"proxy":{"enabled":true,"hostname":"proxy.test","port":3128,"useSsl":false,"user":"","password":"","bypassFilter":"","bypassLocalAddresses":true}}' \
+        '{"proxy":{"enabled":true,"hostname":"proxy.test","port":3128}}' '{"proxy":{"enabled":false,"hostname":"","port":8080,"user":null,"password":null}}' \
+        '{"trustProxy":true}' '{"proxy":null}' '{"proxy":{}}' '"TEXT"' 'null'; do
+        jq -n --argjson network "$network" '{main: {apiKey: "SEERRKEY"}, network: $network}' > "$file"
+        _settings_secret_proxy "$file"; t_eq 1 "$?" "$network"
+        _settings_as_new "$file" > "$work"; t_eq 0 "$?" "$network"
+        t_eq "$(jq -cS '.network' "$file")" "$(jq -cS '.network' "$work")" "the network settings of $network"
+    done
+    printf '%s\n' '{"main":{"apiKey":"SEERRKEY"}}' > "$file"
+    _settings_as_new "$file" > "$work"; t_eq 0 "$?"
+    t_eq "false" "$(jq -c 'has("network")' "$work")"
+}
+
+# A proxy in a shape that Seerr does not write can hold anything: it is removed whole, and Seerr
+# writes its own for a new install in its place as it starts
+test_settings_as_new_removes_a_proxy_that_is_not_in_its_shape() {
+    local file="$HOME/proxy.json" work="$HOME/work.json" odd
+    for odd in '"http://PROXYUSER0123456789:PROXYPASS0123456789@proxy.test:3128"' '["PROXYPASS0123456789"]' 'true' '3128'; do
+        jq -n --argjson odd "$odd" '{network: {trustProxy: true, proxy: $odd}}' > "$file"
+        _settings_secret_proxy "$file"; t_eq 0 "$?" "$odd"
+        _settings_as_new "$file" > "$work"; t_eq 0 "$?" "$odd"
+        t_eq '{"trustProxy":true}' "$(jq -cS '.network' "$work")" "$odd"
+    done
+}
+
+T_PROXY='{"enabled":true,"hostname":"proxy.test","port":3128,"useSsl":true,"user":"PROXYUSER0123456789","password":"PROXYPASS0123456789","bypassFilter":"*.lan","bypassLocalAddresses":false}'
+T_PROXY_ROW="Also taken out: the name and the password of the proxy in Seerr's network settings, and that proxy is switched off. Type them in again in Seerr's settings once it is set up."
+# Give the settings of the backup a proxy among their network settings  $1 = the proxy, as JSON
+_t_backup_with_proxy() {
+    local file="$T_BACKUP/config-home/settings.json"
+    jq --argjson proxy "$1" '.network.proxy = $proxy' "$file" > "$HOME/t" && cat "$HOME/t" > "$file" && rm "$HOME/t"
+    t_eq "$(jq -cS . <<< "$1")" "$(jq -cS '.network.proxy' "$file")" "the proxy in the backup"
+}
+# The proxy of T_PROXY is in the settings in use without its name and its password, and off: neither
+# is in what was written, said or logged, not in part either, and one row says so. The rest of the
+# proxy and of the network settings is as the backup has it, which holds both as before.
+_t_proxy_secrets_are_out() {
+    local settings out secret file; settings="$(_t_settings_file)"; out="$(t_shown < "$HOME/out")"
+    t_eq '{"bypassFilter":"*.lan","bypassLocalAddresses":false,"enabled":false,"hostname":"proxy.test","password":"","port":3128,"useSsl":true,"user":""}' \
+        "$(jq -cS '.network.proxy' "$settings")"
+    t_eq "$(jq -cS '.network | del(.proxy)' "$T_BACKUP/config-home/settings.json")" "$(jq -cS '.network | del(.proxy)' "$settings")" "the other network settings"
+    # shellcheck disable=SC2154 # set by seerr.sh
+    for secret in PROXYUSER0123456789 PROXYPASS0123456789 PROXYUSER PROXYPASS; do
+        for file in "$settings" "$HOME/out" "$log"; do
+            ! grep -qF -- "$secret" "$file" || _t_die "$secret is in $file"
+        done
+        grep -qF -- "$secret" "$T_BACKUP/config-home/settings.json" || _t_die "$secret is no longer in the backup"
+    done
+    t_contains "$out" 'network.proxy.user: **** → ""'; t_contains "$out" 'network.proxy.password: **** → ""'
+    t_contains "$out" 'network.proxy.enabled: true → false'
+    t_eq "1" "$(grep -c 'of the proxy in' <<< "$out")" "rows about the proxy"; t_contains "$out" "$T_PROXY_ROW"
+    t_eq "1" "$(grep -c 'restored as those of a Seerr that is not set up' <<< "$out")" "boxes about the settings"
+    t_eq "false|4|" "$(jq -r '[.public.initialized, .main.mediaServerType] | map(tostring) | join("|")' "$settings")|$(_t_keys_in)"
+    _t_other_secrets_are_out
+}
+
+test_restore_of_settings_alone_as_not_set_up_takes_the_name_and_the_password_of_the_proxy_out() {
+    s_settings_backup; fake_seerr_users 0; _t_backup_with_proxy "$T_PROXY"
+    _action_restore "$T_BACKUP" config-home < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    _t_proxy_secrets_are_out; _t_said_restored_as_not_set_up "its database has no user"
+    t_eq active "$(t_systemctl --user is-active seerr)"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+    t_boxes_stand_alone "$(cat "$HOME/out")"
+}
+
+test_restore_of_a_backup_whose_database_has_no_user_takes_the_name_and_the_password_of_the_proxy_out() {
+    s_full_backup; fake_seerr_users 0; _t_backup_with_proxy "$T_PROXY"
+    _action_restore "$T_BACKUP" config-home < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    _t_proxy_secrets_are_out; _t_said_restored_as_not_set_up "the database of the backup has no user"
+    t_eq OLD "$(cat "$(_t_db)")"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+}
+
+# The row is there without one about notification agents as well, where none of them held a secret
+test_restore_as_not_set_up_names_the_proxy_without_any_notification_agent() {
+    s_settings_backup; fake_seerr_users 0; _t_backup_with_proxy "$T_PROXY"
+    jq 'del(.notifications)' "$T_BACKUP/config-home/settings.json" > "$HOME/t" && cat "$HOME/t" > "$T_BACKUP/config-home/settings.json"
+    _action_restore "$T_BACKUP" config-home < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    local out; out="$(t_shown < "$HOME/out")"
+    t_contains "$out" "$T_PROXY_ROW"; t_eq "" "$(grep -F 'notification agents' <<< "$out" || true)" "rows about notification agents"
+    t_eq "false||" "$(jq -r '[.network.proxy.enabled, .network.proxy.user, .network.proxy.password] | map(tostring) | join("|")' "$(_t_settings_file)")"
+}
+
+# A proxy without a name and a password is nobody's secret: it is as the backup has it, and on
+test_restore_as_not_set_up_leaves_a_proxy_without_a_name_and_a_password_as_it_is() {
+    s_settings_backup; fake_seerr_users 0
+    _t_backup_with_proxy '{"enabled":true,"hostname":"proxy.test","port":3128,"useSsl":true,"user":"","password":"","bypassFilter":"*.lan","bypassLocalAddresses":false}'
+    _action_restore "$T_BACKUP" config-home < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    _t_restored_as_not_set_up; _t_said_restored_as_not_set_up "its database has no user"
+    t_eq "$(jq -cS '.network' "$T_BACKUP/config-home/settings.json")" "$(jq -cS '.network' "$(_t_settings_file)")" "the network settings"
+    t_eq "true|proxy.test" "$(jq -r '[.network.proxy.enabled, .network.proxy.hostname] | map(tostring) | join("|")' "$(_t_settings_file)")"
+    t_eq "" "$(grep -F 'of the proxy in' "$HOME/out" || true)" "rows about the proxy"
+}
+
+# A Seerr that has its users gets the proxy back as the backup has it, name and password included
+test_restore_that_is_whole_leaves_the_name_and_the_password_of_the_proxy_in() {
+    s_settings_backup; fake_seerr_users 3; _t_backup_with_proxy "$T_PROXY"
+    _action_restore "$T_BACKUP" config-home < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    t_eq "$(jq -cS . "$T_BACKUP/config-home/settings.json")" "$(jq -cS . "$(_t_settings_file)")" "the settings"
+    t_eq "$(jq -cS . <<< "$T_PROXY")" "$(jq -cS '.network.proxy' "$(_t_settings_file)")" "the proxy"
+    local out; out="$(t_shown < "$HOME/out")"
+    t_eq "" "$(grep -E 'of the proxy in|taken out' <<< "$out" || true)" "rows about what was taken out"
+    # shellcheck disable=SC2154 # set by seerr.sh
+    ! grep -qE 'PROXYUSER|PROXYPASS' "$HOME/out" "$log" || _t_die "the name or the password of the proxy was printed or logged"
+}
+
+# The lines of a change show the name and the password of the proxy as they show a notification
+# text: never a part of either
+test_settings_diff_report_shows_no_part_of_the_name_and_the_password_of_the_proxy() {
+    local old="$HOME/old.json" new="$HOME/new.json" report
+    jq -n --argjson proxy "$T_PROXY" '{network: {proxy: $proxy}}' > "$old"
+    jq '.network.proxy |= (.user = "OTHERUSER0123456789" | .password = "pw" | .hostname = "other.test" | .port = 8080)' "$old" > "$new"
+    report="$(_settings_diff_report "$old" "$new")"; t_eq 0 "$?"
+    t_eq "$(printf '%s\n' 'network.proxy.hostname: **** → ****' 'network.proxy.password: **** → ****' 'network.proxy.port: 3128 → 8080' 'network.proxy.user: **** → ****')" \
+        "$(sort <<< "$report")"
 }
 
 # --- An unfinished earlier change --------------------------------------------
@@ -447,6 +1520,7 @@ _t_backed_up() {
 }
 
 test_unfinished_change_is_finished_first_by_default() {
+    _t_signed_in
     _t_terminal
     s_unfinished
     local out; out="$(_action_restore "$T_CHOSEN" < <(printf '\ny\n'))"; t_eq 0 "$?"
@@ -486,6 +1560,7 @@ test_unfinished_change_is_finished_when_the_input_ends() {
 }
 
 test_unfinished_change_can_be_set_aside() {
+    _t_signed_in
     _t_terminal
     s_unfinished
     # A recovery that failed leaves the services stopped
@@ -501,6 +1576,7 @@ test_unfinished_change_can_be_set_aside() {
 
 # s and Enter at the first question, then a number and Enter at the list, then y and Enter
 test_set_aside_then_a_backup_picked_from_the_list() {
+    _t_signed_in
     _t_terminal
     s_unfinished
     fake_unit seerr.service inactive enabled
@@ -511,6 +1587,7 @@ test_set_aside_then_a_backup_picked_from_the_list() {
 }
 
 test_set_aside_does_not_point_to_a_backup_that_is_gone() {
+    _t_signed_in
     _t_terminal
     s_unfinished
     fake_unit seerr.service inactive enabled
@@ -522,6 +1599,7 @@ test_set_aside_does_not_point_to_a_backup_that_is_gone() {
 }
 
 test_set_aside_does_not_call_a_damaged_backup_still_there() {
+    _t_signed_in
     _t_terminal
     s_unfinished
     fake_unit seerr.service inactive enabled
@@ -540,6 +1618,7 @@ test_set_aside_does_not_call_a_damaged_backup_still_there() {
 # Setting the earlier change aside is part of the restore: while the restore can still be refused,
 # the earlier change stays on record, and "Nothing was changed" is true
 test_unfinished_change_stays_on_record_when_the_restore_is_refused() {
+    _t_signed_in
     _t_terminal
     s_unfinished
     systemctl() { [[ "$*" != "--user stop seerr" ]] || return 1; t_systemctl "$@"; }
