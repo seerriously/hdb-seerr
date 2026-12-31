@@ -89,7 +89,7 @@ flowchart LR
 The script installs Ombi if it is missing, then turns it off, after asking you, to use its port.
 
 > [!WARNING]
-> **Leave Ombi off.** If it is turned on again in the Swizzin panel, Seerr stops answering. To fix it, run `sudo box stop ombi` and `sudo box disable ombi`, then **Configure Subpath Proxy**.
+> **Leave Ombi off.** If it is turned on again in the Swizzin panel, Seerr stops answering. To fix it, run `box stop ombi` and `box disable ombi`, then **Configure Subpath Proxy**.
 
 <details>
 <summary><b>More about the proxy and Subnet Everywhere</b></summary>
@@ -238,7 +238,7 @@ You see exactly what goes and what stays, and nothing is removed until you answe
 > [!CAUTION]
 > With **Backups** and **Leftover files** both on, nothing of your Seerr settings or database is kept.
 
-**If you used the proxy and keep Ombi:** the web server still sends `/<user>/ombi` to a port where nothing of yours listens, and another account could take it. Turn Ombi on again (`sudo box enable ombi`, `sudo box start ombi`) or remove it too. The same goes for a change from the proxy to standalone.
+**If you used the proxy and keep Ombi:** the web server still sends `/<user>/ombi` to a port where nothing of yours listens, and another account could take it. Turn Ombi on again (`box enable ombi`, `box start ombi`) or remove it too. The same goes for a change from the proxy to standalone.
 
 ## Troubleshooting
 

@@ -543,7 +543,7 @@ test_interrupt_rolls_back_without_asking_about_ombi() {
         t_begin proxy 1 settings 0
         TXN_OMBI_STOPPED=1; fake_ombi 0; echo BROKEN > "$HOME/.config/seerr/settings.json"; exit 130
     ) <<< "y" > "$HOME/out" 2>&1
-    t_contains "$(cat "$HOME/out")" "sudo box enable ombi"; t_not_called '^sudo box (enable|start) ombi'
+    t_contains "$(cat "$HOME/out")" "box enable ombi"; t_not_called '^sudo box (enable|start) ombi'
     t_contains "$(cat "$HOME/.config/seerr/settings.json")" "SEERRKEY"
 }
 # Ombi was on before, and the change stopped it
@@ -560,7 +560,7 @@ _ombi_stopped_by_change() {
 test_rollback_turns_ombi_on_again_on_yes_only() {
     _ombi_stopped_by_change 1
     _txn_offer_ombi <<< "n" > "$HOME/out"
-    t_contains "$(cat "$HOME/out")" "sudo box start ombi"; t_not_called '^sudo box (enable|start) ombi'
+    t_contains "$(cat "$HOME/out")" "box start ombi"; t_not_called '^sudo box (enable|start) ombi'
     _txn_offer_ombi <<< "y" > "$HOME/out"
     t_called '^sudo box enable ombi'; t_called '^sudo box start ombi'
 }
@@ -936,7 +936,7 @@ test_recovery_of_a_broken_started_state_names_the_ombi_that_run_turned_off_on_no
     local out; out="$(t_shown < "$HOME/out")"
     t_contains "$out" "Nothing was restored. The backup from before that change is in"
     t_contains "$out" "An earlier run turned Ombi off, and it is still off"
-    t_contains "$out" "sudo box enable ombi"; t_contains "$out" "sudo box start ombi"
+    t_contains "$out" "box enable ombi"; t_contains "$out" "box start ombi"
     t_eq 1 "$(grep -c 'turned Ombi off' <<< "$out")" "times it was said"
     t_nofile "$MARKER_FILE"; t_nofile "$OMBI_OFF_FILE"; t_not_called '^sudo box (enable|start)'
     t_boxes_stand_alone "$(cat "$HOME/out")"
@@ -948,7 +948,7 @@ test_recovery_of_a_broken_started_state_says_nothing_of_ombi_on_no_where_that_ru
     _can_ask() { return 0; }
     _recover_killed_run <<< "n" > "$HOME/out"
     t_contains "$(cat "$HOME/out")" "Nothing was restored."
-    t_eq "" "$(grep -E 'Ombi|sudo box' "$HOME/out" || true)"
+    t_eq "" "$(grep -E 'Ombi|box [a-z]+ ombi' "$HOME/out" || true)"
 }
 test_recovery_of_a_broken_started_state_behind_the_proxy_says_nothing_of_ombi_on_no() {
     fx_ours proxy; fake_unit seerr.service active enabled 4242 0; t_begin update 1 full 0
@@ -960,7 +960,7 @@ test_recovery_of_a_broken_started_state_behind_the_proxy_says_nothing_of_ombi_on
     _can_ask() { return 0; }
     _recover_killed_run <<< "n" > "$HOME/out"
     t_contains "$(cat "$HOME/out")" "Nothing was restored."
-    t_eq "" "$(grep -E 'turned Ombi off|sudo box' "$HOME/out" || true)"; t_nofile "$MARKER_FILE"
+    t_eq "" "$(grep -E 'turned Ombi off|box [a-z]+ ombi' "$HOME/out" || true)"; t_nofile "$MARKER_FILE"
 }
 test_recovery_does_not_decide_without_a_terminal() {
     _killed_after_start
@@ -1083,18 +1083,18 @@ _killed_with_ombi_off() {
 }
 # What the output says about Ombi, without its colours and marks
 _ombi_lines() {
-    grep -E 'Ombi|Swizzin panel|sudo box' "$HOME/out" | sed 's/\x1b\[[0-9;]*[mK]//g; s/^ *[^ A-Za-z]* *//' | tr '\n' '|'
+    grep -E 'Ombi|Swizzin panel|box [a-z]+ ombi' "$HOME/out" | sed 's/\x1b\[[0-9;]*[mK]//g; s/^ *[^ A-Za-z]* *//' | tr '\n' '|'
 }
 test_recovery_says_that_a_killed_run_left_ombi_off() {
     _killed_with_ombi_off
     _recover_killed_run > "$HOME/out"
-    t_eq "An earlier run turned Ombi off, and it is still off|To turn it on again, use the Swizzin panel, or run:|sudo box enable ombi|sudo box start ombi|" "$(_ombi_lines)"
+    t_eq "An earlier run turned Ombi off, and it is still off|To turn it on again, use the Swizzin panel, or run:|box enable ombi|box start ombi|" "$(_ombi_lines)"
     t_nofile "$MARKER_FILE"; t_eq "active" "$(systemctl --user is-active seerr)"
 }
 test_recovery_names_only_what_is_still_off_of_ombi() {
     _killed_with_ombi_off; sudo box enable ombi
     _recover_killed_run > "$HOME/out"
-    t_contains "$(_ombi_lines)" "sudo box start ombi"; t_eq "" "$(grep 'sudo box enable' "$HOME/out" || true)"
+    t_contains "$(_ombi_lines)" "box start ombi"; t_eq "" "$(grep 'box enable' "$HOME/out" || true)"
 }
 test_recovery_says_nothing_about_an_ombi_that_is_on_again() {
     _killed_with_ombi_off; sudo box enable ombi; sudo box start ombi
@@ -1107,7 +1107,7 @@ test_recovery_says_nothing_about_ombi_when_the_run_did_not_touch_it() {
 test_recovery_of_a_missing_backup_still_says_that_ombi_was_left_off() {
     _killed_with_ombi_off; rm -rf "$BACKUP_ROOT"/2*
     _recover_killed_run > "$HOME/out"
-    t_contains "$(_ombi_lines)" "sudo box enable ombi|sudo box start ombi|"; t_nofile "$MARKER_FILE"
+    t_contains "$(_ombi_lines)" "box enable ombi|box start ombi|"; t_nofile "$MARKER_FILE"
 }
 # A change that is kept runs behind the proxy, where Ombi is meant to be off
 test_recovery_that_keeps_the_change_says_nothing_about_ombi() {
@@ -1478,7 +1478,7 @@ test_recovery_that_restores_nothing_keeps_the_record_of_an_ombi_that_was_turned_
     _recover_killed_run <<< "n" > "$HOME/out"; t_eq 0 "$?"
     t_nofile "$MARKER_FILE"; t_eq "enable start" "$(cat "$OMBI_OFF_FILE")"
     _ombi_off_report > "$HOME/out"
-    t_contains "$(_ombi_lines)" "sudo box enable ombi|sudo box start ombi|"; t_nofile "$OMBI_OFF_FILE"
+    t_contains "$(_ombi_lines)" "box enable ombi|box start ombi|"; t_nofile "$OMBI_OFF_FILE"
 }
 test_recovery_restores_nothing_when_a_newer_file_cannot_be_copied_aside() {
     _killed_and_used_again
@@ -1582,7 +1582,7 @@ test_rollback_lets_an_interrupt_through_once_the_restore_is_done() {
 _expect_ombi_still_off() {
     local out; out="$(cat "$HOME/out")"
     t_contains "$out" "turned Ombi off, and it is still off"; t_contains "$out" "Swizzin panel"
-    t_contains "$out" "sudo box enable ombi"; t_contains "$out" "sudo box start ombi"
+    t_contains "$out" "box enable ombi"; t_contains "$out" "box start ombi"
     t_not_called '^sudo box'
 }
 test_a_failed_rollback_says_that_ombi_is_still_off() {

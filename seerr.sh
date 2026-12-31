@@ -2893,7 +2893,7 @@ _recover_ombi_note() {
 	_warn "An earlier run turned Ombi off${2:+ $2}, and it is still off"
 	_info "To turn it on again, use the Swizzin panel, or run:"
 	for command in "${commands[@]}"; do
-		_info "sudo box $command ombi"
+		_info "box $command ombi"
 	done
 }
 
@@ -3646,8 +3646,8 @@ _txn_ombi_left_off() {
 	[[ $TXN_OMBI_STOPPED -eq 1 ]] || return 0
 	_warn "This action turned Ombi off, and it is still off"
 	_info "To turn it on again, use the Swizzin panel, or run:"
-	_info "sudo box enable ombi"
-	_info "sudo box start ombi"
+	_info "box enable ombi"
+	_info "box start ombi"
 }
 
 # Offer to turn Ombi on again when this change turned it off and it was on before. A state that
@@ -3670,13 +3670,13 @@ _txn_offer_ombi() {
 	fi
 	if [[ $answer -eq 0 ]]; then
 		for command in "${commands[@]}"; do
-			_host_box "$command" ombi || _warn "'sudo box $command ombi' failed"
+			_host_box "$command" ombi || _warn "'box $command ombi' failed"
 		done
 		return
 	fi
 	_info "Ombi was on before this action. To turn it on again:"
 	for command in "${commands[@]}"; do
-		_info "sudo box $command ombi"
+		_info "box $command ombi"
 	done
 }
 
@@ -4387,7 +4387,7 @@ _stop_and_disable_ombi() {
 		TXN_OMBI_STOPPED=1
 	fi
 	_host_box stop ombi 2> /dev/null || true
-	_host_box disable ombi || _fail "'sudo box disable ombi' failed"
+	_host_box disable ombi || _fail "'box disable ombi' failed"
 
 	local waited=0
 	while pgrep -u "$(whoami)" -f 'Apps/Ombi/Ombi' > /dev/null 2>&1 && ((waited < 10)); do
@@ -4412,13 +4412,13 @@ _stop_and_disable_ombi() {
 # (_action_route_note).
 _ensure_ombi_route() {
 	if [[ ! -f "$INSTALL_DIR/.ombi.lock" ]]; then
-		_step "Provisioning ${OMBI_BASE_PATH} Nginx route via 'sudo box install ombi'..."
+		_step "Provisioning ${OMBI_BASE_PATH} Nginx route via 'box install ombi'..."
 		ACTION_ROUTE_MAKING=1
-		_host_box install ombi || _fail "'sudo box install ombi' failed"
+		_host_box install ombi || _fail "'box install ombi' failed"
 	fi
 
 	if [[ ! -f "$INSTALL_DIR/.ombi.lock" ]]; then
-		_fail "$INSTALL_DIR/.ombi.lock not found after 'sudo box install ombi'"
+		_fail "$INSTALL_DIR/.ombi.lock not found after 'box install ombi'"
 	fi
 
 	local ombi_port
@@ -4446,14 +4446,14 @@ _ensure_ombi_route() {
 _route_left_note() {
 	local port="$1" remove="$2" where="the port of its route for Ombi"
 	local left="Ombi is still disabled: this script does not turn it on again when Seerr leaves its route."
-	local -a turn_on=("To close it, turn Ombi on again in the Swizzin panel, or run: sudo box enable ombi" "and then: sudo box start ombi")
+	local -a turn_on=("To close it, turn Ombi on again in the Swizzin panel, or run: box enable ombi" "and then: box start ombi")
 	[[ -f "$INSTALL_DIR/.ombi.lock" ]] || return 0
 	_ombi_state
 	[[ $OMBI_ACTIVE != "1" ]] || return 0
 	[[ ! $port =~ ^[0-9]+$ ]] || where="port $port"
 	if [[ $OMBI_ENABLED == "1" ]]; then
 		left="Ombi is enabled, and is not running."
-		turn_on=("To close it, start Ombi in the Swizzin panel, or run: sudo box start ombi")
+		turn_on=("To close it, start Ombi in the Swizzin panel, or run: box start ombi")
 	elif [[ $OMBI_ENABLED != "0" ]]; then
 		left="Ombi is not running, and whether it is enabled could not be read."
 	fi
@@ -8044,7 +8044,7 @@ _confirm_ombi_disable() {
 		_admonition warning -t "OMBI PROXY CONFIRMATION" -- \
 			"${C_TEXT}This host has no route for ${OMBI_BASE_PATH} yet. To serve Seerr${C_RESET}" \
 			"${C_TEXT}there, this installer will first install Ombi, which makes${C_RESET}" \
-			"${C_TEXT}the route (sudo box install ombi), and then automatically${C_RESET}" \
+			"${C_TEXT}the route (box install ombi), and then automatically${C_RESET}" \
 			"${C_TEXT}stop and disable Ombi (it will show as disabled in your${C_RESET}" \
 			"${C_TEXT}Swizzin panel while Seerr uses it).${C_RESET}"
 	else
@@ -8092,7 +8092,7 @@ _confirm_uninstall() {
 	)
 	if [[ $UNINSTALL_OMBI -eq 1 ]]; then
 		title+=" AND OMBI"
-		lines+=("${C_MUTED}${G_BULLET} sudo box remove ombi + ~/Apps/Ombi + ~/.config/ombi${C_RESET}")
+		lines+=("${C_MUTED}${G_BULLET} box remove ombi + ~/Apps/Ombi + ~/.config/ombi${C_RESET}")
 	fi
 	if [[ $UNINSTALL_LEFTOVERS -eq 1 ]]; then
 		# Each folder can hold a database and API keys
@@ -8827,7 +8827,7 @@ _action_update() {
 	# Said once the change is kept: one that is undone has put the links back
 	[[ -z $unlinked ]] || _settings_unlinked_note "$unlinked" "$BACKUP_DIR"
 	# The same holds for the proxy that this change took away
-	[[ $leaves_proxy -ne 1 ]] || _route_left_note "$route_port" "sudo box remove ombi"
+	[[ $leaves_proxy -ne 1 ]] || _route_left_note "$route_port" "box remove ombi"
 	# A proxy that did not answer before the update either is no reason to undo it, and no reason to
 	# call an address ready that leads nowhere. The update is kept, and Seerr runs at its own port: one
 	# that is not set up is signed in to, or the user is told to sign in now. The links are left for
@@ -8970,7 +8970,7 @@ _action_refuse_unusable_known_port() {
 	_action_read_known_port
 	if [[ -z $ACTION_KNOWN_PORT ]]; then
 		way_on="$(_action_way_to_give_port)"
-		_fail "The host's route for Ombi ($INSTALL_DIR/.ombi.lock) names no port, and no port is known for the proxy: none is recorded in $LEDGER_FILE or in $SYSTEMD_DIR/seerr-proxy.service, and no running Ombi process shows one. The port is the one the host sends $OMBI_BASE_PATH to. The host writes it into $INSTALL_DIR/.ombi.lock as a line OMBIPORT=<port>, which is missing there: your host's panel may show Ombi's port, and your host's support knows it. Then $way_on: it asks for the port and records it. Turning Ombi on and running this again ('sudo box enable ombi', then 'sudo box start ombi') is enough only where Ombi's process then shows the port on its command line: where it shows none, only \"Configure Subpath Proxy\" helps. Nothing was changed."
+		_fail "The host's route for Ombi ($INSTALL_DIR/.ombi.lock) names no port, and no port is known for the proxy: none is recorded in $LEDGER_FILE or in $SYSTEMD_DIR/seerr-proxy.service, and no running Ombi process shows one. The port is the one the host sends $OMBI_BASE_PATH to. The host writes it into $INSTALL_DIR/.ombi.lock as a line OMBIPORT=<port>, which is missing there: your host's panel may show Ombi's port, and your host's support knows it. Then $way_on: it asks for the port and records it. Turning Ombi on and running this again ('box enable ombi', then 'box start ombi') is enough only where Ombi's process then shows the port on its command line: where it shows none, only \"Configure Subpath Proxy\" helps. Nothing was changed."
 	fi
 	_action_proxy_port_usable "$ACTION_KNOWN_PORT" "$ACTION_KNOWN_PORT_SOURCE" 1
 }
@@ -9117,7 +9117,7 @@ _action_route_note() {
 		state="installed and disabled"
 	fi
 	_info "This action had the host install Ombi, which made the route ${OMBI_BASE_PATH} ($INSTALL_DIR/.ombi.lock). Both were left in place: Ombi is $state."
-	_info "To remove Ombi, use your host's panel, or run: sudo box remove ombi"
+	_info "To remove Ombi, use your host's panel, or run: box remove ombi"
 }
 
 # Serve Seerr at the Ombi route: env.conf, settings.json, the proxy and its unit, as one change that
@@ -9592,7 +9592,7 @@ _remove() {
 # the lock. Status 1 when one of the files could not be removed.
 _uninstall_ombi() {
 	local p left=0 by_host=1 earlier=""
-	_step "Running 'sudo box remove ombi'..."
+	_step "Running 'box remove ombi'..."
 	UNINSTALL_OMBI_STARTED=1
 	if _host_box remove ombi; then
 		UNINSTALL_OMBI_GONE=1
@@ -9601,7 +9601,7 @@ _uninstall_ombi() {
 	else
 		UNINSTALL_OMBI_STARTED=0
 		by_host=0
-		_info "'sudo box remove ombi' returned an error (or Ombi was not installed) — continuing cleanup"
+		_info "'box remove ombi' returned an error (or Ombi was not installed) — continuing cleanup"
 	fi
 
 	pkill -TERM -u "$(whoami)" -f 'Apps/Ombi/Ombi' 2> /dev/null || true
@@ -9631,7 +9631,7 @@ _uninstall_ombi() {
 			_ombi_off_report quiet
 			earlier=". An earlier run of this script had turned Ombi off: nothing is left of it to turn on again"
 		fi
-		_warn "'sudo box remove ombi' returned an error: Ombi's files were removed all the same${earlier}"
+		_warn "'box remove ombi' returned an error: Ombi's files were removed all the same${earlier}"
 	fi
 }
 
@@ -10733,7 +10733,7 @@ _uninstall_options() {
 		_uninstall_option_row "$backups" "Backups" b "every backup in ~/.config/seerr-backups: $count found"
 		_uninstall_option_row "$leftovers" "Leftover files" l "older app folders, failed builds and the installer's logs"
 		[[ $has_ombi -eq 0 ]] \
-			|| _uninstall_option_row "$ombi" "Ombi" m "sudo box remove ombi, ~/Apps/Ombi, ~/.config/ombi"
+			|| _uninstall_option_row "$ombi" "Ombi" m "box remove ombi, ~/Apps/Ombi, ~/.config/ombi"
 		_note "Nothing is removed yet: the next screen lists it all and asks first."
 
 		# The key bar: the last row, left without a newline
@@ -12191,9 +12191,9 @@ _media_bootstrap_steps() {
 	elif [[ $running -ne 0 ]]; then
 		# What would help depends on how far the question came (_media_running)
 		case "$MEDIA_RUNNING_UNKNOWN" in
-			sudo) unknown="'sudo -n box status $app' did not run, as when sudo wants a password for it. Run 'sudo box status $app' once in this terminal, so that sudo has your password, then run this again." ;;
-			silent) unknown="'sudo box status $app' printed nothing about it. Check in the panel that $name is installed and running, then run this again." ;;
-			*) unknown="'sudo box status $app' named no state for it. $runs" ;;
+			sudo) unknown="'box status $app' did not run, as when sudo wants a password for it. Run 'box status $app' once in this terminal, so that sudo has your password, then run this again." ;;
+			silent) unknown="'box status $app' printed nothing about it. Check in the panel that $name is installed and running, then run this again." ;;
+			*) unknown="'box status $app' named no state for it. $runs" ;;
 		esac
 		_media_not_set_up "Could not tell whether $name is running, so this script did not sign in to Seerr with it" "$unknown"
 		return 1

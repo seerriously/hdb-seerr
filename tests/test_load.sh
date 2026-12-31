@@ -21,6 +21,14 @@ test_running_without_a_terminal_is_refused() {
     t_eq 1 "$rc"
     t_contains "$out" "needs a terminal"
 }
+# A user types the host's command as "box": sudo is for the script's own calls alone, so no text
+# that is printed names it. The three calls are the only places that do.
+test_no_printed_text_names_sudo_with_the_box_command() {
+    # shellcheck disable=SC2016 # the line of seerr.sh as it is written, not expanded
+    t_eq 'sudo box "$@" 1>&"$out" 2>&"$err" || rc=$?' "$(grep -E 'sudo( -n)? box' "$T_ROOT/seerr.sh" | grep -v 'status="\$(sudo -n box status' | sed 's/^[[:space:]]*//')"
+    # shellcheck disable=SC2016 # the same
+    t_eq 3 "$(grep -c 'status="\$(sudo -n box status' "$T_ROOT/seerr.sh")"
+}
 # As root the services, the folders and what is built would be root's, and not the user's
 test_running_as_root_is_refused_before_anything_is_made() {
     local out rc bin="$HOME/root-bin"

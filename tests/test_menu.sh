@@ -623,7 +623,7 @@ test_ombi_is_an_option_of_the_uninstall_only_where_it_can_be_there() {
     [[ "$(cat "$HOME/out")" != *"Ombi"* && "$(cat "$HOME/out")" != *"ombi"* ]] || _t_die "Ombi was offered"
     s_options 'aa\n'; t_eq "0 0 0" "$(s_ticked)" "all that are shown were on"
     s_options 'm\n' 1; t_eq "0 0 1" "$(s_ticked)" "the menu's proxy option"
-    t_contains "$(cat "$HOME/out")" "(sudo box remove ombi, ~/Apps/Ombi, ~/.config/ombi)"
+    t_contains "$(cat "$HOME/out")" "(box remove ombi, ~/Apps/Ombi, ~/.config/ombi)"
     mkdir -p "$HOME/.install"; : > "$HOME/.install/.ombi.lock"
     s_options 'm\n'; t_eq "0 0 1" "$(s_ticked)" "Ombi's lock file"
     rm -f "$HOME/.install/.ombi.lock"
@@ -685,7 +685,7 @@ test_options_of_the_uninstall_fit_24_rows_of_80_columns() {
     t_contains "$out" "unless Backups is ticked below."
     t_contains "$out" "(every backup in ~/.config/seerr-backups: 12 found)"
     t_contains "$out" "(older app folders, failed builds and the installer's logs)"
-    t_contains "$out" "(sudo box remove ombi, ~/Apps/Ombi, ~/.config/ombi)"
+    t_contains "$out" "(box remove ombi, ~/Apps/Ombi, ~/.config/ombi)"
     t_contains "$out" " OFF "; t_contains "$out" " b "; t_contains "$out" " l "; t_contains "$out" " m "
     t_contains "$out" " a "; t_contains "$out" " Enter "; t_contains "$out" " q "
     [[ "$out" != *"[x]"* && "$out" != *" ON "* ]] || _t_die "an option was on as the screen opened"
@@ -1355,13 +1355,13 @@ test_what_box_said_of_an_error_is_held_on_the_screen_until_it_was_read() {
     S_MENU=(restore)
     sudo() { _t_record "sudo $*"; echo "nginx: the test failed" >&2; return 3; }
     _can_ask() { return 0; }
-    _action_restore() { _host_box install ombi || _fail "'sudo box install ombi' failed"; }
+    _action_restore() { _host_box install ombi || _fail "'box install ombi' failed"; }
     s_run_recorded < <(printf 'x \n'); t_eq 1 "$?"
     local out; out="$(cat "$HOME/out")"
     t_eq 1 "$(s_count 'read it, then press Enter to go on')"
     [[ "${out#*nginx: the test failed}" == *"read it, then press Enter"*"ERROR"* ]] || _t_die "asked before box spoke, or after the error"
     [[ "$(s_own_screen)" != *"press Enter to go on"* ]] || _t_die "the row that asked is in the record"
-    t_contains "$(s_own_screen)" "'sudo box install ombi' failed"
+    t_contains "$(s_own_screen)" "'box install ombi' failed"
     _action_restore() { _host_box stop ombi 2> /dev/null || true; ROLLBACK_INTERACTIVE=0 _host_box start ombi || true; exit 1; }
     s_run_recorded < /dev/null; t_eq 1 "$?"
     t_eq 0 "$(s_count 'press Enter to go on')"

@@ -479,7 +479,7 @@ test_update_behind_the_proxy_asks_before_it_installs_ombi_for_a_missing_route() 
     # At a terminal the card says that Ombi will be installed, and a no ends the action
     _can_ask() { return 0; }
     ( trap _cleanup EXIT; _action_update 1 0 1 <<< "n" ) > "$HOME/out" 2>&1; t_eq 1 "$?"
-    t_contains "$(cat "$HOME/out")" "OMBI PROXY CONFIRMATION"; t_contains "$(cat "$HOME/out")" "sudo box install ombi"
+    t_contains "$(cat "$HOME/out")" "OMBI PROXY CONFIRMATION"; t_contains "$(cat "$HOME/out")" "box install ombi"
     t_contains "$(cat "$HOME/out")" "Accept that Ombi will be installed and then disabled, and proceed? [y/N]: "
     t_contains "$(cat "$HOME/out")" "Ombi was not modified"
     t_not_called '^sudo box (stop|disable|install)'; t_not_called '^release fetch'; _t_no_backup_and_nothing_stopped
@@ -604,7 +604,7 @@ test_first_install_refuses_a_route_with_an_unusable_port_before_ombi_is_asked_ab
     t_not_called '^confirm ombi'; t_not_called '^sudo box (install|stop|disable)'; t_not_called '^release fetch'
     _t_no_backup_and_nothing_stopped; t_nofile "$HOME/seerr"
     _ombi_state; t_eq "1 1" "$OMBI_ENABLED $OMBI_ACTIVE"
-    t_eq "" "$(grep -E 'sudo box|Ombi off' "$HOME/out" || true)"
+    t_eq "" "$(grep -E 'box [a-z]+ ombi|Ombi off' "$HOME/out" || true)"
 }
 # A route that names no port leaves the proxy the port that is known otherwise: the one recorded in
 # install.conf, else in the proxy's unit, else the one the running Ombi process shows. That port is
@@ -681,7 +681,7 @@ test_first_install_refuses_a_recorded_port_that_cannot_be_used_before_ombi_is_as
         ( trap _cleanup EXIT; _action_install 1 0 <<< "y" ) > "$HOME/out" 2>&1; t_eq 1 "$?" "$where"
         _t_the_known_port_was_refused_before_anything_else "$(_t_said_of_the_recorded_port "$where" 80)" \
             'Install Seerr with "Use Ombi Subpath Proxy" turned off, then run "Configure Subpath Proxy" at a terminal: it asks for the port and writes the record anew.'
-        t_nofile "$HOME/seerr"; t_eq "" "$(grep -E 'sudo box' "$HOME/out" || true)"
+        t_nofile "$HOME/seerr"; t_eq "" "$(grep -E 'box [a-z]+ ombi' "$HOME/out" || true)"
     done
 }
 # Nothing is recorded: the port is then the one the running Ombi process shows, and is named as that
@@ -711,7 +711,7 @@ _t_the_unknown_port_was_refused_before_anything_else() {
     # shellcheck disable=SC2154 # set by seerr.sh
     t_contains "$out" "The port is the one the host sends $OMBI_BASE_PATH to. The host writes it into $HOME/.install/.ombi.lock as a line OMBIPORT=<port>, which is missing there: your host's panel may show Ombi's port, and your host's support knows it."
     t_contains "$out" "Then $1: it asks for the port and records it."
-    t_contains "$out" "Turning Ombi on and running this again ('sudo box enable ombi', then 'sudo box start ombi') is enough only where Ombi's process then shows the port on its command line: where it shows none, only \"Configure Subpath Proxy\" helps. Nothing was changed."
+    t_contains "$out" "Turning Ombi on and running this again ('box enable ombi', then 'box start ombi') is enough only where Ombi's process then shows the port on its command line: where it shows none, only \"Configure Subpath Proxy\" helps. Nothing was changed."
     t_eq "" "$(grep -F 'Either turn Ombi on' "$HOME/out" || true)"
     t_eq "" "$(grep -E "has to be made again|Could not read|names port" "$HOME/out" || true)"
     t_eq "" "$(grep -E 'OMBI PROXY CONFIRMATION|Accept that Ombi|Reinstall anyway|\[y/N\]|Undoing|undone|Ombi off|Ready' "$HOME/out" || true)"
@@ -882,7 +882,7 @@ _t_said_that_ombi_was_installed_and_left() {
     local out; out="$(t_shown < "$HOME/out")"
     t_eq 1 "$(grep -c 'This action had the host install Ombi' <<< "$out")" "times it was said in [$out]"
     t_contains "$out" "This action had the host install Ombi, which made the route $OMBI_BASE_PATH ($HOME/.install/.ombi.lock). Both were left in place: Ombi is $1."
-    t_contains "$out" "To remove Ombi, use your host's panel, or run: sudo box remove ombi"
+    t_contains "$out" "To remove Ombi, use your host's panel, or run: box remove ombi"
 }
 # An update that had Ombi installed for its route and is undone leaves that Ombi, and says so
 test_update_that_is_undone_says_that_the_ombi_it_had_installed_was_left() {
@@ -898,7 +898,7 @@ test_update_that_is_undone_says_nothing_of_an_ombi_that_was_installed_before() {
     mkdir -p "$HOME/.install"; echo 'OMBIPORT=5054' > "$HOME/.install/.ombi.lock"; fake_ombi_unit active enabled; fake_ombi 1
     ( _seerr_build() { _fail "Failed to build Seerr"; }; _action_update 1 0 1 < <(printf 'y\n') ) > "$HOME/out" 2>&1; t_eq 1 "$?"
     t_not_called '^sudo box install ombi'; t_contains "$(cat "$HOME/out")" "The change was undone"
-    t_eq "" "$(grep -E 'had the host install Ombi|sudo box remove ombi' "$HOME/out" || true)"
+    t_eq "" "$(grep -E 'had the host install Ombi|box remove ombi' "$HOME/out" || true)"
 }
 # A first install has no change to undo, and says the same as it ends
 test_first_install_that_ends_says_that_the_ombi_it_had_installed_was_left() {
@@ -913,7 +913,7 @@ test_first_install_that_is_in_place_says_nothing_of_the_ombi_it_had_installed() 
     s_actions; fx_none; _can_ask() { return 0; }; _t_box_makes_the_route 'OMBIPORT=5054'; s_proxy_answers
     ( trap _cleanup EXIT; _action_install 1 0 < <(printf 'y\n') ) > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 20 "$HOME/out")"
     t_called '^sudo box install ombi'; t_contains "$(cat "$HOME/out")" "Ready:"
-    t_eq "" "$(grep -E 'had the host install Ombi|sudo box remove ombi' "$HOME/out" || true)"
+    t_eq "" "$(grep -E 'had the host install Ombi|box remove ombi' "$HOME/out" || true)"
 }
 # The port of a route that the update has just had made is checked like one that was there before:
 # for the range, not only for being a number. Nothing is built for it, and the update is undone.
@@ -1072,7 +1072,7 @@ test_first_install_ends_when_the_route_is_gone_after_a_yes_that_named_no_install
     t_contains "$(cat "$HOME/out")" "$HOME/.install/.ombi.lock"; t_not_called '^sleep'
     t_not_called '^systemctl --user (stop|restart|enable)'; t_nofile "$HOME/seerr"; t_eq "" "$(_backup_list)"
     _ombi_state; t_eq "1 1" "$OMBI_ENABLED $OMBI_ACTIVE"
-    t_eq "" "$(grep -E 'sudo box|Ombi off' "$HOME/out" || true)"
+    t_eq "" "$(grep -E 'box [a-z]+ ombi|Ombi off' "$HOME/out" || true)"
 }
 # A first install that ends there has changed nothing. The app folder an earlier build moved aside
 # goes only when the build is about to replace it: it is still there, with everything in it.
@@ -1110,7 +1110,7 @@ _t_ombi_changed_once_previous_was_cleared() {
     t_not_called '^systemctl --user (stop|restart|enable)'; t_nofile "$HOME/seerr"; t_eq "" "$(_backup_list)"
     # No question in the middle of it, and nothing about an Ombi that this run turned off
     t_eq "" "$(grep -iF '[y/n]' "$HOME/out" || true)"
-    t_eq "" "$(grep -E 'OMBI PROXY CONFIRMATION|sudo box|Ombi off|turned Ombi off|Ready' "$HOME/out" || true)"
+    t_eq "" "$(grep -E 'OMBI PROXY CONFIRMATION|box [a-z]+ ombi|Ombi off|turned Ombi off|Ready' "$HOME/out" || true)"
     _ombi_state; t_eq "1 1" "$OMBI_ENABLED $OMBI_ACTIVE"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
 }
 test_first_install_leaves_ombi_alone_when_its_route_goes_while_the_previous_folder_is_removed() {
@@ -1225,7 +1225,7 @@ test_update_gives_the_proxy_the_port_ombi_ran_on_when_nothing_else_names_it() {
 test_first_install_gives_the_proxy_the_port_ombi_ran_on_when_nothing_else_names_it() {
     s_ombi_on; fx_none; _t_only_the_ombi_process_shows_its_port
     _action_install 1 0 > "$HOME/out" 2>&1; t_eq 0 "$?"
-    _t_the_proxy_has_the_port_ombi_ran_on; t_eq "" "$(grep -E 'sudo box|Ombi off' "$HOME/out" || true)"
+    _t_the_proxy_has_the_port_ombi_ran_on; t_eq "" "$(grep -E 'box [a-z]+ ombi|Ombi off' "$HOME/out" || true)"
 }
 # The route is the host's own statement of the port. One that names a port once Ombi has made way is
 # used, whatever was known of the port before.
@@ -1362,7 +1362,7 @@ _t_line_of() {
 }
 _t_error_is_followed_by_the_ombi_commands() {
     local error enable start
-    error="$(_t_line_of "$1")"; enable="$(_t_line_of 'sudo box enable ombi')"; start="$(_t_line_of 'sudo box start ombi')"
+    error="$(_t_line_of "$1")"; enable="$(_t_line_of 'box enable ombi')"; start="$(_t_line_of 'box start ombi')"
     if [[ -z "$error" || -z "$enable" || -z "$start" ]] || ((error >= enable || enable >= start)); then
         _t_die "expected [$1], then the two commands that turn Ombi on again: lines [$error] [$enable] [$start]"
     fi
@@ -1380,13 +1380,13 @@ test_a_first_install_whose_build_fails_says_that_ombi_was_left_off() {
 test_a_first_install_that_fails_before_ombi_is_touched_says_nothing_about_ombi() {
     s_ombi_on; fx_none
     ( trap _cleanup EXIT; _release_fetch() { _fail "Download failed"; }; _action_install 1 0 ) > "$HOME/out" 2>&1
-    t_eq 1 "$?"; t_not_called '^sudo box (stop|disable)'; t_eq "" "$(grep -E 'sudo box|Ombi off' "$HOME/out" || true)"
+    t_eq 1 "$?"; t_not_called '^sudo box (stop|disable)'; t_eq "" "$(grep -E 'box [a-z]+ ombi|Ombi off' "$HOME/out" || true)"
 }
 test_a_first_install_that_succeeds_says_nothing_about_ombi() {
     s_ombi_on; fx_none; local before; before="$(trap -p EXIT)"
     _action_install 1 0 > "$HOME/out" 2>&1; t_eq 0 "$?"
     t_called '^sudo box disable ombi'; t_contains "$(cat "$HOME/out")" "Ready:"
-    t_eq "" "$(grep -E 'sudo box|Ombi off' "$HOME/out" || true)"
+    t_eq "" "$(grep -E 'box [a-z]+ ombi|Ombi off' "$HOME/out" || true)"
     # Whatever ends the run later says nothing either: the exit trap is as it was
     t_eq "$before" "$(trap -p EXIT)"
 }
@@ -1397,7 +1397,7 @@ test_the_run_after_one_killed_with_ombi_turned_off_says_so() {
     t_file "$MARKER_FILE"; t_called '^sudo box disable ombi'; t_eq "enable start" "$(_marker_get OMBI_OFF)"
     _txn_prepare update 0 > "$HOME/out" 2>&1
     t_contains "$(cat "$HOME/out")" "An earlier run turned Ombi off, and it is still off"
-    t_contains "$(cat "$HOME/out")" "sudo box enable ombi"; t_contains "$(cat "$HOME/out")" "sudo box start ombi"
+    t_contains "$(cat "$HOME/out")" "box enable ombi"; t_contains "$(cat "$HOME/out")" "box start ombi"
     t_nofile "$MARKER_FILE"; t_eq "active" "$(systemctl --user is-active seerr)"
 }
 
@@ -1413,11 +1413,11 @@ _t_lines_with() {
 _t_the_next_run_says_it_once() {
     _txn_prepare "$@" > "$HOME/out" 2>&1
     t_contains "$(cat "$HOME/out")" "An earlier run turned Ombi off and ended before it could say so, and it is still off"
-    t_eq "1 1 1" "$(_t_lines_with 'turned Ombi off') $(_t_lines_with 'sudo box enable ombi') $(_t_lines_with 'sudo box start ombi')"
+    t_eq "1 1 1" "$(_t_lines_with 'turned Ombi off') $(_t_lines_with 'box enable ombi') $(_t_lines_with 'box start ombi')"
     t_not_called '^sudo box (enable|start) ombi'; t_nofile "$OMBI_OFF_FILE"
     # And the run after that says nothing
     _txn_prepare "$@" > "$HOME/out" 2>&1
-    t_eq "" "$(grep -E 'turned Ombi off|sudo box' "$HOME/out" || true)"
+    t_eq "" "$(grep -E 'turned Ombi off|box [a-z]+ ombi' "$HOME/out" || true)"
 }
 # The record as it is when the first command reaches Ombi is kept in ~/record-then
 _t_keep_the_record_as_ombi_is_reached() {
@@ -1463,7 +1463,7 @@ test_a_first_install_whose_seerr_never_answers_says_that_ombi_was_left_off() {
     t_called '^sudo box disable ombi'
     _t_error_is_followed_by_the_ombi_commands "Seerr did not start answering"
     # Once, at the terminal: not again as the run ends, and not by the next run
-    t_eq "1 1" "$(_t_lines_with 'sudo box enable ombi') $(_t_lines_with 'sudo box start ombi')"
+    t_eq "1 1" "$(_t_lines_with 'box enable ombi') $(_t_lines_with 'box start ombi')"
     t_nofile "$OMBI_OFF_FILE"; t_nofile "$LOCK_FILE"
 }
 test_a_first_install_that_does_not_answer_through_the_proxy_says_that_ombi_was_left_off() {
@@ -1471,7 +1471,7 @@ test_a_first_install_that_does_not_answer_through_the_proxy_says_that_ombi_was_l
     fake_http "127.0.0.1:5054$OMBI_BASE_PATH/api/v1/status" 502 'Bad Gateway'
     ( trap _cleanup EXIT; _action_install 1 0 ) > "$HOME/out" 2>&1; t_eq 1 "$?"
     _t_error_is_followed_by_the_ombi_commands "through the proxy, so that address is not ready"
-    t_eq "1 1" "$(_t_lines_with 'sudo box enable ombi') $(_t_lines_with 'sudo box start ombi')"
+    t_eq "1 1" "$(_t_lines_with 'box enable ombi') $(_t_lines_with 'box start ombi')"
     t_nofile "$OMBI_OFF_FILE"; t_nofile "$LOCK_FILE"
 }
 # A step that fails says so at the terminal, and what is said there is not said again
@@ -1508,7 +1508,7 @@ test_a_first_install_that_is_killed_leaves_the_record_for_the_next_run() {
 test_an_update_that_is_interrupted_leaves_the_record_for_the_next_run() {
     s_ombi_on; _t_running_ours
     ( trap _cleanup EXIT; _seerr_build() { exit 129; }; _action_update 1 0 1 ) > "$HOME/out" 2>&1; t_eq 1 "$?"
-    t_contains "$(cat "$HOME/out")" "Undoing the change: interrupted"; t_contains "$(cat "$HOME/out")" "sudo box enable ombi"
+    t_contains "$(cat "$HOME/out")" "Undoing the change: interrupted"; t_contains "$(cat "$HOME/out")" "box enable ombi"
     t_nofile "$MARKER_FILE"; t_eq "enable start" "$(cat "$OMBI_OFF_FILE")"
     _ombi_state; t_eq "0 0" "$OMBI_ENABLED $OMBI_ACTIVE"
     _t_the_next_run_says_it_once update 0
@@ -1538,7 +1538,7 @@ test_the_run_after_one_killed_with_ombi_turned_off_says_so_once() {
     ( _seerr_build() { exit 137; }; _action_update 1 0 1 ) > /dev/null 2>&1
     t_file "$MARKER_FILE"; t_eq "enable start" "$(cat "$OMBI_OFF_FILE")"
     _txn_prepare update 0 > "$HOME/out" 2>&1
-    t_eq "1 1 1" "$(_t_lines_with 'turned Ombi off') $(_t_lines_with 'sudo box enable ombi') $(_t_lines_with 'sudo box start ombi')"
+    t_eq "1 1 1" "$(_t_lines_with 'turned Ombi off') $(_t_lines_with 'box enable ombi') $(_t_lines_with 'box start ombi')"
     t_nofile "$MARKER_FILE"; t_nofile "$OMBI_OFF_FILE"
 }
 # Only what is still off is named, and nothing once Ombi is on again
@@ -1546,14 +1546,14 @@ test_the_next_run_names_only_what_is_still_off_of_ombi() {
     s_actions; _t_running_ours; mkdir -p "$BACKUP_ROOT"
     echo "enable start" > "$OMBI_OFF_FILE"; fake_ombi_unit inactive enabled; fake_ombi 0
     _txn_prepare update 0 > "$HOME/out" 2>&1
-    t_eq "0 1" "$(_t_lines_with 'sudo box enable ombi') $(_t_lines_with 'sudo box start ombi')"; t_nofile "$OMBI_OFF_FILE"
+    t_eq "0 1" "$(_t_lines_with 'box enable ombi') $(_t_lines_with 'box start ombi')"; t_nofile "$OMBI_OFF_FILE"
     echo "enable start" > "$OMBI_OFF_FILE"; fake_ombi_unit active enabled; fake_ombi 1
     _txn_prepare update 0 > "$HOME/out" 2>&1
-    t_eq "" "$(grep -E 'turned Ombi off|sudo box' "$HOME/out" || true)"; t_nofile "$OMBI_OFF_FILE"
+    t_eq "" "$(grep -E 'turned Ombi off|box [a-z]+ ombi' "$HOME/out" || true)"; t_nofile "$OMBI_OFF_FILE"
     # A record that names nothing this script would run says nothing, and runs nothing
     printf 'remove; rm -rf /\n' > "$OMBI_OFF_FILE"; fake_ombi_unit inactive disabled; fake_ombi 0
     _txn_prepare update 0 > "$HOME/out" 2>&1
-    t_eq "" "$(grep -E 'turned Ombi off|sudo box' "$HOME/out" || true)"; t_nofile "$OMBI_OFF_FILE"; t_not_called '^sudo box'
+    t_eq "" "$(grep -E 'turned Ombi off|box [a-z]+ ombi' "$HOME/out" || true)"; t_nofile "$OMBI_OFF_FILE"; t_not_called '^sudo box'
 }
 
 test_first_install_behind_the_proxy_needs_a_yes_at_a_terminal() {
@@ -3493,7 +3493,7 @@ test_a_first_install_that_was_killed_has_its_proxy_taken_away_by_the_next_run() 
     _txn_prepare install 1 > "$HOME/out" 2>&1
     t_nofile "$HOME/.config/systemd/user/seerr-proxy.service"; t_eq "inactive" "$(systemctl --user is-active seerr-proxy)"
     t_contains "$(cat "$HOME/out")" "The subpath proxy that the unfinished install had started was stopped and removed"
-    t_contains "$(cat "$HOME/out")" "sudo box enable ombi"
+    t_contains "$(cat "$HOME/out")" "box enable ombi"
     # The folder that was made for the proxy alone goes too, and is not called a build
     t_nofile "$HOME/seerr"; t_eq "" "$(grep 'was not finished' "$HOME/out" || true)"
 }
@@ -3701,9 +3701,9 @@ test_update_from_the_proxy_to_standalone_says_where_the_route_for_ombi_still_lea
     t_nofile "$HOME/.config/systemd/user/seerr-proxy.service"; t_contains "$out" "Seerr is running"
     t_contains "$out" "The host still sends $OMBI_BASE_PATH to port 5054, where nothing of yours listens now"
     t_contains "$out" "Ombi is still disabled: this script does not turn it on again when Seerr leaves its route."
-    t_contains "$out" "sudo box enable ombi"; t_contains "$out" "sudo box start ombi"
+    t_contains "$out" "box enable ombi"; t_contains "$out" "box start ombi"
     # Seerr stays, so the uninstall is not the way to have Ombi removed
-    t_contains "$out" "sudo box remove ombi"; t_eq "" "$(grep 'Uninstall Seerr' <<< "$out" || true)"
+    t_contains "$out" "box remove ombi"; t_eq "" "$(grep 'Uninstall Seerr' <<< "$out" || true)"
     t_boxes_stand_alone "$out"; t_not_called '^sudo '
 }
 # What is said of Ombi is what was read of it: disabled, enabled without running, or not known
@@ -3711,19 +3711,19 @@ test_the_note_about_the_route_says_how_ombi_was_left() {
     s_actions; fx_ours standalone; mkdir -p "$HOME/.install"; printf 'OMBIPORT=5054\n' > "$HOME/.install/.ombi.lock"
     local out
     fake_ombi_unit inactive disabled; fake_ombi 0
-    out="$(_route_left_note 5054 "sudo box remove ombi" | t_shown)"
+    out="$(_route_left_note 5054 "box remove ombi" | t_shown)"
     t_contains "$out" "Ombi is still disabled: this script does not turn it on again when Seerr leaves its route."
-    t_contains "$out" "sudo box enable ombi"; t_contains "$out" "and then: sudo box start ombi"
+    t_contains "$out" "box enable ombi"; t_contains "$out" "and then: box start ombi"
     fake_ombi_unit inactive enabled; fake_ombi 0
-    out="$(_route_left_note 5054 "sudo box remove ombi" | t_shown)"
+    out="$(_route_left_note 5054 "box remove ombi" | t_shown)"
     t_contains "$out" "Ombi is enabled, and is not running."
-    [[ "$out" != *"still disabled"* && "$out" != *"sudo box enable ombi"* ]] || _t_die "an Ombi that is enabled was called disabled: $out"
-    t_contains "$out" "To close it, start Ombi in the Swizzin panel, or run: sudo box start ombi"
+    [[ "$out" != *"still disabled"* && "$out" != *"box enable ombi"* ]] || _t_die "an Ombi that is enabled was called disabled: $out"
+    t_contains "$out" "To close it, start Ombi in the Swizzin panel, or run: box start ombi"
     # shellcheck disable=SC2329 # called by seerr.sh
     _ombi_state() { OMBI_ENABLED=unknown OMBI_ACTIVE=0; }
-    out="$(_route_left_note 5054 "sudo box remove ombi" | t_shown)"
+    out="$(_route_left_note 5054 "box remove ombi" | t_shown)"
     t_contains "$out" "Ombi is not running, and whether it is enabled could not be read."
-    t_contains "$out" "sudo box enable ombi"; t_contains "$out" "and then: sudo box start ombi"
+    t_contains "$out" "box enable ombi"; t_contains "$out" "and then: box start ombi"
 }
 test_update_says_nothing_of_the_route_where_it_does_not_lead_to_a_free_port() {
     # Ombi was turned on again meanwhile, and holds its port

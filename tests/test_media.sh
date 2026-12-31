@@ -3502,8 +3502,8 @@ test_signin_not_where_nothing_says_whether_the_server_runs() {
     _expect_no_sign_in_without_the_server "Could not tell whether Plex is running, so this script did not sign in to Seerr with it"
     # sudo ended with an error and printed nothing: it did not run box, as when it wants a password.
     # Checking that Plex runs would not help, so that is not what is said.
-    t_contains "$(_said)" "'sudo -n box status plex' did not run, as when sudo wants a password for it."
-    t_contains "$(_said)" "Run 'sudo box status plex' once in this terminal, so that sudo has your password, then run this again."
+    t_contains "$(_said)" "'box status plex' did not run, as when sudo wants a password for it."
+    t_contains "$(_said)" "Run 'box status plex' once in this terminal, so that sudo has your password, then run this again."
     t_eq "" "$(_said | grep 'Check that Plex is running' || true)"
     t_called "^systemctl is-active plex@$(whoami)$"
     t_called '^sudo -n box status plex$'
@@ -3530,7 +3530,7 @@ test_signin_says_that_box_printed_nothing_about_the_server() {
     # shellcheck disable=SC2329 # called by seerr.sh
     sudo() { _t_record "sudo $*"; [[ "$*" == "-n box status plex" ]] || _t_sudo "$@"; }
     _expect_no_sign_in_without_the_server "Could not tell whether Plex is running, so this script did not sign in to Seerr with it"
-    t_contains "$(_said)" "'sudo box status plex' printed nothing about it. Check in the panel that Plex is installed and running, then run this again."
+    t_contains "$(_said)" "'box status plex' printed nothing about it. Check in the panel that Plex is installed and running, then run this again."
     t_eq "" "$(_said | grep 'password' || true)"
 }
 # box ran and printed lines, none of which names a state
@@ -3546,7 +3546,7 @@ test_signin_says_that_box_named_no_state_for_the_server() {
         return 3
     }
     _expect_no_sign_in_without_the_server "Could not tell whether Plex is running, so this script did not sign in to Seerr with it"
-    t_contains "$(_said)" "'sudo box status plex' named no state for it. Check that Plex is running, then run this again."
+    t_contains "$(_said)" "'box status plex' named no state for it. Check that Plex is running, then run this again."
     t_eq "" "$(_said | grep 'password' || true)"
 }
 

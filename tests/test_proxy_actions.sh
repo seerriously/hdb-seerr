@@ -185,7 +185,7 @@ test_proxy_that_fails_its_check_on_a_base_install_puts_everything_back() {
     t_eq "inactive" "$(systemctl --user is-active seerr-proxy)"
     # Ombi was on before and is off now: said, with the commands, and not turned on without a yes
     t_called '^sudo box disable ombi'
-    t_contains "$out" "Ombi was on before this action"; t_contains "$out" "sudo box enable ombi"; t_contains "$out" "sudo box start ombi"
+    t_contains "$out" "Ombi was on before this action"; t_contains "$out" "box enable ombi"; t_contains "$out" "box start ombi"
     t_not_called '^sudo box (enable|start) ombi'
     t_eq "" "$(grep Ready "$HOME/out" || true)"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
     _detect; t_eq "legacy 1 0" "$DET_DATA_KIND $DET_LEGACY_HAS_DATA $DET_HOME_HAS_DATA"
@@ -696,7 +696,7 @@ test_a_record_of_ombi_turned_off_says_nothing_behind_a_proxy_that_works() {
     p_running_ours proxy; mkdir -p "$BACKUP_ROOT"; echo "enable start" > "$OMBI_OFF_FILE"
     _txn_prepare proxy 1 > "$HOME/out" 2>&1
     t_eq "1 1" "$DET_MODE $TXN_BASELINE_OK"
-    t_eq "" "$(grep -E 'Ombi|sudo box' "$HOME/out" || true)"; t_nofile "$OMBI_OFF_FILE"
+    t_eq "" "$(grep -E 'Ombi|box [a-z]+ ombi' "$HOME/out" || true)"; t_nofile "$OMBI_OFF_FILE"
 }
 test_a_record_of_ombi_turned_off_is_said_behind_a_proxy_that_does_not_work() {
     p_running_ours proxy; fake_unit seerr-proxy.service failed enabled
@@ -704,7 +704,7 @@ test_a_record_of_ombi_turned_off_is_said_behind_a_proxy_that_does_not_work() {
     _txn_prepare proxy 1 > "$HOME/out" 2>&1
     t_eq "1 0" "$DET_MODE $TXN_BASELINE_OK"
     t_contains "$(cat "$HOME/out")" "An earlier run turned Ombi off and ended before it could say so, and it is still off"
-    t_contains "$(cat "$HOME/out")" "sudo box enable ombi"; t_contains "$(cat "$HOME/out")" "sudo box start ombi"
+    t_contains "$(cat "$HOME/out")" "box enable ombi"; t_contains "$(cat "$HOME/out")" "box start ombi"
     t_not_called '^sudo box (enable|start) ombi'; t_nofile "$OMBI_OFF_FILE"
 }
 
@@ -718,7 +718,7 @@ test_the_run_after_a_proxy_setup_killed_with_ombi_off_says_so() {
     _txn_prepare proxy 1 > "$HOME/out" 2>&1
     local out; out="$(cat "$HOME/out")"
     t_contains "$out" "An earlier run turned Ombi off, and it is still off"
-    t_contains "$out" "sudo box enable ombi"; t_contains "$out" "sudo box start ombi"
+    t_contains "$out" "box enable ombi"; t_contains "$out" "box start ombi"
     t_not_called '^sudo box (enable|start) ombi'           # said, not done
     t_nofile "$MARKER_FILE"; t_eq "active" "$(systemctl --user is-active seerr)"; t_eq "$e" "$(p_sum "$HOME/seerr/env.conf")"
 }
@@ -824,10 +824,10 @@ test_proxy_undone_after_it_made_the_route_says_what_was_left() {
     out="$(t_shown < "$HOME/out")"
     t_eq 1 "$(grep -c 'This action had the host install Ombi' <<< "$out")"
     t_contains "$out" "This action had the host install Ombi, which made the route $OMBI_BASE_PATH ($HOME/.install/.ombi.lock). Both were left in place: Ombi is installed and disabled."
-    t_contains "$out" "To remove Ombi, use your host's panel, or run: sudo box remove ombi"
+    t_contains "$out" "To remove Ombi, use your host's panel, or run: box remove ombi"
     t_file "$HOME/.install/.ombi.lock"; _ombi_state; t_eq "0 0" "$OMBI_ENABLED $OMBI_ACTIVE"
     # Ombi was not on before, so nothing offers to turn it on
-    t_eq "" "$(grep -E 'Ombi was on before|sudo box (enable|start) ombi' "$HOME/out" || true)"
+    t_eq "" "$(grep -E 'Ombi was on before|box (enable|start) ombi' "$HOME/out" || true)"
     t_nofile "$HOME/.config/systemd/user/seerr-proxy.service"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
 }
 

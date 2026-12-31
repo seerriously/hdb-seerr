@@ -1878,7 +1878,7 @@ test_uninstall_says_that_an_earlier_run_left_ombi_off() {
     mkdir -p "$BACKUP_ROOT"; echo 'enable start' > "$OMBI_OFF_FILE"
     local out; out="$(_action_uninstall)"; t_eq 0 "$?"
     t_contains "$out" "An earlier run turned Ombi off and ended before it could say so, and it is still off"
-    t_contains "$out" "sudo box enable ombi"; t_contains "$out" "sudo box start ombi"
+    t_contains "$out" "box enable ombi"; t_contains "$out" "box start ombi"
     t_not_called '^sudo box'; t_nofile "$OMBI_OFF_FILE"; t_nofile "$HOME/seerr"
 }
 
@@ -2190,7 +2190,7 @@ test_uninstall_with_backups_says_that_an_earlier_run_left_ombi_off() {
     _t_tick 1 1
     local out; out="$(_action_uninstall < <(printf 'y\n'))"
     t_contains "$out" "An earlier run turned Ombi off and ended before it could say so, and it is still off"
-    t_contains "$out" "sudo box enable ombi"; t_contains "$out" "sudo box start ombi"
+    t_contains "$out" "box enable ombi"; t_contains "$out" "box start ombi"
     t_not_called '^sudo box'; t_nofile "$BACKUP_ROOT"
     fx_ours standalone; mkdir -p "$BACKUP_ROOT"; echo 'enable start' > "$OMBI_OFF_FILE"
     _t_tick 1 1 1
@@ -2391,7 +2391,7 @@ test_uninstall_behind_the_proxy_that_keeps_ombi_says_where_its_route_still_leads
     # Ombi was turned off for Seerr and is not turned on again by an uninstall: that is said
     t_contains "$out" "Ombi is still disabled: this script does not turn it on again when Seerr leaves its route."
     t_contains "$out" "another account of this host can listen on it"
-    t_contains "$out" "sudo box enable ombi"; t_contains "$out" "sudo box start ombi"
+    t_contains "$out" "box enable ombi"; t_contains "$out" "box start ombi"
     t_contains "$out" 'run "Uninstall Seerr" again and tick Ombi (key m)'
     # After everything else the uninstall says
     [[ "${out##*Backup kept at}" == *"The host still sends"* ]] || _t_die "the route was not named last: $out"
@@ -2537,7 +2537,7 @@ test_uninstall_interrupted_after_the_host_removed_ombi_says_how_to_finish() {
 # is left to turn on again, not the commands that turn on an Ombi whose files are gone.
 test_uninstall_says_so_when_the_host_could_not_remove_ombi() {
     _t_terminal
-    local backups out gone="'sudo box remove ombi' returned an error: Ombi's files were removed all the same"
+    local backups out gone="'box remove ombi' returned an error: Ombi's files were removed all the same"
     sudo() { [[ "$*" != "box remove ombi" ]] || { _t_record "sudo $*"; return 1; }; _t_sudo "$@"; }
     for backups in 0 1; do
         fx_ours proxy
@@ -2550,7 +2550,7 @@ test_uninstall_says_so_when_the_host_could_not_remove_ombi() {
         t_contains "$out" "$gone. An earlier run of this script had turned Ombi off: nothing is left of it to turn on again"
         # The record is in the folder of the backups, so with Backups it is that folder that tells
         if [[ "$backups" -eq 1 ]]; then t_nofile "$BACKUP_ROOT"; else t_nofile "$OMBI_OFF_FILE"; t_eq 1 "$(_t_count)"; fi
-        t_eq "" "$(grep -E 'still off|sudo box (enable|start) ombi' <<< "$out" || true)" "Backups $backups: what is said of turning Ombi on"
+        t_eq "" "$(grep -E 'still off|box (enable|start) ombi' <<< "$out" || true)" "Backups $backups: what is said of turning Ombi on"
     done
 
     # Without such a record nothing is said of an earlier run
@@ -2578,7 +2578,7 @@ test_uninstall_says_that_an_earlier_run_left_ombi_off_when_ombi_could_not_be_rem
         unset -f rm
         t_contains "$out" "Could not remove $keep"; [[ -d "$keep" ]] || _t_die "the fixture did not keep $keep"
         t_contains "$out" "An earlier run turned Ombi off and ended before it could say so, and it is still off"
-        t_contains "$out" "sudo box enable ombi"; t_contains "$out" "sudo box start ombi"
+        t_contains "$out" "box enable ombi"; t_contains "$out" "box start ombi"
         [[ "$out" == *"it is still off"*"Seerr uninstalled"* ]] || _t_die "Backups $backups: not said before Seerr was removed"
         # The record is in the folder of the backups, so with Backups it is that folder that tells
         if [[ "$backups" -eq 1 ]]; then t_nofile "$BACKUP_ROOT"; else t_nofile "$OMBI_OFF_FILE"; fi
@@ -2631,7 +2631,7 @@ test_uninstall_card_says_what_each_option_removes_and_what_is_kept() {
 
     _t_tick 0 0 1
     out="$(_confirm_uninstall < <(printf 'n\n'))"
-    t_contains "$out" "$G_BULLET sudo box remove ombi + ~/Apps/Ombi + ~/.config/ombi"
+    t_contains "$out" "$G_BULLET box remove ombi + ~/Apps/Ombi + ~/.config/ombi"
     t_contains "$out" "A backup is kept in ~/.config/seerr-backups"
     t_contains "$out" "folders that earlier runs left, are kept and named afterwards."
     [[ "$out" != *"$backup"* && "$out" != *"seerr.failed-"* && "$out" != *"seerr.log"* ]] || _t_die "more was listed than is removed"
@@ -2640,7 +2640,7 @@ test_uninstall_card_says_what_each_option_removes_and_what_is_kept() {
     _t_tick 1 1 1
     out="$(_confirm_uninstall < <(printf 'n\n'))"
     t_contains "$out" "$G_BULLET $backup"; t_contains "$out" "$G_BULLET ~/seerr.failed-20260102-000000 (a build that failed)"
-    t_contains "$out" "$G_BULLET sudo box remove ombi + ~/Apps/Ombi + ~/.config/ombi"
+    t_contains "$out" "$G_BULLET box remove ombi + ~/Apps/Ombi + ~/.config/ombi"
     t_contains "$out" "Uninstall Seerr and delete its settings, together with every backup, the leftover files and Ombi? [y/N]"
 
     _t_tick 0 0

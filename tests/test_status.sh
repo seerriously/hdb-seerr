@@ -351,17 +351,17 @@ test_status_says_that_an_earlier_run_left_ombi_off() {
     s_healthy_standalone; mkdir -p "$BACKUP_ROOT"; echo 'enable start' > "$OMBI_OFF_FILE"
     local out; out="$(_action_status)"
     t_contains "$out" "An earlier run turned Ombi off and ended before it could say so, and it is still off"
-    t_contains "$out" "sudo box enable ombi"; t_contains "$out" "sudo box start ombi"
+    t_contains "$out" "box enable ombi"; t_contains "$out" "box start ombi"
     t_eq 'enable start' "$(cat "$OMBI_OFF_FILE")"; t_not_called '^sudo box'
     # Nothing is said of an Ombi that is on again
     fake_ombi_unit active enabled; fake_ombi 1
-    out="$(_action_status)"; t_eq "" "$(grep -E 'turned Ombi off|sudo box' <<< "$out" || true)"
+    out="$(_action_status)"; t_eq "" "$(grep -E 'turned Ombi off|box [a-z]+ ombi' <<< "$out" || true)"
 }
 # Behind a proxy that works Ombi is meant to be off
 test_status_says_nothing_of_ombi_behind_a_proxy_that_works() {
     s_healthy_proxy; mkdir -p "$BACKUP_ROOT"; echo 'enable start' > "$OMBI_OFF_FILE"
     local out; out="$(_action_status)"
-    t_eq "" "$(grep 'problem' <<< "$out" || true)"; t_eq "" "$(grep -E 'turned Ombi off|sudo box' <<< "$out" || true)"
+    t_eq "" "$(grep 'problem' <<< "$out" || true)"; t_eq "" "$(grep -E 'turned Ombi off|box [a-z]+ ombi' <<< "$out" || true)"
 }
 
 # A run killed while it had Seerr stopped for its backup had not begun to change Seerr and left no
