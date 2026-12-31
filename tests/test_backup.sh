@@ -354,6 +354,52 @@ test_prune_keeping_rules() {
         "$(_backup_names)"
 }
 
+# A backup that holds a setup the user chose not to use is the only copy of it once the next build
+# has run, so it is kept however old it is. It still counts as one of the full backups.
+test_prune_keeps_the_backup_of_a_setup_that_was_set_aside() {
+    fx_ours standalone; mkdir -p "$BACKUP_ROOT"
+    local n
+    for n in 1 2 3 4 5 6; do _fake_backup "20260101-00000$n-a" full 0 0; done
+    echo 'SETUP_SET_ASIDE=1' >> "$BACKUP_ROOT/20260101-000001-a/manifest"
+    # Only the mark itself counts
+    echo 'SETUP_SET_ASIDE=0' >> "$BACKUP_ROOT/20260101-000002-a/manifest"
+    BACKUP_DIR=""
+    _backup_prune
+    t_eq "20260101-000001-a 20260101-000004-a 20260101-000005-a 20260101-000006-a" "$(_backup_names)"
+}
+test_backup_mark_set_aside_adds_one_line_to_the_manifest() {
+    fx_ours standalone; _detect; _backup_create update settings; t_eq 0 "$?"
+    local before; before="$(< "$BACKUP_DIR/manifest")"
+    t_eq "1" "$(_manifest_get "$BACKUP_DIR" SETUP_SET_ASIDE > /dev/null; echo $?)" "the mark of an ordinary backup"
+    _backup_mark_set_aside "$BACKUP_DIR"; t_eq 0 "$?"
+    t_eq "$before"$'\n'"SETUP_SET_ASIDE=1" "$(< "$BACKUP_DIR/manifest")" "the manifest"
+    _expect_mode 600 "$BACKUP_DIR/manifest"; t_nofile "$BACKUP_DIR/manifest.tmp"
+    _restore_usable "$BACKUP_DIR" || _t_die "the marked backup cannot be restored"
+    # Marked once, however often it is asked for
+    _backup_mark_set_aside "$BACKUP_DIR"; t_eq 0 "$?"
+    t_eq "1" "$(grep -c '^SETUP_SET_ASIDE=' "$BACKUP_DIR/manifest")" "lines of the mark"
+}
+test_backup_mark_set_aside_keeps_a_last_line_that_was_not_ended() {
+    fx_ours standalone; mkdir -p "$BACKUP_ROOT"; _fake_backup 20260101-000001-a full 0 0
+    printf 'KIND=full\nPART=app full' > "$BACKUP_ROOT/20260101-000001-a/manifest"
+    _backup_mark_set_aside "$BACKUP_ROOT/20260101-000001-a"; t_eq 0 "$?"
+    t_eq $'KIND=full\nPART=app full\nSETUP_SET_ASIDE=1' "$(< "$BACKUP_ROOT/20260101-000001-a/manifest")"
+}
+test_backup_mark_set_aside_leaves_the_manifest_whole_when_it_cannot_be_written() {
+    fx_ours standalone; _detect; _backup_create update settings; t_eq 0 "$?"
+    local before; before="$(< "$BACKUP_DIR/manifest")"
+    # shellcheck disable=SC2329 # called by seerr.sh
+    mv() { return 1; }
+    _backup_mark_set_aside "$BACKUP_DIR"; t_eq 1 "$?"
+    unset -f mv
+    t_eq "$before" "$(< "$BACKUP_DIR/manifest")" "the manifest"; t_nofile "$BACKUP_DIR/manifest.tmp"
+    # Nothing but a backup is written to
+    mkdir -p "$HOME/elsewhere"; echo 'KIND=full' > "$HOME/elsewhere/manifest"
+    _backup_mark_set_aside "$HOME/elsewhere"; t_eq 1 "$?"
+    _backup_mark_set_aside ""; t_eq 1 "$?"
+    t_eq "KIND=full" "$(< "$HOME/elsewhere/manifest")"
+}
+
 # Every file below the given folders with its checksum, to show that nothing changed
 _snapshot() {
     find "$@" -type f | sort | xargs cksum

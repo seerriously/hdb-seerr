@@ -5,6 +5,7 @@
 _t_start() {
     fx_ours standalone
     fake_unit seerr.service active enabled 4242 0
+    fake_seerr_listens
     _detect
     CHK_MODE=0
 }
@@ -178,6 +179,10 @@ test_chk_settings_fix_names_auto_configure_only_when_the_menu_lists_it() {
     t_eq 1 "$(grep -c '^AUTO_CONFIG_APPS=0$' "$ledger")"
     _t_check settings problem; t_eq "$update" "${CHK_FIX[0]}"
     sed -i 's/^AUTO_CONFIG_APPS=0$/AUTO_CONFIG_APPS=1/' "$ledger"
+    # Whether Seerr is set up cannot be told from settings that are not valid: the apps wait, and
+    # the menu does not list the action until Seerr itself says that it is
+    _t_check settings problem; t_eq "$update" "${CHK_FIX[0]}"
+    fake_http /api/v1/settings/public 200 '{"initialized":true,"mediaServerType":1}'
     _t_check settings problem; t_eq "$auto" "${CHK_FIX[0]}"
     # Nothing recorded: the option starts as on
     sed -i '/^AUTO_CONFIG_APPS=/d' "$ledger"
@@ -194,13 +199,15 @@ test_chk_settings_fix_names_auto_configure_only_when_the_menu_lists_it() {
 
 # Linking the apps refuses data in the app folder under a record that says "behind the proxy"
 test_chk_settings_fix_does_not_name_auto_configure_where_it_refuses() {
-    fx_base; fake_unit seerr.service inactive enabled
+    # Seerr runs and is the program on its port: only then is its word that it is set up taken
+    fx_base; fake_unit seerr.service active enabled 4242 0; fake_proc_env 4242 PORT=2725; fake_seerr_listens
     printf 'USE_OMBI_PROXY=1\nPROXY_PORT=5054\n' > "$HOME/.config/seerr/install.conf"
     # shellcheck disable=SC2329 # called by seerr.sh
     _detect_installed_apps_label() { echo "Radarr"; }
     _detect; t_eq "legacy 1" "$DET_DATA_KIND $DET_MODE"
     local file="$HOME/seerr/config/settings.json"
     cp "$file" "$HOME/seerr/config/settings.old.json"; echo '{broken' > "$file"
+    fake_http /api/v1/settings/public 200 '{"initialized":true,"mediaServerType":1}'
     _t_check settings problem
     t_eq "a backup cannot be restored while Seerr keeps its data in $HOME/seerr/config: run \"Reinstall / Update\", which offers to use settings.old.json in place of settings.json" "${CHK_FIX[0]}"
     # Recorded as standalone, the action takes it
@@ -1220,6 +1227,13 @@ test_checks_snapshot() {
     _chk_add app seerr pass 1 "x"
     _chk_add linger seerr problem 0 "off"
     t_eq $'app=pass\nlinger=problem' "$(_checks_snapshot)"
+}
+
+test_checks_snapshot_with_changes_the_one_state_of_the_one_check() {
+    local before=$'answers=pass\ninitialized=pass\nun_initialized=pass\nservice=pass'
+    t_eq $'answers=pass\ninitialized=na\nun_initialized=pass\nservice=pass' "$(_checks_snapshot_with "$before" initialized pass na)"
+    t_eq "$before" "$(_checks_snapshot_with "$before" initialized problem na)"      # it did not have that state
+    t_eq "$before" "$(_checks_snapshot_with "$before" proxy_answers pass na)"       # no such check ran
 }
 
 # shellcheck disable=SC2034 # read by the checks

@@ -136,6 +136,37 @@ test_backup_describe_names_time_action_version_and_contents() {
     t_contains "$(_backup_describe "$BACKUP_DIR")" "settings only  + data that was not in use"
 }
 
+# The backup that holds a setup the user chose not to use is the one to restore to get it back, and
+# is never removed with the old ones: the list says which it is
+test_backup_describe_names_the_setup_that_was_set_aside() {
+    _t_running
+    _t_backup_of OLD
+    local plain widest; plain="$(_backup_describe "$BACKUP_DIR")"
+    [[ "$plain" != *"set aside"* ]] || _t_die "an ordinary backup is said to hold a setup that was set aside: [$plain]"
+    sed -i 's/^HAS_UNUSED_DATA=.*/HAS_UNUSED_DATA=1/' "$BACKUP_DIR/manifest"
+    widest="$(_backup_describe "$BACKUP_DIR")"
+    sed -i 's/^HAS_UNUSED_DATA=.*/HAS_UNUSED_DATA=0/' "$BACKUP_DIR/manifest"
+    _backup_mark_set_aside "$BACKUP_DIR"; t_eq 0 "$?"
+    t_eq "$plain  + setup that was set aside" "$(_backup_describe "$BACKUP_DIR")"
+    # No wider than the widest row the list had before
+    local described; described="$(_backup_describe "$BACKUP_DIR")"
+    ((${#described} <= ${#widest})) || _t_die "the row is ${#described} wide, and the widest before was ${#widest}"
+    # A mark that says no is none
+    sed -i 's/^SETUP_SET_ASIDE=.*/SETUP_SET_ASIDE=0/' "$BACKUP_DIR/manifest"
+    t_eq "$plain" "$(_backup_describe "$BACKUP_DIR")"
+}
+
+test_restore_lists_the_backup_of_a_setup_that_was_set_aside_as_that() {
+    _t_terminal
+    _t_running; fake_clock
+    _t_backup_of ONE; local marked="$BACKUP_DIR"
+    _backup_mark_set_aside "$marked"; t_eq 0 "$?"
+    fake_clock_step 1; _t_backup_of TWO
+    local out; out="$(_action_restore < <(printf '\n') 2>&1)"
+    t_eq 1 "$(grep -c -F '+ setup that was set aside' <<< "$out")" "rows that name the setup that was set aside"
+    t_contains "$out" "$(_backup_describe "$marked")"
+}
+
 test_restore_lists_the_backups_and_takes_the_chosen_number() {
     _t_terminal
     _t_running; fake_clock

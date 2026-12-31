@@ -453,7 +453,7 @@ test_what_runs_without_output_does_not_count_as_the_row_above() {
 
 # The search for the subnet address is run without output where only its result is wanted
 test_the_search_for_the_subnet_address_is_run_without_output_through_the_one_function() {
-    t_eq "0 3" "$(grep -c '_resolve_subnet_ip > /dev/null' "$T_ROOT/seerr.sh") $(grep -c '_quietly _resolve_subnet_ip$' "$T_ROOT/seerr.sh")"
+    t_eq "0 4" "$(grep -c '_resolve_subnet_ip > /dev/null' "$T_ROOT/seerr.sh") $(grep -c '_quietly _resolve_subnet_ip$' "$T_ROOT/seerr.sh")"
 }
 
 s_log_between_boxes() {

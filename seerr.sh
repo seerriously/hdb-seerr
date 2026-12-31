@@ -725,20 +725,26 @@ _heading() {
 # 1 once _fail has said why the run ends. What is printed as the run ends was then printed at a
 # terminal that had just been written to, not after an interrupt, whose terminal can be gone.
 FAIL_SAID=0
+# What an action has done already that stays, as a sentence, while it can still end with nothing
+# else done: "" for nothing. An action that ends saying "Nothing was changed." would then say what is
+# not so, and says this sentence in its place.
+FAIL_KEPT_CHANGE=""
 
 _fail() {
+	local message="$1"
 	FAIL_SAID=1
+	[[ -z $FAIL_KEPT_CHANGE ]] || message="${message/%Nothing was changed./$FAIL_KEPT_CHANGE}"
 	# Said on the terminal's own screen, where it stays. The process of an action stays where it is:
 	# the run prints what it said as it ends.
 	_screen_leave all
-	_admonition danger -t "ERROR" -- "$1" >&2
+	_admonition danger -t "ERROR" -- "$message" >&2
 	if [[ $LOG_STARTED -eq 1 && -s $log ]]; then
 		_log_tail
 		TXN_LOG_SHOWN=1
 	fi
 	_note_failure
 	if [[ ${TXN_ACTIVE:-0} -eq 1 && ${ROLLBACK_RUNNING:-0} -eq 0 ]]; then
-		_rollback "$1"
+		_rollback "$message"
 	fi
 	_lock_release
 	exit 1
@@ -1336,6 +1342,26 @@ _manifest_get() {
 	return 1
 }
 
+# Record in a backup's manifest that it holds a setup the user chose not to use (SETUP_SET_ASIDE=1).
+# The folder that setup was renamed to goes with the next build, and from then on the backup is its
+# only copy: _backup_prune never removes one that says so. The key is one of its own, as
+# HAS_UNUSED_DATA says something else to Restore Backup: that the backup holds a second set of data.
+# The manifest is written under another name first, so that it is always whole. Status 1 when it
+# could not be written, and the manifest is then as it was.  $1 = backup folder
+_backup_mark_set_aside() {
+	local dir="$1" line text=""
+	_is_backup "$dir" || return 1
+	[[ "$(_manifest_get "$dir" SETUP_SET_ASIDE)" != "1" ]] || return 0
+	while IFS= read -r line || [[ -n $line ]]; do
+		text+="$line"$'\n'
+	done < "$dir/manifest"
+	if ! { printf '%sSETUP_SET_ASIDE=1\n' "$text" > "$dir/manifest.tmp" && chmod 600 "$dir/manifest.tmp" \
+		&& mv "$dir/manifest.tmp" "$dir/manifest"; }; then
+		rm -f "$dir/manifest.tmp"
+		return 1
+	fi
+}
+
 # Print, one per line, the part/path of every tracked file that did not exist  $1 = backup folder
 _manifest_absent() {
 	local file="$1/manifest" line
@@ -1380,9 +1406,9 @@ _backup_list() {
 }
 
 # Remove the backups that are no longer needed. Kept: the newest three of each kind, the newest full
-# one taken while the checks passed, all that hold data from a folder that was not in use, and the
-# one taken last. A link, a renamed folder and a folder of a kind this script does not know are left
-# alone and not counted.
+# one taken while the checks passed, all that hold data from a folder that was not in use, all that
+# hold a setup the user chose not to use, and the one taken last. A link, a renamed folder and a
+# folder of a kind this script does not know are left alone and not counted.
 _backup_prune() {
 	local dir keep full=0 settings=0 passed=0
 	while IFS= read -r dir; do
@@ -1404,6 +1430,7 @@ _backup_prune() {
 			*) keep=1 ;;
 		esac
 		[[ "$(_manifest_get "$dir" HAS_UNUSED_DATA)" != "1" ]] || keep=1
+		[[ "$(_manifest_get "$dir" SETUP_SET_ASIDE)" != "1" ]] || keep=1
 		[[ -z $BACKUP_DIR || ! $dir -ef $BACKUP_DIR ]] || keep=1
 		[[ $keep -eq 1 ]] || _backup_remove "$dir"
 	done < <(_backup_list)
@@ -2808,9 +2835,19 @@ _txn_remove_previous() {
 
 # Keep the change: tidy up and say what is left to do
 _txn_finish() {
-	local adopting="$ADOPT_RENAME_TO"
+	# Read before _adopt_finish, which clears both once it has said what became of the old data
+	local adopting="$ADOPT_RENAME_TO" set_aside="$ADOPT_NOT_USED_BY_CHOICE"
 	# Decided: from here on an interrupt must not undo a change that passed its checks
 	TXN_ACTIVE=0
+	# A setup that was set aside because the user chose so is soon in this backup alone. The backup is
+	# marked now that the change is kept, so a change that this run undoes leaves an ordinary backup.
+	# It is marked before the record of the change is removed: a run that is killed in between leaves
+	# that record, the next run keeps a Seerr that works, and the backup of its setup says so already.
+	# And before anything is said of the backup or any backup is removed.
+	if [[ $set_aside -eq 1 ]] && ! _backup_mark_set_aside "$BACKUP_DIR"; then
+		_warn "Could not record in $BACKUP_DIR/manifest that this backup holds the setup that was set aside." \
+			"It is removed like any other backup once three newer ones have been taken: copy the folder elsewhere to keep the setup."
+	fi
 	_marker_clear || _warn "Could not remove $MARKER_FILE"
 	# Where this change turned Ombi off, Ombi is meant to stay off
 	rm -f "$OMBI_OFF_FILE"
@@ -2832,7 +2869,12 @@ _txn_finish() {
 	fi
 	! _checks_critical_ok || _backup_prune
 	_txn_print_problems
-	_settings_changed_names "$BACKUP_DIR"
+	if [[ $set_aside -eq 1 ]]; then
+		# The settings of the backup are those that were set aside: the new ones are no change of them
+		_info "settings.json is new, as Seerr starts anew"
+	else
+		_settings_changed_names "$BACKUP_DIR"
+	fi
 	_lock_release
 }
 
@@ -3398,8 +3440,11 @@ _port() {
 ADOPT_RESULT=none
 ADOPT_RENAME_TO=""
 ADOPT_LISTEN_ALL=0
-# 1 when the carried data replaced settings or a database in ~/.config/seerr, still to be reported
+# 1 when settings or a database that lay in ~/.config/seerr made way for the data that was carried
+# over, or for a Seerr that starts empty there, still to be reported
 ADOPT_REPLACED_HOME=0
+# 1 when the data that is set aside was in use, and is not carried over because the user chose so
+ADOPT_NOT_USED_BY_CHOICE=0
 
 # The settings and database files that are carried over
 readonly ADOPT_FILES=(settings.json settings.old.json db/db.sqlite3 db/db.sqlite3-wal db/db.sqlite3-shm)
@@ -3508,13 +3553,17 @@ _adopt_copy_logs() {
 }
 
 # Deal with data in the legacy folder: carry it over when Seerr was using it, otherwise mark it to be
-# set aside. Needs _detect, Seerr stopped and a full backup in BACKUP_DIR. Sets ADOPT_RESULT
-# (carried, set-aside or none), ADOPT_RENAME_TO, ADOPT_LISTEN_ALL and ADOPT_REPLACED_HOME. On status
-# 1 the caller has to restore the backup, as ~/.config/seerr may be part changed.
+# set aside. Data that Seerr was using is set aside as well where the user chose that
+# (MEDIA_USE_EXISTING is 0): nothing is copied then, the settings and the database that lie in
+# ~/.config/seerr are removed once the backup holds each, and Seerr is pointed at that folder, where
+# it starts empty and listens as a first install does. Needs _detect, Seerr stopped and a full backup
+# in BACKUP_DIR. Sets ADOPT_RESULT (carried, set-aside or none), ADOPT_RENAME_TO, ADOPT_LISTEN_ALL,
+# ADOPT_REPLACED_HOME and ADOPT_NOT_USED_BY_CHOICE. On status 1 the caller has to restore the backup,
+# as ~/.config/seerr may be part changed.
 # $1 = use_proxy  $2 = node
 _adopt_legacy() {
-	local use_proxy="$1" node_bin="$2" host="@keep" listen_all=0 replaced=0 stamp
-	ADOPT_RESULT=none ADOPT_RENAME_TO="" ADOPT_LISTEN_ALL=0 ADOPT_REPLACED_HOME=0
+	local use_proxy="$1" node_bin="$2" host="@keep" listen_all=0 replaced=0 carry=1 stamp
+	ADOPT_RESULT=none ADOPT_RENAME_TO="" ADOPT_LISTEN_ALL=0 ADOPT_REPLACED_HOME=0 ADOPT_NOT_USED_BY_CHOICE=0
 
 	[[ $DET_LEGACY_HAS_DATA -eq 1 && -z $DET_UNREADABLE ]] || return 0
 	[[ $DET_DATA_KIND == "home" || $DET_DATA_KIND == "legacy" ]] || return 0
@@ -3541,23 +3590,32 @@ _adopt_legacy() {
 		_warn "Node.js was not found, so the data in $LEGACY_CONFIG_DIR was left as it is"
 		return 1
 	fi
+	[[ $MEDIA_USE_EXISTING != "0" ]] || carry=0
 	if [[ $use_proxy == "1" ]]; then
 		host=127.0.0.1
-	elif [[ -z "$(_env_conf_get HOST)" ]]; then
-		# The base script's installs listen on every interface, and keep doing so
+	elif [[ $carry -eq 1 && -z "$(_env_conf_get HOST)" ]]; then
+		# The base script's installs listen on every interface, and keep doing so. A Seerr that
+		# starts empty is anybody's to sign in to first, and does not.
 		listen_all=1
 	fi
 	# An env.conf that cannot be edited is refused before any data is replaced
 	_env_conf_editable || return 1
-	# Everything is copied and compared before anything in ~/.config/seerr is removed
-	_adopt_stage_data || return 1
+	# Everything is copied and compared before anything in ~/.config/seerr is removed. Where nothing
+	# is copied, a copy that a killed run left there is removed all the same.
+	if [[ $carry -eq 1 ]]; then
+		_adopt_stage_data || return 1
+	else
+		_adopt_drop_staged || return 1
+	fi
 	! _holds_data "$CONFIG_DIR" || replaced=1
 	if ! _adopt_clear_home; then
 		_adopt_drop_staged
 		return 1
 	fi
-	_adopt_place_data || return 1
-	_adopt_copy_logs
+	if [[ $carry -eq 1 ]]; then
+		_adopt_place_data || return 1
+		_adopt_copy_logs
+	fi
 	if ! _env_conf_set "$DET_PORT" "$host"; then
 		_warn "Could not update $SEERR_DIR/env.conf"
 		return 1
@@ -3566,18 +3624,26 @@ _adopt_legacy() {
 		_warn "Could not write $SYSTEMD_DIR/seerr.service"
 		return 1
 	fi
+	ADOPT_REPLACED_HOME="$replaced"
+	if [[ $carry -eq 0 ]]; then
+		ADOPT_RESULT=set-aside
+		ADOPT_NOT_USED_BY_CHOICE=1
+		ADOPT_RENAME_TO="$SEERR_DIR/config.unused-$stamp"
+		return 0
+	fi
 	ADOPT_RESULT=carried
 	# shellcheck disable=SC2034 # read by the actions
 	ADOPT_LISTEN_ALL="$listen_all"
-	ADOPT_REPLACED_HOME="$replaced"
 	ADOPT_RENAME_TO="$SEERR_DIR/config.adopted-$stamp"
 }
 
 # Rename the folder that holds the old data, so that it is not found again, and put back the empty
-# folders a release ships. Then say what was not in use. Call it only after the action's checks have
-# passed.  $1 = that folder, when a build has moved it (default ~/seerr/config). A folder given that
-# is gone or holds no data is left alone, and only the backup is named. Status 1 when the folder
-# cannot be renamed, or when ~/seerr/config holds data afterwards, renamed or not.
+# folders a release ships. Then say what was not in use, or what was in use and set aside because
+# the user chose so: that it is in the backup, and where the folder is now. Call it only after the
+# action's checks have passed.  $1 = that folder, when a build has moved it (default
+# ~/seerr/config). A folder given that is gone or holds no data is left alone, and only the backup
+# is named. Status 1 when the folder cannot be renamed, or when ~/seerr/config holds data
+# afterwards, renamed or not.
 _adopt_finish() {
 	local source="${1:-$LEGACY_CONFIG_DIR}" target="$ADOPT_RENAME_TO" n=2 state=0 rc=0 found
 	[[ -n $target ]] || return 0
@@ -3586,7 +3652,11 @@ _adopt_finish() {
 	if [[ $ADOPT_REPLACED_HOME -eq 1 ]]; then
 		ADOPT_REPLACED_HOME=0
 		_warn "Found settings or a database in $CONFIG_DIR that was not in use"
-		_info "The data Seerr was using has replaced it. It is in the backup $BACKUP_DIR"
+		if [[ $ADOPT_NOT_USED_BY_CHOICE -eq 1 ]]; then
+			_info "It was removed, as Seerr starts anew there. It is in the backup $BACKUP_DIR"
+		else
+			_info "The data Seerr was using has replaced it. It is in the backup $BACKUP_DIR"
+		fi
 		_info "Restore Backup can bring it back."
 	fi
 
@@ -3621,7 +3691,13 @@ _adopt_finish() {
 	esac
 	ADOPT_RENAME_TO=""
 
-	if [[ $ADOPT_RESULT == "set-aside" ]]; then
+	if [[ $ADOPT_NOT_USED_BY_CHOICE -eq 1 ]]; then
+		ADOPT_NOT_USED_BY_CHOICE=0
+		found="$LEGACY_CONFIG_DIR"
+		[[ -n $target ]] || found="the app folder"
+		_notice "The existing setup in $found was not used, as chosen under \"Media Server\": Seerr starts anew in $CONFIG_DIR." \
+			"The existing setup is in the backup $BACKUP_DIR, and Restore Backup can bring it back.${target:+ The folder is now $target until the next build.}"
+	elif [[ $ADOPT_RESULT == "set-aside" ]]; then
 		found="$LEGACY_CONFIG_DIR"
 		[[ -n $target ]] || found="the app folder"
 		_warn "Found older settings or a database in $found that was not in use"
@@ -4449,7 +4525,8 @@ _installed_proxy_mode() {
 #   standalone: undo only what this script set earlier (its own .../ombi applicationUrl + trustProxy)
 # An applicationUrl counts as the script's own when it is on this host and ends in /ombi, which
 # also covers one written for a different subpath, so it is brought in line with OMBI_BASE_PATH.
-#   login defaults (Plex-only sign-in) are written only when asked for, i.e. to a brand-new file
+#   login defaults (sign-in with the media server only) are written only when asked for: to a
+#   brand-new file, and to that of a Seerr which this run's own sign-in has just set up
 _base_settings_filter() {
 	local use_proxy="$1" login_defaults="$2" settings_file="$3"
 	local origin host proxy="false" login="false"
@@ -4542,6 +4619,10 @@ _apply_base_settings() {
 SETTINGS_CHANGED=0
 # 1 makes the next _settings_apply read settings.old.json in place of a broken settings.json
 SETTINGS_USE_OLD=0
+# 1 while the settings that are worked out get the login defaults as well. Only for a Seerr that this
+# run's own sign-in has just set up, and only until the app links are written: a Seerr that its user
+# set up keeps the login options that were chosen in it.
+SETTINGS_LOGIN_DEFAULTS=0
 # One line for each app about what was done with its link
 AUTO_NOTES=()
 
@@ -4646,13 +4727,14 @@ _configure_tautulli() {
 }
 
 # Work out the new settings.json on a copy; the file read is not touched. Fills AUTO_NOTES.
-# Status 1 when the file read, or the result, is not a settings file.
+# Status 1 when the file read, or the result, is not a settings file. The login defaults are among
+# the new settings only while SETTINGS_LOGIN_DEFAULTS says so.
 # $1 = proxy mode (0|1)  $2 = link the apps (0|1)  $3 = file to read  $4 = file to write
 _auto_config_compute() {
 	local use_proxy="$1" auto_apps="$2" in_file="$3" out_file="$4" app_config=""
 	AUTO_NOTES=()
 	_settings_valid "$in_file" || return 1
-	_base_settings_filter "$use_proxy" 0 "$in_file" > "$out_file" || return 1
+	_base_settings_filter "$use_proxy" "$SETTINGS_LOGIN_DEFAULTS" "$in_file" > "$out_file" || return 1
 	if [[ $auto_apps -eq 1 ]]; then
 		if app_config="$(_find_radarr_xml)"; then
 			_configure_arr_app radarr "$app_config" "$out_file" || return 1
@@ -4735,9 +4817,10 @@ _settings_notes() {
 # is written. A settings.json that Seerr has not made yet is made first when the proxy or the app
 # links have something to put in it. Sets SETTINGS_CHANGED. Status 1 leaves an existing file
 # untouched.
-# $1 = proxy mode (0|1)  $2 = link the apps (0|1)
+# $1 = proxy mode (0|1)  $2 = link the apps (0|1)  $3 = 1 to say nothing where there is no file and
+# nothing to put in one, as for a Seerr that is about to make its own (default 0)
 _settings_apply() {
-	local use_proxy="${1:-0}" auto_apps="${2:-0}"
+	local use_proxy="${1:-0}" auto_apps="${2:-0}" new_is_expected="${3:-0}"
 	local file="$CONFIG_DIR/settings.json" input="$CONFIG_DIR/settings.json"
 	local use_old="${SETTINGS_USE_OLD:-0}" work="" report="" line="" stopped=0 compute=0 create=0 rc=0
 	SETTINGS_CHANGED=0
@@ -4747,7 +4830,7 @@ _settings_apply() {
 		compute=1
 	elif [[ ! -e $file ]]; then
 		if [[ $use_proxy -ne 1 && $auto_apps -ne 1 ]]; then
-			_info "nothing to change"
+			[[ $new_is_expected -eq 1 ]] || _info "nothing to change"
 			return 0
 		fi
 		mkdir -p "$CONFIG_DIR" || return 1
@@ -5827,6 +5910,16 @@ _checks_snapshot() {
 	done
 }
 
+# Print a snapshot in which one check has another state, where it had the state given
+# $1 = snapshot  $2 = id  $3 = the state it had  $4 = the state it gets
+_checks_snapshot_with() {
+	local line
+	while IFS= read -r line; do
+		[[ $line != "$2=$3" ]] || line="$2=$4"
+		printf '%s\n' "$line"
+	done <<< "$1"
+}
+
 # Print the ids that count as failed since a snapshot: a critical check that is a problem now and
 # was not failing or unknown then, and an install that was set up and, though it answers, no longer
 # is. Only Seerr's own "not set up" counts for that: a setup that could not be read proves nothing.
@@ -6277,11 +6370,15 @@ _action_carry_env_conf() {
 }
 
 # What follows a build: settings.json, the service, the proxy and the ledger. A step that fails ends
-# the action, which undoes the change when one is in progress.
-# $1 = proxy mode (0|1)  $2 = link the apps (0|1)  $3 = Seerr's port  $4 = HOST address, "" for every
-# interface  $5 = the proxy's port  $6 = 1 when every interface was chosen, not fallen back to
+# the action, which undoes the change when one is in progress. The ledger records the user's tick
+# for the apps, which the menu shows again, whether or not the links are written here: a Seerr that
+# is not set up yet is started without them.
+# $1 = proxy mode (0|1)  $2 = link the apps (0|1), the user's tick  $3 = Seerr's port  $4 = HOST
+# address, "" for every interface  $5 = the proxy's port  $6 = 1 when every interface was chosen, not
+# fallen back to  $7 = write the app links now (0|1), which is $2 when left out
 _action_configure() {
 	local use_proxy="$1" auto_apps="$2" port="$3" host="$4" proxy_port="$5" listen_all="$6" base_path=""
+	local links="${7:-$2}" links_decided="${7:+1}"
 
 	# Behind the proxy Seerr listens on one address, where the proxy connects to it: never on every
 	# interface, whatever was handed on
@@ -6290,7 +6387,9 @@ _action_configure() {
 	# The unit first: a settings.json that has to be made is made by the Node the unit names, which
 	# has to be the one this release needs
 	_write_seerr_unit "$SEERR_NODE_BIN" || _fail "Could not write $SYSTEMD_DIR/seerr.service"
-	_settings_apply "$use_proxy" "$auto_apps" || _fail "settings.json could not be brought up to date"
+	# A caller that decides about the links itself can start a Seerr that has no settings yet without
+	# them on purpose: that is not "nothing to change", and is not said to be
+	_settings_apply "$use_proxy" "$links" "${links_decided:-0}" || _fail "settings.json could not be brought up to date"
 	_service "$port" "$host" || _fail "The Seerr service could not be set up and started"
 
 	if [[ $use_proxy -eq 1 ]]; then
@@ -6405,7 +6504,9 @@ _install_clear_previous() {
 }
 
 # Install where nothing is installed. There is nothing to back up and nothing to go back to, so a
-# step that fails ends the run. Needs _txn_prepare, which takes the lock.
+# step that fails ends the run. Seerr is started without the app links: whoever signs in to it first
+# becomes its administrator, and it holds the API keys of the apps only once it has one. So the
+# sign-in and the links come last, by _media_finish. Needs _txn_prepare, which takes the lock.
 # $1 = proxy mode (0|1)  $2 = link the apps (0|1)
 _install_first() {
 	local use_proxy="$1" auto_apps="$2" host="" proxy_port=""
@@ -6460,7 +6561,8 @@ _install_first() {
 	_seerr_build
 	_action_carry_env_conf || _fail "Could not copy env.conf into the new build"
 	_action_pick_port "$proxy_port" || _fail "Could not find an available port in 10000-18000"
-	_action_configure "$use_proxy" "$auto_apps" "$ACTION_PORT" "$host" "$proxy_port" 0
+	# The tick is recorded, and the links are left out until Seerr is set up
+	_action_configure "$use_proxy" "$auto_apps" "$ACTION_PORT" "$host" "$proxy_port" 0 0
 	_txn_remove_previous
 
 	_step "Waiting for Seerr to answer on ${host:-127.0.0.1}:${ACTION_PORT} (a start can take a minute)..."
@@ -6487,9 +6589,12 @@ _install_first() {
 		_install_unwatch_ombi
 	fi
 	_ok "Seerr is running"
+	# The install is in place. What follows takes the lock itself. This Seerr is new: nobody but this
+	# run can have set it up rightly.
+	_lock_release
+	_media_finish "$use_proxy" "$auto_apps" 1
 	_print_ready "$use_proxy"
 	_check_linger
-	_lock_release
 }
 
 # Install Seerr. An install that is already there keeps its settings and database: it is updated.
@@ -6503,7 +6608,12 @@ _action_install() {
 	fi
 	# Also when the recovery of a killed run has just brought an install back
 	if [[ $DET_INSTALLED -eq 1 ]]; then
-		_info "An existing Seerr install was found. Its settings and database are kept."
+		_media_existing_detect
+		if _media_replaces_existing; then
+			_info "An existing Seerr install was found. Its setup will be set aside, as chosen under \"Media Server\"."
+		else
+			_info "An existing Seerr install was found. Its settings and database are kept."
+		fi
 		_action_update "$use_proxy" "$auto_apps" 1
 		return
 	fi
@@ -6512,11 +6622,20 @@ _action_install() {
 
 # Build the latest release in place of the installed one, as a change that is undone when the new
 # version does not start. Data in the app folder is carried to ~/.config/seerr first, as the build
-# replaces that folder. The port is kept unless it is taken.
+# replaces that folder: or set aside, where the user chose not to use that setup, and Seerr then
+# starts empty. The port is kept unless it is taken. The app links are written inside the change
+# only for a Seerr that was set up before it and stays in use, which is updated as it always was.
+# Any other Seerr is started without them: whoever signs in to it first becomes its administrator,
+# so the sign-in and the links come last, by _media_finish, once the change is kept. Seerr is down
+# while it is built, so one that was not set up before and says "set up" afterwards, without this
+# run's sign-in, was set up by somebody else as it started: it gets no links. A Seerr whose setup
+# could not be read before the change gets none either when it says "set up" afterwards, as nothing
+# says who set it up: but that is what the user is told, not that somebody else did.
 # $1 = proxy mode to end in (0|1)  $2 = link the apps (0|1)  $3 = 1 to build without asking when the
 # latest release is the one installed
 _action_update() {
 	local use_proxy="${1:-0}" auto_apps="${2:-0}" force="${3:-0}" host="" proxy_port="" listen_all=0
+	local replaces=0 links=0 kept_set_up=0 before=1
 
 	_txn_prepare update "$use_proxy"
 	TXN_OMBI_TURNING_OFF=0
@@ -6555,6 +6674,22 @@ _action_update() {
 			fi
 		fi
 	fi
+	# What the Seerr in use says of its setup, and whether its data is to be set aside. Only a Seerr
+	# that says it is set up, and stays in use, is one that is set up when the change is done: the
+	# links are written inside the change for no other.
+	_media_existing_detect
+	_media_seerr_state 2
+	! _media_replaces_existing || replaces=1
+	[[ $MEDIA_SEERR_SET_UP != "1" || $replaces -eq 1 ]] || kept_set_up=1
+	[[ $auto_apps -ne 1 || $kept_set_up -ne 1 ]] || links=1
+	# What _media_finish is told of the Seerr that the change starts: it was set up before and stays
+	# in use (0), it was not set up or starts empty (1), or it stays in use and nothing said whether it
+	# was set up (2)
+	if [[ $kept_set_up -eq 1 ]]; then
+		before=0
+	elif [[ $MEDIA_SEERR_SET_UP == "unknown" && $replaces -ne 1 ]]; then
+		before=2
+	fi
 	# Serving Seerr at the Ombi route turns Ombi off, and installs it first where the route is
 	# missing. That is asked when the install moves behind the proxy, and whenever the route is
 	# missing or Ombi is not known to be off, whatever mode is recorded: an install.conf that an
@@ -6562,7 +6697,12 @@ _action_update() {
 	if [[ $use_proxy -eq 1 ]] && _action_update_asks_about_ombi; then
 		_action_confirm_ombi
 	fi
-	_settings_precheck
+	if [[ $replaces -eq 1 ]]; then
+		# The settings that are set aside are not read again, so a broken file among them stops nothing
+		SETTINGS_USE_OLD=0
+	else
+		_settings_precheck
+	fi
 	_env_conf_editable || _fail "$SEERR_DIR/env.conf cannot be edited. Nothing was changed."
 
 	# Prepare: a failure here leaves Seerr running
@@ -6581,6 +6721,9 @@ _action_update() {
 	# know whether there was an app folder to put back: afterwards there is one either way.
 	TXN_APP_BEFORE=0
 	[[ ! -e $SEERR_DIR && ! -L $SEERR_DIR ]] || TXN_APP_BEFORE=1
+	# A change is undone when a Seerr that was set up before it no longer is. Where the setup is set
+	# aside for an empty Seerr that is what was asked for, so it does not count as set up before.
+	[[ $replaces -ne 1 ]] || TXN_BASELINE="$(_checks_snapshot_with "$TXN_BASELINE" initialized pass na)"
 	_txn_begin full 1
 	if [[ $use_proxy -eq 1 ]]; then
 		# The question was answered, or left out, before the download and the backup: Ombi is
@@ -6598,14 +6741,18 @@ _action_update() {
 	fi
 
 	# Before the build, which moves ~/seerr, and the data in it, aside
-	_adopt_legacy "$use_proxy" "$SEERR_NODE_BIN" \
-		|| _fail "The data in $LEGACY_CONFIG_DIR could not be carried over to $CONFIG_DIR"
+	if ! _adopt_legacy "$use_proxy" "$SEERR_NODE_BIN"; then
+		[[ $replaces -ne 1 ]] || _fail "The setup in $LEGACY_CONFIG_DIR could not be set aside for a new one in $CONFIG_DIR"
+		_fail "The data in $LEGACY_CONFIG_DIR could not be carried over to $CONFIG_DIR"
+	fi
 	if [[ $use_proxy -eq 1 ]]; then
 		# Also for an install that listened on every interface: the proxy connects to this address
 		host="$ACTION_PROXY_HOST"
 	else
 		_load_ledger
-		if [[ $LEDGER_LISTEN_ALL == "1" || $ADOPT_LISTEN_ALL == "1" ]]; then
+		# An install that listened on every interface keeps doing so. A Seerr that starts empty in
+		# place of one is new, and listens as a first install does.
+		if [[ $replaces -ne 1 && ($LEDGER_LISTEN_ALL == "1" || $ADOPT_LISTEN_ALL == "1") ]]; then
 			listen_all=1
 		else
 			host="$SUBNET_IP"
@@ -6616,17 +6763,26 @@ _action_update() {
 	_seerr_build
 	_action_carry_env_conf || _fail "Could not copy env.conf into the new build"
 	_action_pick_port "$proxy_port" || _fail "Could not find an available port in 10000-18000"
-	_action_configure "$use_proxy" "$auto_apps" "$ACTION_PORT" "$host" "$proxy_port" "$listen_all"
+	# The tick is recorded either way
+	_action_configure "$use_proxy" "$auto_apps" "$ACTION_PORT" "$host" "$proxy_port" "$listen_all" "$links"
 
 	# Keeps the change, or undoes it and ends the run
 	_txn_commit
 	_ok "Seerr is running"
 	# A proxy that did not answer before the update either is no reason to undo it, and no reason to
-	# call an address ready that leads nowhere
+	# call an address ready that leads nowhere. The update is kept, and Seerr runs at its own port: one
+	# that is not set up is signed in to, or the user is told to sign in now. The links are left for
+	# a run that ends well.
 	if [[ $use_proxy -eq 1 && "$(_chk_state proxy_answers)" != "pass" ]]; then
+		_media_finish "$use_proxy" 0 "$before"
 		_warn "Seerr does not answer at ${OMBI_BASE_PATH} through the proxy. What is wrong, and its fix, is listed above."
 		return 1
 	fi
+	# The change is kept and the lock let go of. Links that were written inside the change are not
+	# written again. Only a Seerr that was set up before the change and stays in use may say "set up"
+	# when it is first asked: for any other, nobody but this run can have completed the setup rightly.
+	[[ $links -ne 1 ]] || auto_apps=0
+	_media_finish "$use_proxy" "$auto_apps" "$before"
 	_print_ready "$use_proxy"
 }
 
@@ -6905,7 +7061,9 @@ _action_proxy() {
 	[[ -n $node_bin ]] \
 		|| _fail 'Node.js was not found. Run "Reinstall / Update", which installs it. Nothing was changed.'
 
-	# Ask and check, before anything is touched
+	# Ask and check, before anything is touched. This action takes the Seerr in use behind the proxy,
+	# so it ends where that Seerr's setup is to be set aside.
+	_media_refuse_replacing
 	_env_conf_editable || _fail "$SEERR_DIR/env.conf cannot be edited. Nothing was changed."
 	[[ -f "$INSTALL_DIR/.ombi.lock" ]] || has_route=0
 	# Before Ombi is asked about: a yes would be of no use
@@ -7031,15 +7189,57 @@ _action_settings_same() {
 # and stops nothing. Data in the app folder that Seerr uses is carried to ~/.config/seerr first, as
 # that is where the settings are written. The mode is the one the install is in, and is never
 # changed: such data under a record that says "behind the proxy" is refused, before anything is done.
+# The API keys of the apps are written only to a Seerr that is set up, whatever the menu showed:
+# whoever signs in first to one that is not becomes its administrator, and would hold them. So Seerr
+# is asked first. One that is not set up is signed in to when a sign-in is ready, and then gets the
+# login defaults with the links. A sign-in that fails has said why, and ends this with nothing
+# linked and the menu to come back to. Without a sign-in, and where nothing says whether Seerr is
+# set up, the action ends. It ends as well where the setup in the app folder is to be set aside,
+# which only a build does.
 _action_auto_config() {
 	local mode node_bin="" same=1 proxy_port="" base_path="" listen_all=""
+	local set_up="Seerr was set up, and nothing else was changed."
 
+	# Once the sign-in of this run has set Seerr up, here or before this was called, as after an
+	# install, an end without the links has still changed that: said in place of "nothing was
+	# changed", until the change of the links begins
+	FAIL_KEPT_CHANGE=""
+	[[ $MEDIA_BOOTSTRAPPED -ne 1 ]] || FAIL_KEPT_CHANGE="$set_up"
 	_detect
 	_txn_prepare auto-config "$DET_MODE"
 	# A recovery on the way can have changed the mode
 	TXN_MODE="$DET_MODE"
 	mode="$DET_MODE"
 	[[ -d "$SEERR_DIR/dist" ]] || _fail "Seerr is not built ($SEERR_DIR/dist is missing). Install Seerr first."
+
+	# Before anything is asked or changed. The apps are linked to the Seerr in use, so this ends
+	# where that Seerr's setup is to be set aside.
+	_media_refuse_replacing
+	# Seerr is asked before the sign-in is, which asks it again
+	_media_seerr_state 2
+	case "$MEDIA_SEERR_SET_UP" in
+		1) ;;
+		0)
+			# Whatever a sign-in did before, Seerr is not set up
+			FAIL_KEPT_CHANGE=""
+			_media_signin_ready \
+				|| _fail "Seerr is not set up yet, so the apps were not linked. Complete its setup in your browser, or choose a media server under \"Media Server\" on the menu, then run this again. Nothing was changed."
+			if ! _media_bootstrap; then
+				_lock_release
+				return 0
+			fi
+			if [[ $MEDIA_BOOTSTRAPPED -ne 1 ]]; then
+				_media_set_up_by_another 1
+				_lock_release
+				return 0
+			fi
+			SETTINGS_LOGIN_DEFAULTS=1
+			FAIL_KEPT_CHANGE="$set_up"
+			# Seerr has written its settings since it was looked at
+			_detect
+			;;
+		*) _fail "Could not tell whether Seerr is set up, so the apps were not linked. Start Seerr (Status / Help says what is wrong with it), then run this again. Nothing was changed." ;;
+	esac
 	node_bin="$(_installed_node_bin)"
 	# An app that answers on every address is linked at the subnet address: looked up before the
 	# links are worked out, and without a word, as this action changes no address of Seerr's own
@@ -7069,6 +7269,8 @@ _action_auto_config() {
 		if [[ $same -eq 2 ]]; then
 			_fail "The new settings could not be worked out from $CONFIG_DIR/settings.json. Nothing was changed."
 		elif [[ $same -eq 0 ]]; then
+			SETTINGS_LOGIN_DEFAULTS=0
+			FAIL_KEPT_CHANGE=""
 			_settings_notes
 			_info "nothing to change"
 			_lock_release
@@ -7079,10 +7281,14 @@ _action_auto_config() {
 	# Back up. From here a failure or an interrupt undoes everything. Data in the app folder makes
 	# the backup a full one, for which Seerr and the proxy are stopped.
 	_txn_begin settings 0
+	# The change has begun: whatever ends it from here undoes it, and says so
+	FAIL_KEPT_CHANGE=""
 	_adopt_legacy "$mode" "$node_bin" \
 		|| _fail "The data in $LEGACY_CONFIG_DIR could not be carried over to $CONFIG_DIR"
 	# A running Seerr is stopped for the write and started again by this
 	_settings_apply "$mode" 1 || _fail "settings.json could not be brought up to date"
+	# The links are written, and with them the login defaults of a Seerr this run set up
+	SETTINGS_LOGIN_DEFAULTS=0
 	if [[ $ADOPT_RESULT == "carried" ]]; then
 		# An install of the original script listens on every interface: recorded, so that an update
 		# keeps it so. Anything else about listening stays as it is recorded.
@@ -7489,7 +7695,9 @@ _action_status() {
 }
 
 # Status 0 when the menu should point to Status / Help: a quick check is a problem or an earlier
-# change was not finished. It makes no network request and prints nothing. Sets the DET_* facts.
+# change was not finished. It prints nothing and no check of it makes a network request. One fix
+# does: where settings that are not valid have an older copy, it asks Seerr whether it is set up, to
+# name an action the menu lists (_chk_fix_old_settings). Sets the DET_* facts.
 _status_quick_problem() {
 	local i
 	_detect > /dev/null 2>&1
@@ -7608,7 +7816,11 @@ _keep_previous_data() {
 	mv -T "$SEERR_PREVIOUS_DIR" "$KEPT_PREVIOUS"
 }
 
-# Print one line about a backup  $1 = backup folder
+# Print one line about a backup: when it was taken, by which action, of which Seerr, and what it
+# holds. A backup that holds a setup the user chose not to use says so, as it is the one to restore to
+# get that setup back and is never removed with the old ones. Those words are as long as the ones for
+# data that was not in use, so that its line is no wider than the widest of the others.
+# $1 = backup folder
 _backup_describe() {
 	local dir="$1" version used contents="settings only"
 	version="$(_manifest_get "$dir" VERSION)"
@@ -7623,6 +7835,7 @@ _backup_describe() {
 	printf '%s  %s  Seerr %s  %s' "$(_backup_time "$dir")" "$(_manifest_get "$dir" ACTION)" \
 		"${version:-unknown}" "$contents"
 	[[ "$(_manifest_get "$dir" HAS_UNUSED_DATA)" != "1" ]] || printf '  + data that was not in use'
+	[[ "$(_manifest_get "$dir" SETUP_SET_ASIDE)" != "1" ]] || printf '  + setup that was set aside'
 	printf '\n'
 }
 
@@ -8136,6 +8349,1361 @@ _action_uninstall() {
 	fi
 }
 
+# --- The media server and Seerr's first sign-in --------------------------------
+
+# The media servers the host has installed for this user, in the order plex, jellyfin, emby. Set by
+# _media_detect.
+MEDIA_APPS=()
+# What _media_detect found of each: "" without a lock file, "ready" with one and confirmed by the
+# host, "stopped" with one and not confirmed.
+MEDIA_PLEX=""
+MEDIA_JELLYFIN=""
+MEDIA_EMBY=""
+# The server Seerr is to be signed in with: plex, jellyfin, emby or none
+MEDIA_CHOICE="none"
+# 1 once the user kept a choice. Until then _media_detect works the choice out again each time.
+MEDIA_CHOICE_BY_USER=0
+# 1 when Seerr uses data in the app folder that a change would carry over. Set by
+# _media_existing_detect.
+MEDIA_HAS_EXISTING=0
+# 1 when the settings in the app folder say that Seerr was set up there
+MEDIA_EXISTING_SET_UP=0
+# 1 to carry that data over, which is the default, and 0 to set it aside and start empty
+MEDIA_USE_EXISTING=1
+# The name and the password for the sign-in to Jellyfin or Emby. Both are kept in memory only.
+MEDIA_USER=""
+MEDIA_PASSWORD=""
+# Whether Seerr is set up: 1, 0 or unknown. Set by _media_seerr_state.
+MEDIA_SEERR_SET_UP="unknown"
+# The media server Seerr names as its own: plex, jellyfin, emby, or "" when it names none
+MEDIA_SEERR_SERVER=""
+# The menu's row "Media Server", set by _media_menu_label: the name it shows ("" for none), what will
+# happen, and whether that is good (1) or leaves the apps waiting (0)
+MEDIA_LABEL_NAME=""
+MEDIA_LABEL_TEXT=""
+MEDIA_LABEL_OK=0
+# 1 once the menu has asked the host for its media servers. It asks once in a run: the screen for
+# the media server asks again each time it opens.
+MEDIA_DETECTED=0
+# The cookie jar of the sign-in: a file while _media_bootstrap runs, and "" at every other time
+MEDIA_JAR=""
+# 1 while Seerr holds a session that _media_bootstrap opened and has not ended yet
+MEDIA_SESSION=0
+# How many libraries the last sign-in enabled in Seerr
+MEDIA_LIBRARIES=0
+# 1 when the last _media_bootstrap set Seerr up itself. It stays 0 for a Seerr that was set up before.
+MEDIA_BOOTSTRAPPED=0
+# Print the port the host gave a media server: the first number in its lock file, and nothing when
+# there is no file or no number in it. The host can change the port during a day, so it is read each
+# time it is used.  $1 = plex | jellyfin | emby
+_media_lock_port() {
+	[[ ! -f "$INSTALL_DIR/.$1.lock" ]] \
+		|| grep -m1 -oE '[0-9]+' "$INSTALL_DIR/.$1.lock" 2> /dev/null | head -n 1 || true
+}
+
+# True when the host confirms a media server: it is enabled, or it is running. Box is asked first.
+# It exits 3 for a stopped service and prints other noise, so only its Loaded and Active lines count.
+# Where it prints neither (sudo wants a password, or box does not know the name) systemctl answers the
+# same two questions. A lock file alone does not say this: it can outlive its app.
+# $1 = plex | jellyfin | emby
+_media_confirmed() {
+	local app="$1" unit status line answered=0 confirmed=0
+	status="$(sudo -n box status "$app" 2> /dev/null)"
+	while IFS= read -r line; do
+		if [[ $line =~ ^[[:space:]]*Loaded:.*\;[[:space:]]*(enabled|disabled)\; ]]; then
+			answered=1
+			[[ ${BASH_REMATCH[1]} != "enabled" ]] || confirmed=1
+		elif [[ $line =~ ^[[:space:]]*Active:[[:space:]]*([a-z]+) ]]; then
+			answered=1
+			[[ ${BASH_REMATCH[1]} != "active" && ${BASH_REMATCH[1]} != "activating" ]] || confirmed=1
+		fi
+	done <<< "$status"
+	if [[ $answered -eq 0 ]]; then
+		unit="$app@$(whoami)"
+		[[ "$(systemctl is-enabled "$unit" 2> /dev/null)" != "enabled" ]] || confirmed=1
+		case "$(systemctl is-active "$unit" 2> /dev/null)" in
+			active | activating) confirmed=1 ;;
+		esac
+	fi
+	[[ $confirmed -eq 1 ]]
+}
+
+# Say whether a media server runs now: status 0 when the host says that it does, 1 when the host says
+# that it does not, and 2 when the host says neither. A server that is enabled and stopped is
+# confirmed all the same (_media_confirmed), and the port in its lock file is its own only while it
+# runs: another account of the host can listen there meanwhile. systemctl is asked first, as it
+# answers without sudo: "active" is a yes, and every other state it names is a no. One that is still
+# starting ("activating") does not listen yet, so it is a no as well. systemctl says "inactive" of a
+# unit it does not know too, as on a host whose media servers are not <app>@<user> units: so
+# "inactive" is a no only where systemd has loaded the unit, which its load state tells. Where
+# systemd does not know the unit ("not-found", or no word on its load state) and where systemctl
+# names no state at all, the Active line of box counts in the same way.
+# Prints nothing.  $1 = plex | jellyfin | emby
+_media_running() {
+	local app="$1" unit status line load=""
+	unit="$app@$(whoami)"
+	case "$(systemctl is-active "$unit" 2> /dev/null)" in
+		active) return 0 ;;
+		inactive)
+			load="$(systemctl show --property=LoadState --value "$unit" 2> /dev/null)" || load=""
+			[[ -z $load || $load == "not-found" ]] || return 1
+			;;
+		failed | activating | deactivating | reloading | refreshing | maintenance) return 1 ;;
+	esac
+	status="$(sudo -n box status "$app" 2> /dev/null)"
+	while IFS= read -r line; do
+		if [[ $line =~ ^[[:space:]]*Active:[[:space:]]*([a-z]+) ]]; then
+			[[ ${BASH_REMATCH[1]} != "active" ]] || return 0
+			return 1
+		fi
+	done <<< "$status"
+	return 2
+}
+
+# Print what _media_detect found of a media server: ready, stopped or nothing
+# $1 = plex | jellyfin | emby
+_media_state() {
+	case "$1" in
+		plex) printf '%s\n' "$MEDIA_PLEX" ;;
+		jellyfin) printf '%s\n' "$MEDIA_JELLYFIN" ;;
+		emby) printf '%s\n' "$MEDIA_EMBY" ;;
+	esac
+}
+
+# Find the media servers and set MEDIA_APPS, MEDIA_PLEX, MEDIA_JELLYFIN, MEDIA_EMBY and the choice.
+# A server needs two signs: its lock file, and the host's word that it is enabled or running. Without
+# the lock file it is left out whatever the host says, as the host's unit files are there for every
+# user. The choice is the first ready one of plex, jellyfin, emby, and none without one. A choice the
+# user kept stays while its server is ready, and "none" stays whatever is found.
+_media_detect() {
+	local app state
+	MEDIA_APPS=()
+	for app in plex jellyfin emby; do
+		state=""
+		if [[ -e "$INSTALL_DIR/.$app.lock" ]]; then
+			MEDIA_APPS+=("$app")
+			state="stopped"
+			! _media_confirmed "$app" || state="ready"
+		fi
+		case "$app" in
+			plex) MEDIA_PLEX="$state" ;;
+			jellyfin) MEDIA_JELLYFIN="$state" ;;
+			emby) MEDIA_EMBY="$state" ;;
+		esac
+	done
+
+	if [[ $MEDIA_CHOICE_BY_USER == "1" ]] \
+		&& [[ $MEDIA_CHOICE == "none" || "$(_media_state "$MEDIA_CHOICE")" == "ready" ]]; then
+		return 0
+	fi
+	MEDIA_CHOICE="none" MEDIA_CHOICE_BY_USER=0
+	for app in plex jellyfin emby; do
+		if [[ "$(_media_state "$app")" == "ready" ]]; then
+			MEDIA_CHOICE="$app"
+			break
+		fi
+	done
+	return 0
+}
+
+# Print the token of the Plex account this user's Plex is signed in to, from Plex's own settings.
+# Status 1, printing nothing, when the file is missing or cannot be read, or holds no token. The
+# token is a secret: nothing but this prints it, and no error is printed either.
+_media_plex_token() {
+	local file="$HOME/.plex/config/Preferences.xml" token=""
+	[[ -f $file && -r $file ]] || return 1
+	token="$(grep -m1 -oP '(^|[[:space:]])PlexOnlineToken="\K[^"]+' "$file" 2> /dev/null | head -n 1)"
+	[[ -n $token ]] || return 1
+	printf '%s\n' "$token"
+}
+
+# True when Plex's settings hold a token. Prints nothing.
+_media_plex_has_token() {
+	_media_plex_token > /dev/null 2>&1
+}
+
+# Print the address Seerr is given for a media server: this user's subnet address when
+# _resolve_subnet_ip found one, else 127.0.0.1
+_media_host() {
+	_normalize_bind_host ""
+}
+
+# Print the status and the address a redirect names, as "<status> <address>", for one request that
+# follows no redirect. "000 " without an answer.  $1 = the address to ask
+_media_probe() {
+	curl -s -o /dev/null --noproxy '*' --max-time 5 -w '%{http_code} %{redirect_url}' "$1" 2> /dev/null
+}
+
+# Print the base path a media server is served under, and an empty line for none. Jellyfin and Emby
+# answer /System/Info/Public without a sign-in. A server with a base path redirects that request to
+# the same path under it, which names the base path. One that does neither is asked under
+# /<user>/<app>, where the host puts it. Status 1, printing nothing, when no answer can be used.
+# $1 = jellyfin | emby  $2 = its port
+_media_base_path() {
+	local app="$1" port="$2" probe="/System/Info/Public" root answer status target guess
+	[[ $port =~ ^[0-9]+$ ]] || return 1
+	root="http://$(_media_host):$port"
+	answer="$(_media_probe "$root$probe")"
+	status="${answer%% *}"
+	target="${answer#* }"
+	if [[ $status == "200" ]]; then
+		printf '\n'
+		return 0
+	fi
+	if [[ $status == 3?? && $target == *"$probe" ]]; then
+		# Only the path counts: the address may name the host as the web server in front knows it
+		target="${target%"$probe"}"
+		if [[ $target == *://* ]]; then
+			target="${target#*://}"
+			if [[ $target == */* ]]; then
+				target="/${target#*/}"
+			else
+				target=""
+			fi
+		fi
+		_normalize_url_base "$target"
+		return 0
+	fi
+	guess="/$(whoami)/$app"
+	answer="$(_media_probe "$root$guess$probe")"
+	[[ ${answer%% *} == "200" ]] || return 1
+	printf '%s\n' "$guess"
+}
+
+# Print the name to offer for the sign-in to Jellyfin or Emby. A Jellyfin that the host set up has
+# one user, whose name its database holds: that name when sqlite3 is there and the database names
+# exactly one user. In every other case the account's own name, which is what the host uses.
+# $1 = jellyfin | emby
+_media_default_user() {
+	local db="$HOME/.jellyfin/config/data/jellyfin.db" users=""
+	if [[ $1 == "jellyfin" && -f $db ]] && command -v sqlite3 > /dev/null 2>&1; then
+		users="$(sqlite3 -readonly "$db" 'select Username from Users' 2> /dev/null)"
+		users="$(printf '%s\n' "$users" | tr -d '\r' | grep -v '^[[:space:]]*$')"
+		if [[ -n $users && $users != *$'\n'* ]]; then
+			printf '%s\n' "$users"
+			return 0
+		fi
+	fi
+	whoami
+}
+
+# Set MEDIA_HAS_EXISTING and MEDIA_EXISTING_SET_UP. Data in the app folder counts as an existing setup
+# only where a change would carry it over: Seerr uses it, and all of it can be read. Data that lies
+# there unused is set aside whatever is chosen. The choice to set it aside goes back to its default
+# once there is nothing left to choose about. Needs _detect.
+_media_existing_detect() {
+	local file="$LEGACY_CONFIG_DIR/settings.json"
+	MEDIA_HAS_EXISTING=0 MEDIA_EXISTING_SET_UP=0
+	if [[ $DET_LEGACY_HAS_DATA == "1" && $DET_DATA_KIND == "legacy" && -z $DET_UNREADABLE ]]; then
+		MEDIA_HAS_EXISTING=1
+	else
+		MEDIA_USE_EXISTING=1
+	fi
+	if _settings_valid "$file" && jq -e '.public.initialized == true' "$file" > /dev/null 2>&1; then
+		MEDIA_EXISTING_SET_UP=1
+	fi
+	return 0
+}
+
+# Print the media server that one of Seerr's numbers stands for, and nothing for "not configured" (4)
+# or anything else.  $1 = the number
+_media_server_of_type() {
+	case "$1" in
+		1) printf 'plex\n' ;;
+		2) printf 'jellyfin\n' ;;
+		3) printf 'emby\n' ;;
+	esac
+}
+
+# Set MEDIA_SEERR_SET_UP and MEDIA_SEERR_SERVER. Seerr itself is asked first, and only its yes or no
+# counts: an error reply says nothing about the setup. Only this user's Seerr is asked. While Seerr
+# is down another account of the host can listen on its port, and a "set up" from there would have
+# the API keys of the apps written for a Seerr that anybody can still become the administrator of.
+# So the listener is looked at before each request (_media_seerr_listens: one systemctl and one ss),
+# and no request is made to any other program. Without an answer of Seerr's own, as while it is
+# stopped, the settings of the data folder in use decide. A Seerr without settings is not set up.
+# Broken settings, and a data folder this script does not manage, leave it unknown. Always succeeds
+# and prints nothing. Needs _detect.  $1 = how many times to ask Seerr, two seconds apart (default
+# 1): a Seerr that is starting is waited for, and one whose service does not run is not
+_media_seerr_state() {
+	local tries="${1:-1}" attempt url file
+	MEDIA_SEERR_SET_UP="unknown" MEDIA_SEERR_SERVER=""
+	[[ $tries =~ ^[1-9][0-9]*$ ]] || tries=1
+	if [[ $DET_PORT =~ ^[0-9]+$ ]]; then
+		url="$(_seerr_url)/api/v1/settings/public"
+		for ((attempt = 1; attempt <= tries; attempt++)); do
+			[[ $attempt -eq 1 ]] || sleep 2
+			if ! _media_seerr_listens; then
+				# Waiting helps only while Seerr is starting. A service that neither runs nor is
+				# being started has no Seerr that could listen two seconds later.
+				[[ $attempt -ge $tries ]] || _txn_unit_running seerr || break
+				continue
+			fi
+			_chk_fetch --noproxy '*' --max-time 3 "$url"
+			[[ $HTTP_CODE == "200" ]] || continue
+			if jq -e '.initialized == true' <<< "$HTTP_BODY" > /dev/null 2>&1; then
+				MEDIA_SEERR_SET_UP=1
+			elif jq -e '.initialized == false' <<< "$HTTP_BODY" > /dev/null 2>&1; then
+				MEDIA_SEERR_SET_UP=0
+			else
+				continue
+			fi
+			MEDIA_SEERR_SERVER="$(_media_server_of_type "$(jq -r '.mediaServerType // empty' <<< "$HTTP_BODY" 2> /dev/null)")"
+			return 0
+		done
+	fi
+
+	case "$DET_DATA_KIND" in
+		none)
+			MEDIA_SEERR_SET_UP=0
+			return 0
+			;;
+		home | legacy) ;;
+		*) return 0 ;;
+	esac
+	file="$DET_DATA_DIR/settings.json"
+	if [[ ! -e $file ]]; then
+		MEDIA_SEERR_SET_UP=0
+	elif _settings_valid "$file"; then
+		MEDIA_SEERR_SET_UP=0
+		! jq -e '.public.initialized == true' "$file" > /dev/null 2>&1 || MEDIA_SEERR_SET_UP=1
+		MEDIA_SEERR_SERVER="$(_media_server_of_type "$(jq -r '.main.mediaServerType // empty' "$file" 2> /dev/null)")"
+	fi
+	return 0
+}
+
+# True when Seerr can be signed in with what is chosen: the server is ready, and Plex's token can be
+# read, or there is a name and a password for Jellyfin or Emby. Prints nothing.
+_media_signin_ready() {
+	case "$MEDIA_CHOICE" in
+		plex) [[ $MEDIA_PLEX == "ready" ]] && _media_plex_has_token ;;
+		jellyfin | emby)
+			[[ "$(_media_state "$MEDIA_CHOICE")" == "ready" && -n $MEDIA_USER && -n $MEDIA_PASSWORD ]]
+			;;
+		*) return 1 ;;
+	esac
+}
+
+# True when the Seerr in use will be set aside for an empty one, so that what it reports does not
+# count for what comes after the change
+_media_replaces_existing() {
+	[[ $MEDIA_HAS_EXISTING == "1" && $MEDIA_USE_EXISTING == "0" ]]
+}
+
+# End an action that does not build when the existing setup is to be set aside. Such an action is
+# about the Seerr in use, and only a build puts an empty Seerr in its place. Called before anything
+# is asked or touched. Needs _detect.
+_media_refuse_replacing() {
+	_media_existing_detect
+	! _media_replaces_existing \
+		|| _fail "\"Use the existing setup\" is not ticked under \"Media Server\", so the setup in $LEGACY_CONFIG_DIR is to be set aside. \"Reinstall / Update\" does that, as it builds Seerr anew: run it, or tick the choice again. Nothing was changed."
+}
+
+# True when the apps may be linked: Seerr holds their keys only once it has an administrator. So
+# either a sign-in is ready, which makes one, or Seerr is set up and stays in use. A Seerr whose state
+# is unknown never allows it.
+_media_links_allowed() {
+	_media_signin_ready || { [[ $MEDIA_SEERR_SET_UP == "1" ]] && ! _media_replaces_existing; }
+}
+
+# Print a media server's name as it is written for the user, and nothing for anything else
+# $1 = plex | jellyfin | emby
+_media_name() {
+	case "$1" in
+		plex) printf 'Plex\n' ;;
+		jellyfin) printf 'Jellyfin\n' ;;
+		emby) printf 'Emby\n' ;;
+	esac
+}
+
+# Set MEDIA_LABEL_NAME, MEDIA_LABEL_TEXT and MEDIA_LABEL_OK: what the menu's row "Media Server" says.
+# An existing setup that is used comes first, then a Seerr that is set up, then the server chosen.
+# Where the apps wait, the text says why, as that is where a missing "Auto-Configure Apps" is looked
+# for. The name, two spaces and the text are never more than 48 columns.
+_media_menu_label() {
+	local app name="" text="" ok=0
+	if [[ $MEDIA_HAS_EXISTING == "1" && $MEDIA_USE_EXISTING == "1" ]]; then
+		name="Existing setup"
+		if [[ $MEDIA_EXISTING_SET_UP == "1" ]]; then
+			text="kept: Seerr is set up there" ok=1
+		elif _media_signin_ready; then
+			text="not finished: $(_media_name "$MEDIA_CHOICE") signs in" ok=1
+		else
+			text="not finished: apps wait for you"
+		fi
+	elif [[ $MEDIA_SEERR_SET_UP == "1" ]] && ! _media_replaces_existing; then
+		name="$(_media_name "$MEDIA_SEERR_SERVER")"
+		text="Seerr is set up" ok=1
+	else
+		name="$(_media_name "$MEDIA_CHOICE")"
+		case "$MEDIA_CHOICE" in
+			plex)
+				text="no token found: apps wait for your setup"
+				! _media_signin_ready || text="signs in by itself" ok=1
+				;;
+			jellyfin | emby)
+				text="no password: apps wait for your setup"
+				! _media_signin_ready || text="signs in with your password" ok=1
+				;;
+			*)
+				text="none found: apps wait for your setup"
+				((${#MEDIA_APPS[@]} == 0)) || text="none running: apps wait for your setup"
+				for app in "${MEDIA_APPS[@]}"; do
+					[[ "$(_media_state "$app")" != "ready" ]] || text="none chosen: apps wait for your setup"
+				done
+				;;
+		esac
+	fi
+	MEDIA_LABEL_NAME="$name" MEDIA_LABEL_TEXT="$text" MEDIA_LABEL_OK="$ok"
+	return 0
+}
+
+# A field of text on a screen that reads its keys with _read_key: the name and the password of
+# Jellyfin and Emby are typed into one. The text is bytes and nothing more. It is counted and cut as
+# UTF-8 whatever the locale is, as the C locale hands over a character of several bytes one byte at a
+# time: a byte from \x80 to \xbf carries on the character before it and is no character of its own.
+
+# The most bytes a field takes
+readonly FIELD_MAX=1024
+
+# Apply KEY to the text of a field. Backspace takes the last character away and Ctrl-U all of them;
+# a character that was typed is added at the end; every other key is left to the screen. Status 0
+# when the text changed, 1 when it did not.
+# $1 = the name of the variable that holds the text
+_field_edit() {
+	local -n field_text="$1"
+	local LC_ALL=C field_key="$KEY" field_rest=""
+	case "$field_key" in
+		"") return 1 ;;
+		$'\x7f' | $'\b')
+			[[ -n $field_text ]] || return 1
+			while [[ ${#field_text} -gt 1 && ${field_text: -1} == [$'\x80'-$'\xbf'] ]]; do
+				field_text="${field_text%?}"
+			done
+			field_text="${field_text%?}"
+			return 0
+			;;
+		$'\x15')
+			[[ -n $field_text ]] || return 1
+			field_text=""
+			return 0
+			;;
+		[$'\x01'-$'\x1f']) return 1 ;;
+		?) ;;
+		*)
+			# Several bytes: the name of a key, unless they are one character of UTF-8
+			field_rest="${field_key:1}"
+			[[ ${field_key:0:1} == [$'\xc0'-$'\xff'] && -z ${field_rest//[$'\x80'-$'\xbf']/} ]] || return 1
+			;;
+	esac
+	((${#field_text} + ${#field_key} <= FIELD_MAX)) || return 1
+	field_text+="$field_key"
+	return 0
+}
+
+# Print how many characters a text has
+# $1 = the text
+_field_length() {
+	local LC_ALL=C text="$1"
+	text="${text//[$'\x80'-$'\xbf']/}"
+	printf '%d\n' "${#text}"
+}
+
+# Print what a field shows of its text, without a newline: the text, or one dot for each character
+# of a text that must not be read. A text longer than the room shows its end, where the typing is.
+# Each character counts as one column.
+# $1 = the text, $2 = the columns there are, $3 = 1 to hide the text
+_field_shown() {
+	local LC_ALL=C text="$1" room="$2" hidden="${3:-0}" length=0 at=0 seen=0 dots=""
+	[[ $room =~ ^[0-9]+$ ]] && ((room > 0)) || return 0
+	length="$(_field_length "$text")"
+	if [[ $hidden == "1" ]]; then
+		((length <= room)) || length="$room"
+		printf -v dots '%*s' "$length" ""
+		printf '%s' "${dots// /$G_DOT}"
+		return 0
+	fi
+	if ((length > room)); then
+		# Back from the end to the first byte of the character that is the room's first
+		at=${#text}
+		while ((at > 0 && seen < room)); do
+			at=$((at - 1))
+			[[ ${text:at:1} == [$'\x80'-$'\xbf'] ]] || seen=$((seen + 1))
+		done
+		text="${text:at}"
+	fi
+	printf '%s' "$text"
+}
+
+# The mark of the place the typing goes to in a field: one column in reverse, which leaves the
+# colours around it as they are
+readonly FIELD_CURSOR=$'\033[7m \033[27m'
+
+# The terminal's modes as a screen with a field found them: "" while they are not changed
+FIELD_TTY=""
+
+# A key is read with the terminal's echo off, but between two keys bash puts the terminal back: it
+# echoes again and hands over whole lines only. What is typed or pasted while the screen is drawn
+# would be shown as it is, a password too; the terminal itself would act on Backspace, Ctrl-U and
+# Ctrl-R; and text that waits could not be told from none. So a screen with a field keeps the echo
+# off and takes every key as it comes for as long as it is shown. Only at a terminal. A run that is
+# interrupted there puts the modes back as it ends (_tty_restore).
+_field_tty_enter() {
+	FIELD_TTY=""
+	_keys_from_terminal || return 0
+	FIELD_TTY="$(stty -g 2> /dev/null)" || FIELD_TTY=""
+	[[ -n $FIELD_TTY ]] || return 0
+	stty -echo -icanon min 1 time 0 2> /dev/null || true
+}
+
+# Put the terminal's modes back as _field_tty_enter found them
+_field_tty_leave() {
+	[[ -n $FIELD_TTY ]] || return 0
+	stty "$FIELD_TTY" 2> /dev/null || true
+	FIELD_TTY=""
+}
+
+# One row of the screen for the media server that something is chosen on: a mark, a name and what
+# there is to say of it. The highlighted row is drawn as the menu draws its highlighted action.
+# $1 = 1 for the highlighted row  $2 = the colour of the mark  $3 = the mark, three columns wide
+# $4 = the colour of the name  $5 = the name  $6 = the colour of what is said of it  $7 = that
+_media_option_row() {
+	if [[ $1 -eq 1 ]]; then
+		printf '  %b %b%s%b %b%s %b%-24s%b%-44s %b\033[K\n' \
+			"$C_ROW_BG" "$C_CYAN" "$G_PTR" "$C_ROW_BG" "$2" "$3" "$4" "$5" "$6" "$7" "$C_RESET"
+	else
+		printf '     %b%s%b %b%-24s%b%b%s%b\033[K\n' \
+			"$2" "$3" "$C_RESET" "$4" "$5" "$C_RESET" "$6" "$7" "$C_RESET"
+	fi
+	GAP_OPEN=0
+}
+
+# One field of that screen: its label and what it shows of its text. The highlighted field has the
+# mark of the typing behind its text, and is filled out to the columns it has.
+# $1 = 1 for the highlighted field  $2 = the label  $3 = the text  $4 = 1 to hide the text
+# $5 = the columns the field has
+_media_field_row() {
+	local shown="" fill=0 pad=""
+	shown="$(_field_shown "$3" "$5" "$4")"
+	if [[ $1 -eq 1 ]]; then
+		fill=$(($5 - $(_field_length "$shown")))
+		((fill >= 0)) || fill=0
+		printf -v pad '%*s' "$fill" ""
+		printf '  %b %b%s%b %b%-11s%s%s%s %b\033[K\n' \
+			"$C_ROW_BG" "$C_CYAN" "$G_PTR" "$C_ROW_BG" "$C_TEXT" "$2" "$shown" "$FIELD_CURSOR" "$pad" "$C_RESET"
+	else
+		printf '     %b%-11s%b%b%s%b\033[K\n' "$C_MUTED" "$2" "$C_RESET" "$C_TEXT" "$shown" "$C_RESET"
+	fi
+	GAP_OPEN=0
+}
+
+# The boxes of that screen: what will happen with what is chosen, and what is missing for it.
+# $1 = 1 when nothing on the screen is used, as Seerr is set up and stays in use  $2 = the server
+# that is chosen, or none  $3 = 1 when there is a name and a password
+_media_option_boxes() {
+	local settled="$1" choice="$2" complete="$3" app could=0
+	if [[ $settled -eq 1 ]]; then
+		_admonition info -- \
+			"Seerr is set up already, so no sign-in is made and nothing chosen here is used."
+		return 0
+	fi
+	if ((${#MEDIA_APPS[@]} == 0)); then
+		_admonition danger -- \
+			"No media server was found on this account (Plex, Jellyfin or Emby), so this script cannot set Seerr up. Install still works: set Seerr up in your browser, and the apps are linked after that."
+		return 0
+	fi
+	case "$choice" in
+		plex)
+			if _media_plex_has_token; then
+				_admonition info -- \
+					"Plex will be used to sign in to Seerr, with the account your Plex server is claimed by. Nothing is asked."
+			else
+				_admonition danger -- \
+					"Plex's account token was not found in ~/.plex/config/Preferences.xml, so this script cannot sign in. The apps are linked only once you have completed Seerr's setup yourself."
+			fi
+			;;
+		jellyfin | emby)
+			_admonition notice -- \
+				"$(_media_name "$choice") will be used to sign in to Seerr. Type the name and password of one of its administrators: used once, kept in memory for this run only, never written anywhere."
+			[[ $complete -eq 1 ]] || _admonition danger -- \
+				"Seerr cannot be set up by this script without the password. The apps are linked only once you have completed Seerr's setup yourself."
+			;;
+		*)
+			for app in "${MEDIA_APPS[@]}"; do
+				[[ "$(_media_state "$app")" != "ready" ]] || could=1
+			done
+			if [[ $could -eq 1 ]]; then
+				_admonition danger -- \
+					"No media server is chosen, so this script does not sign in. Set Seerr up in your browser: the apps are linked only after that."
+			else
+				_admonition danger -- \
+					"No media server is running, so this script cannot sign in. Start one in the panel and open this screen again, or set Seerr up yourself."
+			fi
+			;;
+	esac
+}
+
+# Ask which media server Seerr is signed in with, and for the name and the password that Jellyfin
+# and Emby need. Each time it opens the host is asked again what there is (_media_detect). The rows,
+# from the top: the existing setup, where there is one, with its tick; each server the host has for
+# this user, of which one or none is chosen; and the name and the password, while Jellyfin or Emby
+# is chosen. A server that does not run cannot be chosen. While Seerr is set up and stays in use
+# nothing here is used: no server can be chosen and nothing is asked, until the tick of an existing
+# setup is taken away.
+# Up, Down and Tab move the highlight; Space ticks, chooses, or switches the chosen server off; in
+# a field every character is typed, Backspace takes one away and Ctrl-U all; Ctrl-R shows or hides
+# the password. No letter is a command, as letters are typed.
+# The screen works on copies. Enter sets MEDIA_CHOICE, MEDIA_USE_EXISTING, MEDIA_USER and
+# MEDIA_PASSWORD, and MEDIA_CHOICE_BY_USER where a server could be chosen: where none could, "none"
+# is not what the user chose. Status 1, with all of them left as they were, when the user cancels or
+# the input ends (a dropped session). It prints to its standard output alone: nothing of it, and
+# nothing that is typed, goes to the log or into the record of an action.
+# Needs MEDIA_HAS_EXISTING, MEDIA_EXISTING_SET_UP and MEDIA_SEERR_SET_UP.
+_media_options() {
+	local choice="none" use_existing=1 user="" password=""
+	local shown=0 entered=0 placed=0 settled=0 with_fields=0 complete=0 changed=0 typed=0
+	local offered="" focus="" app="" mark="" detail="" on=0 room=0 at=0 count=0 i=0
+	local -a stops=()
+
+	_media_detect
+	choice="$MEDIA_CHOICE" use_existing=1
+	[[ $MEDIA_USE_EXISTING != "0" ]] || use_existing=0
+	user="$MEDIA_USER" password="$MEDIA_PASSWORD"
+
+	_screen_enter
+	_field_tty_enter
+	_discard_typed
+	while true; do
+		# What the screen is in, by what is chosen now
+		settled=0
+		if [[ $MEDIA_SEERR_SET_UP == "1" ]] && [[ $MEDIA_HAS_EXISTING != "1" || $use_existing -eq 1 ]]; then
+			settled=1
+		fi
+		with_fields=0
+		[[ $settled -eq 1 ]] || [[ $choice != "jellyfin" && $choice != "emby" ]] || with_fields=1
+		if [[ $with_fields -eq 1 ]]; then
+			# The server has just become the chosen one: an empty name is filled in
+			if [[ $offered != "$choice" ]]; then
+				offered="$choice"
+				[[ -n $user ]] || user="$(_media_default_user "$choice")"
+			fi
+		else
+			# A password that was shown is hidden again when its field comes back
+			offered="" shown=0
+		fi
+		complete=0
+		[[ -z $user || -z $password ]] || complete=1
+
+		# The stops of the highlight, from the top
+		stops=()
+		[[ $MEDIA_HAS_EXISTING != "1" ]] || stops+=("existing")
+		if [[ $settled -eq 0 ]]; then
+			for app in ${MEDIA_APPS[@]+"${MEDIA_APPS[@]}"}; do
+				[[ "$(_media_state "$app")" != "ready" ]] || stops+=("$app")
+			done
+		fi
+		[[ $with_fields -eq 0 ]] || stops+=("user" "password")
+		count=${#stops[@]}
+		# As the screen opens the highlight is where the next key is most likely meant for: the
+		# password that is missing, else the server that is chosen. One that is on no stop goes to
+		# the first.
+		if [[ $placed -eq 0 ]]; then
+			placed=1
+			focus="$choice"
+			[[ $with_fields -eq 0 || -n $password ]] || focus="password"
+		fi
+		at=-1
+		for ((i = 0; i < count; i++)); do
+			[[ ${stops[$i]} != "$focus" ]] || at=$i
+		done
+		if ((at < 0)); then
+			at=0 focus="${stops[0]:-}"
+		fi
+
+		# Drawn over the last drawing, whatever rows that had: each row is erased behind what it
+		# shows, and what is left under the key bar is erased after it
+		printf '\033[H'
+		GAP_OPEN=0
+		_gap
+		printf '  %b%s%b\033[K\n' "$C_TEXT" \
+			"Seerr's first sign-in becomes its administrator. This script makes it, once." "$C_RESET"
+		GAP_OPEN=0
+		_gap
+		if [[ $MEDIA_HAS_EXISTING == "1" || ${#MEDIA_APPS[@]} -gt 0 ]]; then
+			printf '  %bSIGN IN WITH%b\033[K\n' "$C_MUTED" "$C_RESET"
+			GAP_OPEN=0
+		fi
+		if [[ $MEDIA_HAS_EXISTING == "1" ]]; then
+			detail="its setup was never finished"
+			[[ $MEDIA_EXISTING_SET_UP != "1" ]] || detail="Seerr is set up there"
+			# shellcheck disable=SC2088 # text for the user, not a path to expand
+			detail="~/seerr/config: $detail"
+			on=0
+			[[ $focus != "existing" ]] || on=1
+			if [[ $use_existing -eq 1 ]]; then
+				_media_option_row "$on" "$C_GREEN" "[x]" "$C_BOLD$C_TEXT" "Use the existing setup" "$C_CYAN" "$detail"
+			else
+				_media_option_row "$on" "$C_MUTED" "[ ]" "$C_TEXT" "Use the existing setup" "$C_MUTED" "$detail"
+			fi
+		fi
+		for app in ${MEDIA_APPS[@]+"${MEDIA_APPS[@]}"}; do
+			mark=" $G_RING "
+			[[ $choice != "$app" ]] || mark=" $G_DOT "
+			if [[ "$(_media_state "$app")" != "ready" ]]; then
+				_media_option_row 0 "$C_MUTED" "$mark" "$C_MUTED" "$(_media_name "$app")" \
+					"$C_MUTED" "installed, not running: start it in the panel"
+				continue
+			fi
+			# The host can change the port during a day: read for each drawing
+			detail="$(_media_lock_port "$app")"
+			detail="port ${detail:-not known}"
+			on=0
+			[[ $focus != "$app" ]] || on=1
+			if [[ $settled -eq 1 ]]; then
+				_media_option_row 0 "$C_MUTED" "$mark" "$C_MUTED" "$(_media_name "$app")" "$C_MUTED" "$detail"
+			elif [[ $choice == "$app" ]]; then
+				_media_option_row "$on" "$C_GREEN" "$mark" "$C_BOLD$C_TEXT" "$(_media_name "$app")" "$C_CYAN" "$detail"
+			else
+				_media_option_row "$on" "$C_MUTED" "$mark" "$C_TEXT" "$(_media_name "$app")" "$C_MUTED" "$detail"
+			fi
+		done
+		if [[ $with_fields -eq 1 ]]; then
+			# What is left of the terminal's columns behind the label, short of the last one, and
+			# no more than a name or a password is likely to take
+			room=$(($(_term_size cols) - 19))
+			((room <= 40)) || room=40
+			((room >= 1)) || room=1
+			_gap
+			on=0
+			[[ $focus != "user" ]] || on=1
+			_media_field_row "$on" "User name" "$user" 0 "$room"
+			on=0
+			[[ $focus != "password" ]] || on=1
+			_media_field_row "$on" "Password" "$password" "$((1 - shown))" "$room"
+		fi
+		_media_option_boxes "$settled" "$choice" "$complete"
+
+		# The key bar: the last row, left without a newline. It names the keys that do something.
+		printf '  '
+		((count < 2)) || printf '%b %s %b %bMove%b  ' "$C_KEY" "$G_UD" "$C_RESET" "$C_MUTED" "$C_RESET"
+		((count == 0)) || printf '%b Space %b %bChoose%b  ' "$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET"
+		if [[ $with_fields -eq 1 ]]; then
+			detail="Show"
+			[[ $shown -eq 0 ]] || detail="Hide"
+			printf '%b ^R %b %b%s%b  %b ^U %b %bClear%b  ' "$C_KEY" "$C_RESET" "$C_MUTED" "$detail" "$C_RESET" \
+				"$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET"
+		fi
+		printf '%b Enter %b %bKeep%b  %b Esc %b %bCancel%b\033[K\033[J' \
+			"$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET" "$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET"
+
+		# Keys are read until one changes what is drawn: a key that does nothing here, and the arrow
+		# keys a mouse wheel sends once the highlight is at an end, draw nothing. After a key that
+		# changed a field, keys that wait already are taken before anything is drawn: pasted text
+		# comes as many keys at once, and is drawn once.
+		changed=0 typed=0
+		while [[ $changed -eq 0 ]] || { [[ $typed -eq 1 ]] && read -r -t 0; }; do
+			# Input closed (dropped session, no terminal): cancelled, as by Esc
+			_read_key || break 2
+			typed=0
+			case "$KEY" in
+				enter)
+					entered=1
+					break 2
+					;;
+				esc) break 2 ;;
+				up)
+					if ((at > 0)); then
+						at=$((at - 1)) changed=1
+						focus="${stops[$at]}"
+					fi
+					;;
+				down)
+					if ((at < count - 1)); then
+						at=$((at + 1)) changed=1
+						focus="${stops[$at]}"
+					fi
+					;;
+				$'\t')
+					# Round, from the last stop to the first
+					if ((count > 1)); then
+						at=$(((at + 1) % count)) changed=1
+						focus="${stops[$at]}"
+					fi
+					;;
+				$'\x12')
+					if [[ $with_fields -eq 1 ]]; then
+						shown=$((1 - shown)) changed=1
+					fi
+					;;
+				*)
+					case "$focus" in
+						"") ;;
+						user) ! _field_edit user || changed=1 typed=1 ;;
+						password) ! _field_edit password || changed=1 typed=1 ;;
+						*)
+							# On a row only Space does something: the tick of the existing setup
+							# is taken away or given back, and a server is chosen, or switched
+							# off when it is the chosen one
+							if [[ $KEY == " " ]]; then
+								changed=1
+								if [[ $focus == "existing" ]]; then
+									use_existing=$((1 - use_existing))
+								elif [[ $choice == "$focus" ]]; then
+									choice="none"
+								else
+									choice="$focus"
+								fi
+							fi
+							;;
+					esac
+					;;
+			esac
+		done
+	done
+
+	_field_tty_leave
+	_screen_leave
+	[[ $entered -eq 1 ]] || return 1
+	MEDIA_CHOICE="$choice" MEDIA_USE_EXISTING="$use_existing"
+	MEDIA_USER="$user" MEDIA_PASSWORD="$password"
+	# With a server among the stops there was a choice to make, and this is it
+	for app in ${stops[@]+"${stops[@]}"}; do
+		[[ $app != "plex" && $app != "jellyfin" && $app != "emby" ]] || MEDIA_CHOICE_BY_USER=1
+	done
+	return 0
+}
+
+# The first sign-in. A Seerr that is not set up makes whoever signs in first its administrator, so
+# the script signs in itself with the media server that was chosen, gives Seerr the server and its
+# libraries, and tells Seerr that its setup is complete. The Plex token, the password and the session
+# are secrets: each reaches jq in its environment and curl on standard input or in a file only the
+# user can read, and none is ever on a command line, in the log or on the screen.
+
+# Send one request to Seerr's API within the session of the sign-in. The body is read from standard
+# input and sent as it is, so that a body with a secret is on no command line. An empty input is an
+# empty body. A redirect is not followed: it would be sent the session. Sets HTTP_CODE (000 without
+# an answer), HTTP_BODY and HTTP_EXIT, as _chk_fetch does. A reply can hold a token or an API key, so
+# it is never printed and never written to the log. Once Seerr has signed the script in
+# (MEDIA_SESSION is 1) every request carries the session of Seerr's administrator. Seerr can end
+# after the sign-in, and another account can then listen on its port: so the listener is looked at
+# again before each of these requests, and one that would reach any other program is not sent. It
+# counts as not answered: HTTP_CODE 000. Needs MEDIA_JAR and _detect.
+# $1 = the method  $2 = the path below /api/v1  stdin = the body
+_media_api() {
+	local reply
+	if [[ $MEDIA_SESSION -eq 1 ]] && ! _media_seerr_listens; then
+		# 7 is what curl says where nothing took the connection
+		HTTP_EXIT=7 HTTP_CODE=000 HTTP_BODY=""
+		return 0
+	fi
+	reply="$(curl -s --noproxy '*' --max-time 60 --request "$1" \
+		--cookie "$MEDIA_JAR" --cookie-jar "$MEDIA_JAR" \
+		--header 'Content-Type: application/json' --data-binary @- \
+		-w '\n%{http_code}' "$(_seerr_url)/api/v1$2" 2> /dev/null)"
+	HTTP_EXIT=$?
+	HTTP_CODE="${reply##*$'\n'}"
+	HTTP_BODY="${reply%$'\n'*}"
+	# An answer that did not arrive whole is no answer
+	[[ $HTTP_EXIT -eq 0 && $HTTP_CODE =~ ^[0-9]{3}$ ]] || HTTP_CODE=000
+	[[ $HTTP_CODE != "000" ]] || HTTP_BODY=""
+}
+
+# Ask jq about Seerr's last reply, which reaches it through a pipe and is in no file on the way
+# $@ = jq's arguments
+_media_reply() {
+	printf '%s' "$HTTP_BODY" | jq "$@" 2> /dev/null
+}
+
+# Print what may be shown of a reply that was not the one hoped for: its HTTP code and, where it has
+# one, its "message" as one line of 200 characters at the most. Nothing else of a reply is shown.
+# The message is somebody else's text: every control character in it and every character that only
+# steers how text is laid out is made a space first, so that it cannot give the terminal a command
+# or turn the line around.
+_media_reply_said() {
+	local message=""
+	message="$(_media_reply -r 'if type == "object" and (.message | type) == "string"
+		then .message | gsub("[\\p{Cc}\\p{Cf}]+"; " ") | gsub("  +"; " ") | sub("^ "; "") | sub(" $"; "") | .[0:200]
+		else empty end')"
+	printf 'HTTP %s%s\n' "$HTTP_CODE" "${message:+: $message}"
+}
+
+# True when the program that listens on Seerr's port is this user's Seerr. While Seerr is down, as
+# during a build, another account of the host can listen on that port and would be sent whatever a
+# sign-in sends. ss names the process of a listener only to the account that owns it, and Seerr is
+# the main process of its service. So every listener on the port has to be named and has to be that
+# process. A listener without a name, any other process, a service without a process and a list
+# that cannot be read all fail this. A process of this same account could carry ",pid=<number>
+# in its own name and so be read as Seerr's: that is no way in, as this account owns Seerr and its
+# data anyway. Only the listeners that a request to Seerr can reach count (_media_seerr_listeners).
+# Prints nothing. Needs _detect.
+_media_seerr_listens() {
+	local out main="" rest listed listeners=0
+	local entry='\("[^"]*",pid=([0-9]+)(.*)$'
+	[[ $DET_PORT =~ ^[0-9]+$ ]] || return 1
+	main="$(systemctl --user show --property=MainPID --value seerr.service 2> /dev/null)"
+	[[ $main =~ ^[1-9][0-9]*$ ]] || return 1
+	out="$(_media_seerr_listeners)" || return 1
+	[[ -n $out ]] || return 1
+
+	while read -r _ rest; do
+		listed=0
+		while [[ $rest =~ $entry ]]; do
+			[[ ${BASH_REMATCH[1]} == "$main" ]] || return 1
+			rest="${BASH_REMATCH[2]}" listed=1
+		done
+		[[ $listed -eq 1 ]] || return 1
+		listeners=$((listeners + 1))
+	done <<< "$out"
+	[[ $listeners -gt 0 ]]
+}
+
+# Print one line for each listener that a request to Seerr can reach: "listener", and behind it what
+# ss names of its processes, which is nothing for a listener of another account. Those on the
+# address Seerr is asked at (_seerr_url) and those on every address count. The same port number at
+# another address is another door, which nothing here knocks at. ss writes an address as 10.0.0.5 or
+# [::1], with %<interface> behind one that is bound to an interface, and an IPv4 address that is
+# listened on through IPv6 as [::ffff:10.0.0.5]. Where Seerr is not asked at one IPv4 address
+# written the way ss writes it (a name, an IPv6 address, an address that stands for every address)
+# every listener on the port counts. Status 1, printing nothing, where the port is not known or the
+# list cannot be read. Needs _detect.
+_media_seerr_listeners() {
+	local out local_address address asked rest
+	local ipv4='^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$'
+	[[ $DET_PORT =~ ^[0-9]+$ ]] || return 1
+	out="$(ss -Hltnp 2> /dev/null)" || return 1
+	# Empty for "every listener counts"
+	asked="${DET_HOST:-127.0.0.1}"
+	[[ $asked =~ $ipv4 && $asked != "0.0.0.0" ]] || asked=""
+
+	while read -r _ _ _ local_address _ rest; do
+		[[ ${local_address##*:} == "$DET_PORT" ]] || continue
+		address="${local_address%:*}"
+		address="${address//[\[\]]/}"
+		address="${address%%\%*}"
+		address="${address#::ffff:}"
+		if [[ -n $asked ]]; then
+			case "$address" in
+				"$asked" | "*" | "0.0.0.0" | "::") ;;
+				*) continue ;;
+			esac
+		fi
+		printf 'listener %s\n' "$rest"
+	done <<< "$out"
+	return 0
+}
+
+# Print the port the host gives a media server now, as a number that JSON takes. Status 1, printing
+# nothing, without one.  $1 = plex | jellyfin | emby
+_media_port_now() {
+	local port
+	port="$(_media_lock_port "$1")"
+	[[ $port =~ ^0*([0-9]{1,5})$ ]] || return 1
+	printf '%s\n' "$((10#${BASH_REMATCH[1]}))"
+}
+
+# Print the body of the sign-in with Plex. The token reaches jq in its environment.
+_media_plex_body() {
+	local token
+	token="$(_media_plex_token)" || return 1
+	JQ_TOKEN="$token" jq -cn '{authToken: env.JQ_TOKEN}'
+}
+
+# Print the body of the sign-in with Jellyfin or Emby. The name and the password reach jq in its
+# environment. Seerr stores the server's address at the first sign-in that works. From then on it
+# refuses a sign-in that names an address, and is sent what its own sign-in page sends.
+# $1 = jellyfin | emby  $2 = the server's port, "" when Seerr has the address already
+# $3 = the server's base path
+_media_jellyfin_body() {
+	local type=2
+	[[ $1 != "emby" ]] || type=3
+	if [[ -z $2 ]]; then
+		JQ_USER="$MEDIA_USER" JQ_PASSWORD="$MEDIA_PASSWORD" jq -cn \
+			'{username: env.JQ_USER, password: env.JQ_PASSWORD, email: env.JQ_USER}'
+		return
+	fi
+	JQ_USER="$MEDIA_USER" JQ_PASSWORD="$MEDIA_PASSWORD" jq -cn \
+		--arg host "$(_media_host)" --argjson port "$2" --arg base "$3" --argjson type "$type" \
+		'{username: env.JQ_USER, password: env.JQ_PASSWORD, hostname: $host, port: $port,
+		urlBase: $base, useSsl: false, serverType: $type, email: env.JQ_USER}'
+}
+
+# The one box of a sign-in that did not set Seerr up: what failed, what that leaves, and what to do
+# $1 = what failed  $2 = what to do
+_media_not_set_up() {
+	_warn "$1" "Seerr was not set up by this script, and the apps were not linked. The install is kept." "$2"
+}
+
+# That box for a request that Seerr did not answer as hoped. A Seerr that gave no answer at all is
+# named as that, whatever was asked of it.  $1 = what failed  $2 = what to do
+_media_request_failed() {
+	if [[ $HTTP_CODE == "000" ]]; then
+		_media_not_set_up "Seerr did not answer at $(_seerr_url)" \
+			"Check that Seerr is running (Status / Help), then run this again."
+	else
+		_media_not_set_up "$1 ($(_media_reply_said))" "$2"
+	fi
+}
+
+# True when Seerr is simply stopped: its service does not run, and no program listens on its port
+# where a request to Seerr would arrive. A list of listeners that cannot be read does not say so.
+# Prints nothing. Needs _detect.
+_media_seerr_stopped() {
+	local listeners=""
+	! _txn_unit_running seerr || return 1
+	listeners="$(_media_seerr_listeners)" || return 1
+	[[ -z $listeners ]]
+}
+
+# That box where _media_seerr_listens failed. A Seerr that is stopped is named as that: nothing
+# answers on its port then. Anything else is a program on Seerr's port that is not known to be this
+# user's Seerr. A Seerr that runs without being the main process of seerr.service is not known
+# either, and the unit is written by a build.
+_media_not_your_seerr() {
+	if _media_seerr_stopped; then
+		_media_not_set_up "Seerr is not running, so this script did not sign in to it" \
+			"Start Seerr with \"Reinstall / Update\" on the menu or with systemctl --user start seerr, then run this again."
+		return 0
+	fi
+	_media_not_set_up "Could not confirm that the program which answers on port $DET_PORT is your Seerr, so nothing of the sign-in was sent to it" \
+		"Check that Seerr is running (Status / Help), then run this again. A Seerr that runs and was not started by seerr.service is not known as yours: \"Reinstall / Update\" writes that unit and starts Seerr with it."
+}
+
+# The steps of _media_bootstrap, from Seerr's word on its setup to its word that it is set up.
+# Status 0 when Seerr is set up at the end, and 1 after the box that says what failed. Sets
+# MEDIA_SESSION once Seerr has signed the script in, MEDIA_LIBRARIES, and MEDIA_BOOTSTRAPPED.
+_media_bootstrap_steps() {
+	local app="$MEDIA_CHOICE" name kind="jellyfin" begun="" host port="" first_port="" base="" detail="" id
+	local running=0
+	local in_browser="Open Seerr in your browser and complete the setup there." refused=0
+	local -a libraries=()
+	name="$(_media_name "$app")"
+	[[ $app != "plex" ]] || kind="plex"
+	local runs="Check that $name is running, then run this again."
+
+	# Only Seerr's own word that it is not set up lets the sign-in go on
+	_media_api GET /settings/public < /dev/null
+	if [[ $HTTP_CODE != "200" ]]; then
+		_media_request_failed "Seerr did not say whether it is set up" \
+			"Check that Seerr is running (Status / Help), then run this again."
+		return 1
+	fi
+	! _media_reply -e '.initialized == true' > /dev/null || return 0
+	if ! _media_reply -e '.initialized == false' > /dev/null; then
+		_media_not_set_up "Seerr did not say whether it is set up" \
+			"Check that Seerr is running (Status / Help), then run this again."
+		return 1
+	fi
+	# A setup that was begun has its media server already, and Seerr signs in with no other
+	begun="$(_media_server_of_type "$(_media_reply -r '.mediaServerType // empty')")"
+	if [[ -n $begun && $begun != "$app" ]]; then
+		_media_not_set_up "Seerr's setup was begun with $(_media_name "$begun"), and $name is chosen here" \
+			"Choose $(_media_name "$begun") in Media Server on the menu, or open Seerr in your browser and complete the setup there."
+		return 1
+	fi
+	# From here on Seerr is given the port of the media server, or has it already, and is sent what
+	# signs in there. Only a server that runs now is known to be the one on that port.
+	_media_running "$app" || running=$?
+	if [[ $running -eq 1 ]]; then
+		_media_not_set_up "$name is not running, so this script did not sign in to Seerr with it" \
+			"Start $name in the panel, then run this again."
+		return 1
+	elif [[ $running -ne 0 ]]; then
+		_media_not_set_up "Could not tell whether $name is running, so this script did not sign in to Seerr with it" "$runs"
+		return 1
+	fi
+
+	_step "Signing in to Seerr with ${name}..."
+	[[ -n $SUBNET_IP ]] || _quietly _resolve_subnet_ip
+	host="$(_media_host)"
+	if [[ $app == "plex" || -z $begun ]] && ! port="$(_media_port_now "$app")"; then
+		_media_not_set_up "The port of $name was not found in $INSTALL_DIR/.$app.lock" "$runs"
+		return 1
+	fi
+	if [[ $app != "plex" && -z $begun ]] && ! base="$(_media_base_path "$app" "$port")"; then
+		_media_not_set_up "$name did not answer at http://$host:$port" "$runs"
+		return 1
+	fi
+	# The sign-in is the first request that holds a secret, and it goes to nobody but Seerr. Seerr was
+	# the program on its port before it was first asked: it is looked at again here, as it can have
+	# ended since.
+	if ! _media_seerr_listens; then
+		_media_not_your_seerr
+		return 1
+	fi
+	if [[ $app == "plex" ]]; then
+		_media_api POST /auth/plex < <(_media_plex_body)
+	else
+		_media_api POST /auth/jellyfin < <(_media_jellyfin_body "$app" "$port" "$base")
+	fi
+	if [[ $HTTP_CODE != "200" ]]; then
+		# Seerr answers 401 only where the media server refused the name or the password. Its 403 says
+		# who may sign in to this Seerr, or that Seerr takes no request that changes it.
+		if [[ $app != "plex" && $HTTP_CODE == "401" ]]; then
+			_media_request_failed "$name did not accept the name or the password" \
+				"Open Media Server on the menu and type the password again."
+		elif [[ $app != "plex" && $HTTP_CODE == "403" ]] && _media_reply -e '.message == "NOT_ADMIN"' > /dev/null; then
+			_media_request_failed "The name is not that of an administrator of $name" \
+				"Open Media Server on the menu and type the name and the password of an administrator of $name."
+		elif [[ $app == "plex" && $HTTP_CODE == "403" ]] && _media_reply -e '.message == "Access denied."' > /dev/null; then
+			_media_request_failed "This Seerr has an administrator already, and the Plex account that Plex is signed in to here has no access to it" \
+				"Only that administrator can go on: they sign in to Seerr in a browser and complete the setup."
+		elif [[ $app != "plex" ]] \
+			&& _media_reply -e '.message == "INVALID_URL" or .message == "CONNECTION_ERROR"' > /dev/null; then
+			_media_request_failed "$name did not answer Seerr${port:+ at http://$host:$port$base}" "$runs"
+		elif [[ $app != "plex" && $HTTP_CODE == "500" ]] && _media_reply -e '.error == "No hostname provided."' > /dev/null; then
+			# Seerr keeps the kind of server of a sign-in that failed until it is started again, and
+			# answers every sign-in that names an address with exactly these words. Only they are
+			# looked for, and nothing of the reply is shown.
+			_media_not_set_up "Seerr refused the sign-in with $name: a sign-in that failed before left Seerr in a state that only a restart clears" \
+				"Restart Seerr (systemctl --user restart seerr), then run this again."
+		else
+			_media_request_failed "Seerr refused the sign-in with $name" "$in_browser"
+		fi
+		return 1
+	fi
+	MEDIA_SESSION=1
+	# 2 is the bit of Seerr's administrator, which the first to sign in becomes
+	if ! _media_reply -e '(.permissions | type) == "number" and (.permissions / 2 | floor) % 2 == 1' > /dev/null; then
+		_media_not_set_up "Seerr signed in with $name, but not as its administrator: somebody else signed in to this Seerr first" \
+			"Open Seerr in your browser and sign in as its administrator to complete the setup."
+		return 1
+	fi
+
+	# Jellyfin's and Emby's address is stored by the sign-in itself, and Plex's by this
+	if [[ $app == "plex" ]]; then
+		# The host can give the server another port at any time: it is read where it is used
+		first_port="$port"
+		port="$(_media_port_now plex)" || port="$first_port"
+		_media_api POST /settings/plex \
+			< <(jq -cn --arg ip "$host" --argjson port "$port" '{ip: $ip, port: $port, useSsl: false}')
+		if [[ $HTTP_CODE != "200" ]]; then
+			_media_request_failed "Seerr could not connect to Plex at $host:$port" "$runs"
+			return 1
+		fi
+	fi
+
+	# Every library the server has is enabled and scanned once. Whatever fails here can be put right
+	# in Seerr's settings, so it is a warning and the setup goes on.
+	_media_api POST "/settings/$kind/library/sync" < /dev/null
+	if [[ $HTTP_CODE == "200" ]]; then
+		# The id of each, as it is written in an address
+		mapfile -t libraries < <(_media_reply -r '
+			if type == "array" then .[] else empty end
+			| objects | .id | select(. != null and . != "") | tostring | @uri')
+	else
+		detail=" ($(_media_reply_said))"
+	fi
+	if ((${#libraries[@]} == 0)); then
+		_warn "Seerr found no library in ${name}${detail}" \
+			"The setup goes on without one. The libraries can be enabled in Seerr's settings, under $name."
+	fi
+	for id in ${libraries[@]+"${libraries[@]}"}; do
+		_media_api PUT "/settings/$kind/library/$id" <<< '{"enabled": true}'
+		if [[ $HTTP_CODE == "200" ]]; then
+			MEDIA_LIBRARIES=$((MEDIA_LIBRARIES + 1))
+		else
+			refused=$((refused + 1))
+			detail=" ($(_media_reply_said))"
+		fi
+	done
+	if ((refused > 0)); then
+		_warn "Seerr did not enable $refused of the ${#libraries[@]} libraries of ${name}${detail}" \
+			"They can be enabled in Seerr's settings, under $name."
+	fi
+	if ((MEDIA_LIBRARIES > 0)); then
+		_media_api POST "/settings/$kind/sync" <<< '{"start": true}'
+		if [[ $HTTP_CODE != "200" ]] || ! _media_reply -e '.running == true' > /dev/null; then
+			detail=""
+			[[ $HTTP_CODE == "200" ]] || detail=" ($(_media_reply_said))"
+			_warn "The first scan of the libraries did not start${detail}" \
+				"It can be started in Seerr's settings, under $name."
+		fi
+	fi
+
+	_media_api POST /settings/initialize < /dev/null
+	if [[ $HTTP_CODE != "200" ]]; then
+		_media_request_failed "Seerr did not complete its setup" "$in_browser"
+		return 1
+	fi
+	_media_api GET /settings/public < /dev/null
+	if [[ $HTTP_CODE != "200" ]] || ! _media_reply -e '.initialized == true' > /dev/null; then
+		_media_not_set_up "Seerr was told that its setup is complete, and still does not report it" "$in_browser"
+		return 1
+	fi
+	MEDIA_BOOTSTRAPPED=1
+}
+
+# Set Seerr up by signing in with the media server that was chosen. Status 0 when Seerr reports at
+# the end that it is set up. A Seerr that reports so at the start is asked that one question and
+# nothing else: it is never signed in to and never changed. Status 1 otherwise, after one box that
+# says why: the install is kept, and the caller must not link the apps. Without a sign-in that is
+# ready, without a port of Seerr's, and while the program on that port is not known to be this
+# user's Seerr, nothing is sent at all. Nothing of the sign-in is sent either unless the media
+# server runs now. The cookie jar is removed however it ends, and a session with Plex is ended
+# first. An interrupt leaves the jar to _txn_drop_work_files. Needs _detect, and the lock held by
+# the caller.
+_media_bootstrap() {
+	local rc=0 count="no library"
+	MEDIA_BOOTSTRAPPED=0 MEDIA_SESSION=0 MEDIA_LIBRARIES=0 MEDIA_JAR=""
+	if ! _media_signin_ready; then
+		_notice "This script has no sign-in with a media server ready, so it did not set Seerr up." \
+			"Open Seerr in your browser and complete the setup there. The apps can be linked once that is done."
+		return 1
+	fi
+	# An address without a port is the host's web server, not Seerr
+	if [[ ! $DET_PORT =~ ^[0-9]+$ ]]; then
+		_media_not_set_up "Seerr did not answer: the port it listens on is not known" \
+			"Check that Seerr is running (Status / Help), then run this again."
+		return 1
+	fi
+	# Nothing is asked of a program that is not this user's Seerr, not even whether Seerr is set up:
+	# its "set up" would be taken for Seerr's
+	if ! _media_seerr_listens; then
+		_media_not_your_seerr
+		return 1
+	fi
+
+	if ! mkdir -p "$CONFIG_DIR"; then
+		_media_not_set_up "Could not create $CONFIG_DIR, where the sign-in keeps its session" \
+			"Check that your home folder can be written to, then run this again."
+		return 1
+	fi
+	chmod 700 "$CONFIG_DIR" 2> /dev/null || true
+	if ! MEDIA_JAR="$(mktemp "$CONFIG_DIR/${WORK_PREFIX}cookies.XXXXXX" 2> /dev/null)"; then
+		MEDIA_JAR=""
+		_media_not_set_up "Could not make a file in $CONFIG_DIR, where the sign-in keeps its session" \
+			"Check that the folder can be written to, then run this again."
+		return 1
+	fi
+
+	_media_bootstrap_steps || rc=1
+	# Seerr forgets a session with Plex here. What it answers changes nothing, so it is not looked at.
+	# For Jellyfin and Emby the same request also has Seerr ask the media server to delete the device
+	# of the sign-in, so it is not sent: that session ends with its cookie, which is removed below.
+	[[ $MEDIA_SESSION -eq 0 || $MEDIA_CHOICE != "plex" ]] || _media_api POST /auth/logout < /dev/null
+	MEDIA_SESSION=0
+	rm -f "$MEDIA_JAR" || _warn "Could not remove $MEDIA_JAR, which holds the session of the sign-in"
+	MEDIA_JAR="" HTTP_BODY=""
+
+	if [[ $rc -eq 0 && $MEDIA_BOOTSTRAPPED -eq 1 ]]; then
+		[[ $MEDIA_LIBRARIES -lt 1 ]] || count="$MEDIA_LIBRARIES libraries"
+		[[ $MEDIA_LIBRARIES -ne 1 ]] || count="1 library"
+		_ok "Seerr is set up with $(_media_name "$MEDIA_CHOICE"): $count enabled"
+	fi
+	return "$rc"
+}
+
+# The box for a Seerr that was not set up when it was asked, or is new and so was not set up when
+# it started, is set up now, and was not set up by this run: somebody else completed its setup in
+# between, and may be its administrator. Such a Seerr is not given the API keys of the apps. The
+# option for the apps stays as the user set it, so both actions that link them are named.
+# $1 = 1 when the apps were to be linked
+_media_set_up_by_another() {
+	if [[ ${1:-0} -eq 1 ]]; then
+		_warn "Seerr was set up by someone else while this ran, so the apps were not linked." \
+			"Open Seerr and check who its administrator is before you run \"Auto-Configure Apps Now\" or \"Reinstall / Update\": with \"Auto-Configure Apps\" on, both link the apps."
+	else
+		_warn "Seerr was set up by someone else while this ran." \
+			"Open Seerr and check who its administrator is."
+	fi
+}
+
+# The box for a Seerr that an update kept in use without knowing whether it was set up, and that
+# says "set up" once it is updated. Nothing says who set it up: most likely it was set up all along
+# and is the user's own, so nobody else is named. It is given no API key of an app all the same,
+# as that cannot be told from here.  $1 = 1 when the apps were to be linked
+_media_set_up_unread_before() {
+	if [[ ${1:-0} -eq 1 ]]; then
+		_warn "Seerr's setup could not be read before the update, so the apps were not linked." \
+			"If this Seerr is your own (open it and check that you are its administrator), \"Auto-Configure Apps Now\" links them."
+	else
+		_warn "Seerr's setup could not be read before the update." \
+			"Open Seerr and check that you are its administrator."
+	fi
+}
+
+# What follows an install once Seerr answers: the first sign-in, and only then the app links.
+# Seerr is asked whether it is set up. One that is not is signed in to when a sign-in is ready,
+# whether or not there is an app to link: a Seerr nobody has signed in to is anybody's to take.
+# Without a sign-in the user is told to sign in now. Then, with the tick on and an app found, the
+# apps are linked by _action_auto_config, which takes the lock, backs up, writes, checks and undoes
+# as it always does: but only where Seerr says that it is set up, and either said so from the
+# start or was set up by this run's sign-in. A Seerr that this run installed anew, with no data from
+# before, cannot say so from the start, and neither can one that was not set up before it was
+# updated: nobody but this run can have set it up rightly, so one that is set up when it is first
+# asked was set up by somebody else in the seconds since it started, and is not linked. One whose
+# setup could not be read before it was updated is not linked either when it is set up as it is
+# first asked, and is told that, not that somebody else set it up. Nothing here ends the run but a
+# lock that another copy holds and what _action_auto_config ends it for: a sign-in that fails keeps
+# the install, and has said why. Always status 0.
+# $1 = proxy mode (0|1), which the links take from the install itself  $2 = the tick for the apps
+# (0|1): 0 as well where the links were written already, so nothing is said of them here
+# $3 = what is known of this Seerr as it started. 0 (default): it was set up before and stays in
+# use. 1: it was not set up, as after a first install, in place of a setup that was set aside, or
+# after an update of one that said so. 2: an update kept it, and its setup could not be read before.
+_media_finish() {
+	local auto_apps="${2:-0}" new_seerr="${3:-0}" apps="" first="" wanted=0 may_link=0
+	MEDIA_BOOTSTRAPPED=0
+	_action_lock
+	_detect
+	_media_seerr_state 3
+	first="$MEDIA_SEERR_SET_UP"
+	# The apps that are to be linked: none without the tick
+	[[ $auto_apps -ne 1 ]] || apps="$(_detect_installed_apps_label)"
+	[[ -z $apps ]] || wanted=1
+
+	case "$first" in
+		1) may_link=1 ;;
+		0)
+			if _media_signin_ready; then
+				# It says what it does, and why when it fails
+				! _media_bootstrap || may_link=1
+			elif [[ $wanted -eq 1 ]]; then
+				_notice "Seerr is not set up yet. Whoever signs in to it first becomes its administrator, so open it and sign in now." \
+					"Not linked yet: ${apps}. The menu offers \"Auto-Configure Apps\" again once Seerr is set up."
+			else
+				_notice "Seerr is not set up yet. Whoever signs in to it first becomes its administrator, so open it and sign in now."
+			fi
+			;;
+		*)
+			# Only links that were to be made here are said not to be made
+			if [[ $wanted -eq 1 ]]; then
+				_warn "Seerr's setup could not be read, so this script did not sign in to Seerr and did not link the apps." \
+					"Check that Seerr is running (Status / Help)."
+			else
+				_warn "Seerr's setup could not be read, so this script did not sign in to Seerr." \
+					"Check that Seerr is running (Status / Help)."
+			fi
+			;;
+	esac
+	_media_seerr_state
+	_lock_release
+
+	# Set up, and not by this run: from the first asking on for a Seerr that was not set up as it
+	# started, and since then for any other. This comes before the links, so such a Seerr gets none.
+	# Nor does one that is set up from the first asking on and of which nothing was known before.
+	if [[ $first == "1" && $new_seerr -eq 2 ]]; then
+		_media_set_up_unread_before "$wanted"
+		return 0
+	fi
+	if [[ $first == "1" && $new_seerr -eq 1 ]] \
+		|| [[ $first == "0" && $MEDIA_SEERR_SET_UP == "1" && $MEDIA_BOOTSTRAPPED -ne 1 ]]; then
+		_media_set_up_by_another "$wanted"
+		return 0
+	fi
+	[[ $may_link -eq 1 && $wanted -eq 1 ]] || return 0
+	if [[ $MEDIA_SEERR_SET_UP != "1" ]]; then
+		_warn "Seerr no longer says that it is set up, so the apps were not linked." \
+			"Check that Seerr is running (Status / Help), then run \"Auto-Configure Apps Now\" from the menu."
+		return 0
+	fi
+	# The login defaults go with the links to a Seerr that this run has just set up, and to no other
+	[[ $MEDIA_BOOTSTRAPPED -ne 1 ]] || SETTINGS_LOGIN_DEFAULTS=1
+	_action_auto_config
+	SETTINGS_LOGIN_DEFAULTS=0
+	return 0
+}
+
 # Print whether the option "Auto-Configure Apps" is on when the menu opens (1) or off (0): as it was
 # recorded, on when nothing was, and off without an app to link. Needs _load_ledger.
 # $1 = the apps that were found, "" for none
@@ -8157,18 +9725,45 @@ _menu_subnet_option() {
 	fi
 }
 
-# True when the menu lists "Auto-Configure Apps Now": an app to link was found, the option is on and
-# Seerr is built. The one rule for it: the menu asks it for every screen it draws, and so does
-# whatever names the entry to the user.  $1 = the apps that were found, "" for none  $2 = the option
-_menu_has_auto_config() {
-	[[ -n $1 && $2 -eq 1 && -d "$SEERR_DIR/dist" ]]
+# What the menu learns about the media server and Seerr's setup each time it opens, and never for a
+# key: the host's media servers, once in a run; whether an existing setup is in use; and what Seerr
+# says of itself, in one request. A password is not kept once Seerr is set up and stays in use, as
+# no sign-in is made then. Needs _detect.
+_menu_media_facts() {
+	if [[ $MEDIA_DETECTED != "1" ]]; then
+		_media_detect
+		MEDIA_DETECTED=1
+	fi
+	_media_existing_detect
+	_media_seerr_state
+	if [[ $MEDIA_SEERR_SET_UP == "1" ]] && ! _media_replaces_existing; then
+		MEDIA_PASSWORD=""
+	fi
+	return 0
 }
 
-# True when the menu lists "Auto-Configure Apps Now" as it opens, before a key changes an option
+# True when the menu has the option "Auto-Configure Apps": an app to link was found, and the apps
+# may be linked. Until then the option, its key and its action are left out, and the row "Media
+# Server" says what they wait for.  $1 = the apps that were found, "" for none
+_menu_has_apps_option() {
+	[[ -n $1 ]] && _media_links_allowed
+}
+
+# True when the menu lists "Auto-Configure Apps Now": the menu has the option for the apps, the
+# option is on and Seerr is built. The one rule for it: the menu asks it for every screen it draws,
+# and so does whatever names the entry to the user. Needs what _menu_media_facts learns.
+# $1 = the apps that were found, "" for none  $2 = the option
+_menu_has_auto_config() {
+	[[ $2 -eq 1 && -d "$SEERR_DIR/dist" ]] && _menu_has_apps_option "$1"
+}
+
+# True when the menu lists "Auto-Configure Apps Now" as it opens, before a key changes an option.
+# It learns what the menu learns as it opens, so it asks Seerr once. Needs _detect.
 _menu_opens_with_auto_config() {
 	local apps
 	apps="$(_detect_installed_apps_label)"
 	_load_ledger
+	_menu_media_facts
 	_menu_has_auto_config "$apps" "$(_menu_auto_option "$apps")"
 }
 
@@ -8200,19 +9795,19 @@ _menu_wrapped_rows() {
 # Print the rows a drawing of the menu takes. Its last row is the key bar, which ends without a
 # newline, so the terminal needs no row below it.
 # $1 = full or compact  $2 = how many actions are listed  $3 = 1 with the proxy option on
-# $4 = 1 when an app to link was found  $5 = 1 with the line "Problems found"
+# $4 = 1 when the option for the apps is drawn  $5 = 1 with the line "Problems found"
 # $6 = what _menu_wrapped_rows printed, which only the full drawing takes
 _menu_rows() {
 	if [[ $1 == "compact" ]]; then
-		# Header card 3, disclaimer 1, blank, OPTIONS and the proxy option, blank, ACTIONS, key bar;
-		# with the proxy on, the Ombi notice is one row more, and the option "Subnet Everywhere"
-		# another. An action that is too wide is cut short.
-		printf '%s\n' "$((10 + $2 + 2 * $3 + $4 + $5))"
+		# Header card 3, disclaimer 1, blank, OPTIONS, the proxy option and the row "Media Server",
+		# blank, ACTIONS, key bar; with the proxy on, the Ombi notice is one row more, and the option
+		# "Subnet Everywhere" another. An action that is too wide is cut short.
+		printf '%s\n' "$((11 + $2 + 2 * $3 + $4 + $5))"
 	else
-		# Blank, header card 3, blank, disclaimer card 5, blank, OPTIONS and the proxy option, blank,
-		# ACTIONS, blank, rule, key bar; with the proxy on, the option "Subnet Everywhere" is one
-		# row more
-		printf '%s\n' "$((18 + $2 + $3 + $4 + $5 + $6))"
+		# Blank, header card 3, blank, disclaimer card 5, blank, OPTIONS, the proxy option and the
+		# row "Media Server", blank, ACTIONS, blank, rule, key bar; with the proxy on, the option
+		# "Subnet Everywhere" is one row more
+		printf '%s\n' "$((19 + $2 + $3 + $4 + $5 + $6))"
 	fi
 }
 
@@ -8226,10 +9821,31 @@ _menu_layout() {
 	fi
 }
 
+# Print the key bar of the menu, without a newline: the keys of the options that are drawn, each
+# with its name, two spaces apart. It stays on one row of 80 columns: with the keys for the apps and
+# for the subnet both in it there is no room to say that a number jumps, which it still does.
+# $1 = 1 with the proxy option on  $2 = 1 when the option for the apps is drawn
+# $3 = how many actions are listed
+_menu_key_bar() {
+	local entries=("$G_UD" "Move" "o" "Proxy") i
+	[[ $2 -eq 0 ]] || entries+=("a" "Apps")
+	[[ $1 -eq 0 ]] || entries+=("s" "Subnet")
+	entries+=("m" "Media" "Enter" "Run")
+	[[ $1 -eq 1 && $2 -eq 1 ]] || entries+=("1-$3" "Jump")
+	entries+=("q" "Quit")
+	for ((i = 0; i < ${#entries[@]}; i += 2)); do
+		printf '  %b %s %b %b%s%b' "$C_KEY" "${entries[i]}" "$C_RESET" "$C_MUTED" "${entries[i + 1]}" "$C_RESET"
+	done
+	printf '\033[K'
+}
+
 # Show the menu until an action is chosen. Sets MENU_ACTION, USE_OMBI_PROXY, AUTO_CONFIG_APPS and
 # USE_SUBNET_ALL. When the menu comes back after Status / Help it is as it was left:  $1 = the proxy
 # option  $2 = the apps option  $3 = the action the highlight is on  $4 = the option "Subnet
 # Everywhere". Each is "" or left out on the first showing, where the install decides.
+# The option for the apps is drawn, and its key is one, only while the apps may be linked
+# (_menu_has_apps_option). Its tick is kept while it is hidden, and is what AUTO_CONFIG_APPS is set
+# to, so that the option comes back as it was. m opens the screen for the media server.
 _menu() {
 	local selected=0
 	# The action the highlight goes to when the list is next built: the one it was on when a key
@@ -8247,8 +9863,6 @@ _menu() {
 
 	local apps_label
 	apps_label="$(_detect_installed_apps_label)"
-	local has_detected_apps=0
-	[[ -n $apps_label ]] && has_detected_apps=1
 
 	local auto_checked
 	auto_checked="$(_menu_auto_option "$apps_label")"
@@ -8267,6 +9881,8 @@ _menu() {
 	fi
 	local has_backups=0
 	[[ -z "$(_backup_list)" ]] || has_backups=1
+	# After _status_quick_problem, which has read the facts of _detect
+	_menu_media_facts
 
 	_screen_enter
 	_discard_typed
@@ -8327,11 +9943,16 @@ _menu() {
 			selected=$((count - 1))
 		fi
 
+		# Worked out for each drawing from what is known: the screen for the media server can have
+		# changed it
+		local apps_option=0
+		! _menu_has_apps_option "$apps_label" || apps_option=1
+
 		# A terminal too short for the drawing gets a compact one, so that the header card, which
-		# holds the line "Problems found", does not scroll off: the largest menu then takes 22 rows
+		# holds the line "Problems found", does not scroll off: the largest menu then takes 23 rows
 		local cols layout
 		cols="$(_term_size cols)"
-		layout="$(_menu_layout "$(_term_size lines)" "$count" "$checked" "$has_detected_apps" "$problems" \
+		layout="$(_menu_layout "$(_term_size lines)" "$count" "$checked" "$apps_option" "$problems" \
 			"$(_menu_wrapped_rows "$cols" "${descs[@]}")")"
 
 		# Move cursor home without screen-flash clear (every newline clears to EOL with \033[K)
@@ -8367,7 +9988,8 @@ _menu() {
 				"${C_MUTED}${G_BULLET} Press [o] below to enable the ${OMBI_BASE_PATH} subpath proxy.${C_RESET}"
 		fi
 
-		# 3. Interactive Checkboxes (Ombi Proxy + Installed Apps Auto-Config when apps exist)
+		# 3. Interactive Checkboxes (Ombi Proxy + Installed Apps Auto-Config while the apps may be
+		# linked), and the row of the media server
 		printf '  %bOPTIONS%b\033[K\n' "$C_MUTED" "$C_RESET"
 		if [[ $checked -eq 1 ]]; then
 			printf '    %b[x]%b %b%bUse Ombi Subpath Proxy%b       %b(%s)%b   %b ON %b  %b o %b\033[K\n' \
@@ -8378,7 +10000,7 @@ _menu() {
 				"$C_MUTED" "$C_RESET" "$C_TEXT" "$C_RESET" \
 				"$C_MUTED" "$OMBI_BASE_PATH" "$C_RESET" "$C_BADGE_OFF" "$C_RESET" "$C_KEY" "$C_RESET"
 		fi
-		if [[ $has_detected_apps -eq 1 ]]; then
+		if [[ $apps_option -eq 1 ]]; then
 			if [[ $auto_checked -eq 1 ]]; then
 				printf '    %b[x]%b %b%bAuto-Configure Apps%b          %b(%s)%b   %b ON %b  %b a %b\033[K\n' \
 					"$C_GREEN" "$C_RESET" "$C_BOLD" "$C_TEXT" "$C_RESET" \
@@ -8400,6 +10022,16 @@ _menu() {
 					"$C_MUTED" "behind the proxy too" "$C_RESET" "$C_BADGE_OFF" "$C_RESET" "$C_KEY" "$C_RESET"
 			fi
 		fi
+		# The media server Seerr is signed in with, and what will happen: a mark where the options
+		# have their tick, green when it is good and amber where the apps wait
+		local media_mark="$G_RING" media_colour="$C_AMBER"
+		_media_menu_label
+		if [[ $MEDIA_LABEL_OK == "1" ]]; then
+			media_mark="$G_DOT" media_colour="$C_GREEN"
+		fi
+		printf '    %b %s %b %bMedia Server%b   ' "$media_colour" "$media_mark" "$C_RESET" "$C_TEXT" "$C_RESET"
+		[[ -z $MEDIA_LABEL_NAME ]] || printf '%b%s%b  ' "$C_BOLD$media_colour" "$MEDIA_LABEL_NAME" "$C_RESET"
+		printf '%b%s%b   %b m %b\033[K\n' "$C_TEXT" "$MEDIA_LABEL_TEXT" "$C_RESET" "$C_KEY" "$C_RESET"
 		printf '\033[K\n'
 
 		# 4. Dynamic Actions List (two-column modern layout)
@@ -8430,41 +10062,7 @@ _menu() {
 
 		# 5. Footer Keycap Bar: the last row, left without a newline (see _menu_rows)
 		[[ $layout == "compact" ]] || printf '\033[K\n  %b%s%b\033[K\n' "$C_BORDER" "$(_repeat_char "$G_HZ" 72)" "$C_RESET"
-		# With the proxy on the bar names the key of "Subnet Everywhere" too. Beside the key for the
-		# apps that takes a shorter name for the latter, so that the bar stays on one row of 80 columns.
-		if [[ $checked -eq 1 && $has_detected_apps -eq 1 ]]; then
-			printf '  %b %s %b %bMove%b  %b o %b %bProxy%b  %b a %b %bApps%b  %b s %b %bSubnet%b  %b Enter %b %bRun%b  %b 1-%d %b %bJump%b  %b q %b %bQuit%b\033[K' \
-				"$C_KEY" "$G_UD" "$C_RESET" "$C_MUTED" "$C_RESET" \
-				"$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET" \
-				"$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET" \
-				"$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET" \
-				"$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET" \
-				"$C_KEY" "$count" "$C_RESET" "$C_MUTED" "$C_RESET" \
-				"$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET"
-		elif [[ $checked -eq 1 ]]; then
-			printf '  %b %s %b %bMove%b   %b o %b %bProxy%b   %b s %b %bSubnet%b   %b Enter %b %bRun%b   %b 1-%d %b %bJump%b   %b q %b %bQuit%b\033[K' \
-				"$C_KEY" "$G_UD" "$C_RESET" "$C_MUTED" "$C_RESET" \
-				"$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET" \
-				"$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET" \
-				"$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET" \
-				"$C_KEY" "$count" "$C_RESET" "$C_MUTED" "$C_RESET" \
-				"$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET"
-		elif [[ $has_detected_apps -eq 1 ]]; then
-			printf '  %b %s %b %bMove%b  %b o %b %bProxy%b  %b a %b %bAuto-Config%b  %b Enter %b %bRun%b  %b 1-%d %b %bJump%b  %b q %b %bQuit%b\033[K' \
-				"$C_KEY" "$G_UD" "$C_RESET" "$C_MUTED" "$C_RESET" \
-				"$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET" \
-				"$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET" \
-				"$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET" \
-				"$C_KEY" "$count" "$C_RESET" "$C_MUTED" "$C_RESET" \
-				"$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET"
-		else
-			printf '  %b %s %b %bMove%b   %b o %b %bProxy%b   %b Enter %b %bRun%b   %b 1-%d %b %bJump%b   %b q %b %bQuit%b\033[K' \
-				"$C_KEY" "$G_UD" "$C_RESET" "$C_MUTED" "$C_RESET" \
-				"$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET" \
-				"$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET" \
-				"$C_KEY" "$count" "$C_RESET" "$C_MUTED" "$C_RESET" \
-				"$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET"
-		fi
+		_menu_key_bar "$checked" "$apps_option" "$count"
 		printf '\033[J'
 
 		# Keys are read until one changes what is drawn. A key that does nothing here draws
@@ -8497,7 +10095,7 @@ _menu() {
 					changed=1
 					;;
 				a | A)
-					if [[ $has_detected_apps -eq 1 ]]; then
+					if [[ $apps_option -eq 1 ]]; then
 						auto_checked=$((1 - auto_checked))
 						keep="${actions[$selected]}"
 						changed=1
@@ -8509,6 +10107,13 @@ _menu() {
 						keep="${actions[$selected]}"
 						changed=1
 					fi
+					;;
+				m | M)
+					# A screen inside this one, drawn where the menu is drawn. Kept or cancelled,
+					# the menu is drawn again: what was chosen there can change its rows.
+					_media_options || true
+					keep="${actions[$selected]}"
+					changed=1
 					;;
 				enter) break 2 ;;
 				q | Q | esc)

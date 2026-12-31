@@ -10,10 +10,12 @@ P_ARR=127.0.0.1:7878/u/radarr/api/v3
 # The user's own link to Radarr, through its public address and with choices of their own
 P_LINK='{"id":0,"name":"My Radarr","hostname":"host.test","port":443,"apiKey":"KEY1","useSsl":true,"baseUrl":"/u/radarr","activeProfileId":7,"activeProfileName":"Ultra","activeDirectory":"/data/m","is4k":false,"tags":[3],"isDefault":true,"syncEnabled":true,"minimumAvailability":"announced","preventSearch":true,"tagRequests":true}'
 
-# Seerr answers on the port given, at whatever address, and on no other  $1 = Seerr's port
+# Seerr answers on the port given, at whatever address, and on no other. While its unit runs it is
+# the program on the port in its env.conf: only then is its word on its setup taken.  $1 = Seerr's port
 p_seerr_answers() {
     fake_http ":$1/api/v1/status" 200 '{"version":"3.5.2"}'
     fake_http ":$1/api/v1/settings/public" 200 '{"initialized":true}'
+    fake_seerr_listens
 }
 # The proxy as it is on a host: an answer comes through it only on the port seerr-proxy.service
 # listens on, and only while that unit runs. Brought up to date before every request, so a proxy that
@@ -548,6 +550,8 @@ test_proxy_with_a_seerr_that_cannot_be_started_is_undone() {
 
 test_proxy_never_gives_seerr_the_port_it_listens_on_itself() {
     p_running_ours standalone; p_route; sed -i 's/^PORT=.*/PORT=5054/' "$HOME/seerr/env.conf"; p_seerr_answers 15000
+    # No listener is shown, as before: a program seen on the route's port would first be asked about as Ombi
+    ss() { _t_ss "$@"; }
     _port() { [[ "$3" == "5054" ]] || _t_die "the proxy's port was not excluded"; echo 15000; }
     _action_proxy > "$HOME/out" 2>&1; t_eq 0 "$?"
     t_eq "15000" "$(_env_conf_get PORT)"; t_eq "TARGET_PORT=15000" "$(p_proxy_unit TARGET_PORT)"; t_eq "1" "$(p_ledger SEERR_PORT=15000)"
@@ -1026,6 +1030,9 @@ test_auto_config_refuses_a_misread_env_conf_before_a_base_install_is_stopped() {
 # and a file written to ~/.config/seerr would not be read
 test_auto_config_refuses_an_original_install_that_has_no_settings_yet() {
     fx_base; rm "$HOME/seerr/config/settings.json" "$HOME/seerr/config/db/db.sqlite3"; p_radarr
+    # Seerr runs and says that it is set up: one that is not is turned away before this, for that reason
+    fake_unit seerr.service active enabled 4242 0; fake_proc_env 4242 PORT=2725
+    p_seerr_answers 2725
     ( _action_auto_config ) > "$HOME/out" 2>&1; t_eq 1 "$?"
     t_contains "$(cat "$HOME/out")" 'Run "Reinstall / Update" first'; t_contains "$(cat "$HOME/out")" "Nothing was changed"
     p_nothing_changed; t_nofile "$(p_settings)"
@@ -1055,4 +1062,284 @@ test_auto_config_links_an_app_on_every_address_at_the_subnet_address() {
     : > "$HOME/.fake/calls"; _action_auto_config > "$HOME/out" 2>&1; t_eq 0 "$?"
     t_contains "$(cat "$HOME/out")" "nothing to change"; t_eq "$s" "$(p_sum "$(p_settings)")"
     t_not_called '^systemctl --user (stop|start|restart)'
+}
+
+# --- Auto-Configure Apps and a Seerr that is not set up ------------------------
+# The API keys of the apps are written only to a Seerr that says it is set up. One that is not is
+# signed in to first, when a sign-in is ready, and is left alone otherwise.
+
+# Seerr says that it is not set up, and its settings say the same
+p_not_set_up() {
+    fake_http ":12345/api/v1/settings/public" 200 '{"initialized":false,"mediaServerType":4}'
+    p_edit '.public.initialized = false'
+}
+# Plex is found and its token can be read, as the menu learns it: a sign-in is ready
+p_plex_ready() {
+    fake_plex_signed_in; _media_detect; t_eq plex "$MEDIA_CHOICE"
+}
+p_login_options() {
+    jq -r '[.main.localLogin, .main.mediaServerLogin, .main.newPlexLogin] | map(tostring) | join("|")' "$(p_settings)"
+}
+p_row_of() {
+    grep -n -m1 -F -- "$1" "$HOME/out" | cut -d: -f1
+}
+
+test_auto_config_signs_in_to_a_seerr_that_is_not_set_up_and_then_links_the_apps() {
+    p_running_ours standalone; p_radarr; p_not_set_up; p_plex_ready; fake_seerr_first_signin
+    _action_auto_config > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 20 "$HOME/out")"
+    t_eq "POST /auth/plex,POST /settings/initialize" "$(t_sent | grep -oE '^POST .*/(auth/plex|settings/initialize)$' | sed 's|http://[^/]*/api/v1||' | paste -sd,)"
+    t_contains "$(cat "$HOME/out")" "Seerr is set up with Plex: 2 libraries enabled"
+    t_eq "KEY1" "$(jq -r '.radarr[0].apiKey' "$(p_settings)")"; t_eq 'false|true|false' "$(p_login_options)"
+    t_eq "true" "$(jq -r '.public.initialized' "$(p_settings)")"
+    local set_up linked; set_up="$(p_row_of 'Seerr is set up with Plex')"; linked="$(p_row_of 'Radarr: added')"
+    [[ -n "$set_up" && -n "$linked" && "$set_up" -lt "$linked" ]] || _t_die "set up at row [$set_up], linked at row [$linked]"
+    # Seerr was stopped for the write of the keys only after it was told that its setup is complete
+    local told stopped
+    told="$(grep -n -m1 '^curl .*/api/v1/settings/initialize$' "$HOME/.fake/calls" | cut -d: -f1)"
+    stopped="$(grep -n -m1 '^systemctl --user stop seerr$' "$HOME/.fake/calls" | cut -d: -f1)"
+    [[ -n "$told" && -n "$stopped" && "$told" -lt "$stopped" ]] || _t_die "told at call [$told], stopped at call [$stopped]"
+    [[ "$(cat "$HOME/out")" != *KEY1* && "$(cat "$HOME/out")" != *plextoken* ]] || _t_die "a secret is shown"
+    t_eq "0" "$SETTINGS_LOGIN_DEFAULTS"; t_eq "active" "$(systemctl --user is-active seerr)"
+    t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"; t_eq "" "$(find "$HOME/.config/seerr" -name '.seerr-work.*')"
+    t_boxes_stand_alone "$(cat "$HOME/out")"
+}
+
+test_auto_config_refuses_a_seerr_that_is_not_set_up_when_no_sign_in_is_ready() {
+    p_running_ours standalone; p_radarr; p_not_set_up
+    local before; before="$(p_sum "$(p_settings)")"
+    ( trap _cleanup EXIT; _action_auto_config ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    local out; out="$(t_shown < "$HOME/out")"
+    t_contains "$out" "Seerr is not set up yet, so the apps were not linked"; t_contains "$out" '"Media Server"'
+    t_contains "$out" "browser"; t_contains "$out" "Nothing was changed."
+    t_eq "$before" "$(p_sum "$(p_settings)")"; p_nothing_changed; t_not_called '/api/v1/auth/'
+    [[ "$out" != *"Radarr: added"* ]] || _t_die "an app was linked"
+}
+
+# The settings can say "set up" of a Seerr that says it is not: only its own word counts
+test_auto_config_takes_the_word_of_seerr_over_its_settings() {
+    p_running_ours standalone; p_radarr
+    fake_http ":12345/api/v1/settings/public" 200 '{"initialized":false,"mediaServerType":4}'
+    t_eq "true" "$(jq -r '.public.initialized' "$(p_settings)")"
+    local before; before="$(p_sum "$(p_settings)")"
+    ( trap _cleanup EXIT; _action_auto_config ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(t_shown < "$HOME/out")" "Seerr is not set up yet"; t_eq "$before" "$(p_sum "$(p_settings)")"; p_nothing_changed
+}
+
+# Only this user's Seerr may say that Seerr is set up. While Seerr is down another account can listen
+# on its port and answer "set up": the keys of the apps would then be written into the settings of a
+# Seerr that anybody can still become the administrator of.
+test_auto_config_does_not_take_the_word_of_another_program_on_the_port_of_seerr() {
+    p_running_ours standalone; p_radarr; p_edit '.public.initialized = false'
+    fake_unit seerr.service inactive enabled; rm -f "$HOME/.fake/listen"; fake_listen 12345 - 1 10.0.0.5
+    # What answers there says that Seerr is set up (p_seerr_answers)
+    t_eq '{"initialized":true}' "$(curl -s http://10.0.0.5:12345/api/v1/settings/public)" "the answer on Seerr's port"
+    local before; before="$(p_sum "$(p_settings)")"
+    ( trap _cleanup EXIT; _action_auto_config ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    local out; out="$(t_shown < "$HOME/out")"
+    t_contains "$out" "Seerr is not set up yet, so the apps were not linked"; t_contains "$out" "Nothing was changed."
+    t_eq "$before" "$(p_sum "$(p_settings)")"; t_eq "0" "$(jq -r '.radarr | length' "$(p_settings)")"
+    t_eq "" "$(_backup_list)"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"; t_not_called '/api/v1/auth/'
+    [[ "$out" != *"Radarr: added"* ]] || _t_die "an app was linked"
+}
+
+# The same for a program of this account that is not the main process of seerr.service, with a
+# sign-in ready: nothing is sent to it, and nothing is linked
+test_auto_config_does_not_take_the_word_of_a_program_that_the_service_did_not_start() {
+    p_running_ours standalone; p_radarr; p_edit '.public.initialized = false'; p_plex_ready
+    rm -f "$HOME/.fake/listen"; fake_listen 12345 node 999 10.0.0.5
+    local before; before="$(p_sum "$(p_settings)")"
+    _action_auto_config > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 20 "$HOME/out")"
+    local out; out="$(t_shown < "$HOME/out")"
+    t_contains "$out" "the apps were not linked"; [[ "$out" != *"Radarr: added"* ]] || _t_die "an app was linked"
+    t_eq "$before" "$(p_sum "$(p_settings)")"; t_eq "" "$(_backup_list)"; t_nofile "$LOCK_FILE"; t_not_called '/api/v1/auth/'
+}
+
+test_auto_config_whose_sign_in_fails_links_nothing_and_ends_well() {
+    p_running_ours standalone; p_radarr; p_not_set_up; p_plex_ready; fake_seerr_first_signin
+    fake_http 'POST /api/v1/auth/plex$' 500 '{"message":"boom"}'
+    local before; before="$(p_sum "$(p_settings)")"
+    _action_auto_config > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 20 "$HOME/out")"
+    local out; out="$(t_shown < "$HOME/out")"
+    t_eq "1" "$(grep -c 'WARNING' <<< "$out")" "warning boxes"
+    t_contains "$out" "Seerr refused the sign-in with Plex (HTTP 500: boom)"
+    t_contains "$out" "Seerr was not set up by this script, and the apps were not linked. The install is kept."
+    t_eq "$before" "$(p_sum "$(p_settings)")"; p_nothing_changed; t_not_called '/api/v1/settings/initialize'
+    t_eq "0|0" "$SETTINGS_LOGIN_DEFAULTS|$LOCK_HELD"; t_boxes_stand_alone "$(cat "$HOME/out")"
+}
+
+# Somebody completes Seerr's setup just as the sign-in begins: the sign-in then leaves Seerr alone,
+# and whoever did it may be its administrator
+test_auto_config_does_not_link_the_apps_to_a_seerr_that_somebody_else_set_up() {
+    p_running_ours standalone; p_radarr; p_not_set_up; p_plex_ready; fake_seerr_first_signin
+    eval "p_real_media_api() $(declare -f _media_api | tail -n +2)"
+    _media_api() {
+        fake_http ":12345/api/v1/settings/public" 200 '{"initialized":true,"mediaServerType":1}'
+        p_real_media_api "$@"
+    }
+    local before; before="$(p_sum "$(p_settings)")"
+    _action_auto_config > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 20 "$HOME/out")"
+    local out; out="$(t_shown < "$HOME/out")"
+    t_eq "1" "$(grep -c 'WARNING' <<< "$out")" "warning boxes"
+    t_contains "$out" "Seerr was set up by someone else while this ran"; t_contains "$out" "the apps were not linked"
+    t_contains "$out" "check who its administrator is"; t_contains "$out" '"Auto-Configure Apps Now"'
+    t_eq "$before" "$(p_sum "$(p_settings)")"; p_nothing_changed; t_not_called '/api/v1/auth/'
+    t_eq "0" "$SETTINGS_LOGIN_DEFAULTS"; t_boxes_stand_alone "$(cat "$HOME/out")"
+}
+
+# Seerr gives no usable answer and its settings cannot be read: nothing says whether it is set up
+test_auto_config_refuses_when_nothing_says_whether_seerr_is_set_up() {
+    p_running_ours standalone; p_radarr; p_plex_ready; fake_seerr_first_signin
+    fake_http ":12345/api/v1/settings/public" 500 '{"message":"boom"}'
+    cp "$(p_settings)" "$HOME/.config/seerr/settings.old.json"; echo '{broken' > "$(p_settings)"
+    p_terminal
+    ( trap _cleanup EXIT; _action_auto_config < <(printf 'y\n') ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    local out; out="$(t_shown < "$HOME/out")"
+    t_contains "$out" "Could not tell whether Seerr is set up"; t_contains "$out" "Nothing was changed."
+    # Nothing was asked, and nothing was sent
+    [[ "$out" != *"Use settings.old.json instead?"* ]] || _t_die "a question was asked"
+    t_eq "{broken" "$(cat "$(p_settings)")"; p_nothing_changed; t_not_called '/api/v1/auth/'
+}
+
+# A Seerr that was set up before this ran keeps the login options that were chosen in it
+test_auto_config_writes_no_login_options_to_a_seerr_that_was_set_up_before() {
+    p_running_ours standalone; p_radarr; p_edit '.main.localLogin = true | .main.newPlexLogin = true'
+    _action_auto_config > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_eq "KEY1" "$(jq -r '.radarr[0].apiKey' "$(p_settings)")"; t_eq 'true|null|true' "$(p_login_options)"
+    t_eq "" "$(grep -E 'Login' "$HOME/out" || true)" "what was said of the login options"
+}
+
+# The settings a working copy is made of get the login options only while the run says so
+test_auto_config_compute_writes_the_login_options_only_when_told() {
+    p_running_ours standalone; p_no_apps
+    _auto_config_compute 0 1 "$(p_settings)" "$HOME/work.json"; t_eq 0 "$?"
+    t_eq 'null|null|null' "$(jq -r '[.main.localLogin, .main.mediaServerLogin, .main.newPlexLogin] | map(tostring) | join("|")' "$HOME/work.json")"
+    SETTINGS_LOGIN_DEFAULTS=1
+    _auto_config_compute 0 1 "$(p_settings)" "$HOME/work.json"; t_eq 0 "$?"
+    t_eq 'false|true|false' "$(jq -r '[.main.localLogin, .main.mediaServerLogin, .main.newPlexLogin] | map(tostring) | join("|")' "$HOME/work.json")"
+}
+# --- An existing setup that is to be set aside ----------------------------------
+# Only "Reinstall / Update" sets the setup in the app folder aside, as it builds Seerr anew. The two
+# actions that do not build are about the Seerr in use, and end before anything is asked or touched.
+
+# The action ended saying so, and nothing was changed  $1 = p_tree before  $2 = p_data_tree before
+p_refused_to_set_aside() {
+    local out; out="$(t_shown < "$HOME/out")"
+    t_contains "$out" '"Use the existing setup" is not ticked under "Media Server"'
+    t_contains "$out" "$HOME/seerr/config"; t_contains "$out" '"Reinstall / Update"'
+    t_contains "$out" "tick the choice again"; t_contains "$out" "Nothing was changed."
+    t_eq "$1" "$(p_tree)"; t_eq "$2" "$(p_data_tree)"; p_nothing_changed
+    t_eq "active" "$(systemctl --user is-active seerr)"; t_eq "PORT=2725" "$(cat "$HOME/seerr/env.conf")"
+    t_nofile "$HOME/.config/systemd/user/seerr-proxy.service"
+}
+
+test_proxy_refuses_an_existing_setup_that_is_to_be_set_aside() {
+    p_running_base; p_terminal; p_ombi_on; MEDIA_USE_EXISTING=0
+    local before data; before="$(p_tree)"; data="$(p_data_tree)"
+    ( trap _cleanup EXIT; _action_proxy < <(printf 'y\ny\n') ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    p_refused_to_set_aside "$before" "$data"
+    # Before Ombi is asked about: a yes would be of no use
+    t_eq "" "$(grep -F 'Ombi' "$HOME/out" || true)" "what was said of Ombi"
+}
+
+test_auto_config_refuses_an_existing_setup_that_is_to_be_set_aside() {
+    p_running_base; p_radarr; MEDIA_USE_EXISTING=0
+    # Before Seerr's setup is looked at: this one says that it is not set up, and that is not the reason
+    fake_http ":2725/api/v1/settings/public" 200 '{"initialized":false,"mediaServerType":4}'
+    local before data; before="$(p_tree)"; data="$(p_data_tree)"
+    ( trap _cleanup EXIT; _action_auto_config ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    p_refused_to_set_aside "$before" "$data"
+    t_eq "" "$(grep -E 'Seerr is not set up yet|Radarr: added' "$HOME/out" || true)"; t_not_called '/api/v1/auth/'
+}
+
+# Ticked, which is what a run starts with, both carry the setup over as they always did
+test_proxy_carries_the_existing_setup_over_while_it_is_ticked() {
+    t_eq "1" "$MEDIA_USE_EXISTING" "the choice a run starts with"
+    p_running_base; MEDIA_USE_EXISTING=1
+    _action_proxy > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_eq "fx_base" "$(cat "$HOME/.config/seerr/db/db.sqlite3")"; t_contains "$(cat "$(p_settings)")" "SEERRKEY"
+    t_eq "fx_base" "$(cat "$HOME"/seerr/config.adopted-*/db/db.sqlite3)"; t_eq "1" "$MEDIA_USE_EXISTING"
+}
+test_auto_config_carries_the_existing_setup_over_while_it_is_ticked() {
+    t_eq "1" "$MEDIA_USE_EXISTING" "the choice a run starts with"
+    p_running_base; p_radarr; MEDIA_USE_EXISTING=1
+    _action_auto_config > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_eq "KEY1" "$(jq -r '.radarr[0].apiKey' "$(p_settings)")"; t_eq "fx_base" "$(cat "$HOME/.config/seerr/db/db.sqlite3")"
+    t_eq "fx_base" "$(cat "$HOME"/seerr/config.adopted-*/db/db.sqlite3)"; t_eq "1" "$MEDIA_USE_EXISTING"
+}
+
+# Data in the app folder that Seerr does not use is no setup to choose about: neither action is
+# refused for it, and it is set aside as it always was
+test_proxy_sets_unused_data_aside_whatever_was_chosen() {
+    fx_base_after_proxy; fake_unit seerr.service active enabled 4242 0; p_route; p_answers 2725; MEDIA_USE_EXISTING=0
+    local used; used="$(p_sum "$HOME/.config/seerr/db/db.sqlite3")"
+    _action_proxy > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_eq "$used" "$(p_sum "$HOME/.config/seerr/db/db.sqlite3")"
+    t_eq "fx_base_after_proxy" "$(cat "$HOME"/seerr/config.unused-*/db/db.sqlite3)"
+    t_contains "$(cat "$HOME/out")" "was not in use"; t_eq "" "$(grep -E 'was not used|is not ticked' "$HOME/out" || true)"
+}
+
+# --- A refusal after this run's sign-in ------------------------------------------
+# Once the sign-in of this run has set Seerr up, an action that ends without linking the apps has
+# changed something, and says so.
+
+test_auto_config_refused_after_its_sign_in_says_that_seerr_was_set_up() {
+    p_running_ours standalone; p_radarr; p_not_set_up; p_plex_ready; fake_seerr_first_signin
+    _action_settings_same() { return 2; }
+    ( trap _cleanup EXIT; _action_auto_config ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    local out; out="$(t_shown < "$HOME/out")"
+    t_contains "$out" "Seerr is set up with Plex"; t_contains "$out" "The new settings could not be worked out"
+    t_contains "$out" "Seerr was set up, and nothing else was changed."
+    [[ "$out" != *"Nothing was changed."* ]] || _t_die "it says that nothing was changed"
+    t_eq "true|0" "$(jq -r '[.public.initialized, (.radarr | length)] | map(tostring) | join("|")' "$(p_settings)")"
+    t_eq "" "$(_backup_list)"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+}
+
+test_auto_config_that_cannot_back_up_after_its_sign_in_says_that_seerr_was_set_up() {
+    p_running_ours standalone; p_radarr; p_not_set_up; p_plex_ready; fake_seerr_first_signin
+    _backup_create() { return 1; }
+    ( trap _cleanup EXIT; _action_auto_config ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    local out; out="$(t_shown < "$HOME/out")"
+    t_contains "$out" "Could not make a backup. Seerr was set up, and nothing else was changed."
+    [[ "$out" != *"Nothing was changed."* ]] || _t_die "it says that nothing was changed"
+    t_eq "0" "$(jq -r '.radarr | length' "$(p_settings)")"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
+}
+
+# The same when the sign-in was made by what called the action, as after an install
+test_auto_config_refused_after_the_sign_in_of_an_install_says_that_seerr_was_set_up() {
+    p_running_ours standalone; p_radarr; MEDIA_BOOTSTRAPPED=1
+    _action_settings_same() { return 2; }
+    ( trap _cleanup EXIT; _action_auto_config ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    local out; out="$(t_shown < "$HOME/out")"
+    t_contains "$out" "Seerr was set up, and nothing else was changed."
+    [[ "$out" != *"Nothing was changed."* ]] || _t_die "it says that nothing was changed"
+    p_nothing_changed
+}
+
+# Without a sign-in of this run a refusal says what it always said, and so does the next action
+test_auto_config_refused_without_a_sign_in_says_that_nothing_was_changed() {
+    p_running_ours standalone; p_radarr
+    _action_settings_same() { return 2; }
+    ( trap _cleanup EXIT; _action_auto_config ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    local out; out="$(t_shown < "$HOME/out")"
+    t_contains "$out" "Nothing was changed."; t_eq "" "$(grep -F 'Seerr was set up' <<< "$out" || true)"
+    p_nothing_changed
+}
+
+# A Seerr that says it is not set up was not set up, whatever a sign-in before it did
+test_auto_config_of_a_seerr_that_is_not_set_up_does_not_say_that_it_was_set_up() {
+    p_running_ours standalone; p_radarr; p_not_set_up; MEDIA_BOOTSTRAPPED=1
+    ( trap _cleanup EXIT; _action_auto_config ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    local out; out="$(t_shown < "$HOME/out")"
+    t_contains "$out" "Seerr is not set up yet, so the apps were not linked."
+    t_contains "$out" "Nothing was changed."; t_eq "" "$(grep -F 'Seerr was set up' <<< "$out" || true)"
+    p_nothing_changed
+}
+
+# An action that linked the apps after its sign-in leaves nothing behind for a later refusal to say
+test_auto_config_that_linked_the_apps_leaves_no_word_of_its_sign_in_behind() {
+    p_running_ours standalone; p_radarr; p_not_set_up; p_plex_ready; fake_seerr_first_signin
+    _action_auto_config > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 20 "$HOME/out")"
+    t_eq "" "$FAIL_KEPT_CHANGE" "what a later refusal would say"
+    ( _fail "Could not do it. Nothing was changed." ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(t_shown < "$HOME/out")" "Could not do it. Nothing was changed."
 }

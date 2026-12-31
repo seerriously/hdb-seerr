@@ -78,7 +78,8 @@ test_menu_shows_a_notice_when_a_quick_check_fails() {
     fake_unit seerr.service inactive enabled
     _menu < <(printf 'q') > "$HOME/out"
     t_contains "$(cat "$HOME/out")" "Problems found: open Status / Help"
-    t_not_called '^curl '
+    # The one request of a menu asks Seerr whether it is set up: no check makes one
+    t_eq "" "$(grep '^curl ' "$HOME/.fake/calls" | grep -v '/api/v1/settings/public$')"
 }
 
 test_menu_offers_restore_only_with_a_backup() {
@@ -101,6 +102,7 @@ test_menu_lists_auto_configure_when_the_one_rule_for_it_says_so() {
         if [[ "$(cat "$HOME/out")" == *"Auto-Configure Apps Now"* ]]; then echo listed; else echo absent; fi
     }
     _t_opens() {
+        _detect > /dev/null 2>&1
         if _menu_opens_with_auto_config; then echo listed; else echo absent; fi
     }
     t_eq "absent absent" "$(_t_listed) $(_t_opens)" "no app found"
@@ -164,32 +166,31 @@ s_widest_row() {
 
 test_menu_rows_are_counted_for_both_drawings() {
     # The smallest menu lists 5 actions; the largest 8, with the proxy, an app to link and a problem.
-    # The proxy option brings a row of its own with it, the option "Subnet Everywhere": full, 18 rows
-    # of frame, the 8 actions, and one row each for that option, the apps option and the problem
-    t_eq 23 "$(_menu_rows full 5 0 0 0 0)"
-    t_eq 29 "$(_menu_rows full 8 1 1 1 0)"
-    t_eq 31 "$(_menu_rows full 8 1 1 1 2)" "two actions that run on into a second row"
-    t_eq 25 "$(_menu_rows full 6 1 0 0 0)" "the smallest with the proxy: 6 actions and the row of its option"
-    # Compact, 10 rows of frame, the actions, the apps option and the problem, and with the proxy
+    # The proxy option brings a row of its own with it, the option "Subnet Everywhere": full, 19 rows
+    # of frame, of which one is the row "Media Server", the 8 actions, and one row each for that
+    # option, the apps option and the problem
+    t_eq 24 "$(_menu_rows full 5 0 0 0 0)"
+    t_eq 30 "$(_menu_rows full 8 1 1 1 0)"
+    t_eq 32 "$(_menu_rows full 8 1 1 1 2)" "two actions that run on into a second row"
+    t_eq 26 "$(_menu_rows full 6 1 0 0 0)" "the smallest with the proxy: 6 actions and the row of its option"
+    # Compact, 11 rows of frame, the actions, the apps option and the problem, and with the proxy
     # two rows: the Ombi notice and the option "Subnet Everywhere"
-    t_eq 15 "$(_menu_rows compact 5 0 0 0 0)"
-    t_eq 22 "$(_menu_rows compact 8 1 1 1 0)"
-    t_eq 22 "$(_menu_rows compact 8 1 1 1 2)" "the compact drawing lets no action run on"
-    t_eq 18 "$(_menu_rows compact 6 1 0 0 0)"
-    t_eq 16 "$(_menu_rows compact 5 0 1 0 0)" "the apps option alone is one row"
+    t_eq 16 "$(_menu_rows compact 5 0 0 0 0)"
+    t_eq 23 "$(_menu_rows compact 8 1 1 1 0)" "the largest fits 24 rows"
+    t_eq 23 "$(_menu_rows compact 8 1 1 1 2)" "the compact drawing lets no action run on"
+    t_eq 19 "$(_menu_rows compact 6 1 0 0 0)"
+    t_eq 17 "$(_menu_rows compact 5 0 1 0 0)" "the apps option alone is one row"
     t_eq full "$(_menu_layout 24 5 0 0 0 0)" "the smallest fits 24 rows as it is"
-    t_eq full "$(_menu_layout 24 5 0 0 0 1)" "and with one action that runs on"
-    t_eq compact "$(_menu_layout 24 5 0 0 0 2)" "but not with two"
-    t_eq full "$(_menu_layout 24 6 0 0 0 0)" "one action more still fits"
-    t_eq compact "$(_menu_layout 24 6 0 0 0 1)" "but not when an action runs on as well"
-    t_eq compact "$(_menu_layout 24 7 0 0 0 0)" "nor do two actions more"
+    t_eq compact "$(_menu_layout 24 5 0 0 0 1)" "but not with an action that runs on"
+    t_eq full "$(_menu_layout 25 5 0 0 0 1)"
+    t_eq compact "$(_menu_layout 24 6 0 0 0 0)" "nor with one action more"
     t_eq compact "$(_menu_layout 24 8 1 1 1 0)"
     t_eq full "$(_menu_layout 50 5 0 0 0 2)"
     t_eq full "$(_menu_layout 50 8 1 1 1 3)"
-    t_eq full "$(_menu_layout 29 8 1 1 1 0)" "the largest fits 29 rows as it is"
-    t_eq compact "$(_menu_layout 28 8 1 1 1 0)"
-    t_eq compact "$(_menu_layout 24 6 1 0 0 0)" "with the proxy on, 24 rows take the compact drawing"
-    t_eq full "$(_menu_layout 25 6 1 0 0 0)"
+    t_eq full "$(_menu_layout 30 8 1 1 1 0)" "the largest fits 30 rows as it is"
+    t_eq compact "$(_menu_layout 29 8 1 1 1 0)"
+    t_eq compact "$(_menu_layout 25 6 1 0 0 0)" "with the proxy on, 25 rows take the compact drawing"
+    t_eq full "$(_menu_layout 26 6 1 0 0 0)"
 }
 
 test_actions_too_wide_for_the_terminal_are_counted_as_two_rows() {
@@ -237,15 +238,15 @@ test_the_disclaimer_of_the_menu_is_the_box_of_a_warning() {
     s_term 40 50
     _menu < <(printf 'q') > "$HOME/out"
     t_contains "$(s_drawing | sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g')" "  ${G_VT}  ${G_BULLET} Community script — unsupported by official Seerr / Swizzin teams."
-    t_eq 23 "$(($(s_drawing | wc -l) + 1))"
+    t_eq 24 "$(($(s_drawing | wc -l) + 1))"
 }
 
-# The smallest menu fits 24 rows of 80 columns as it is: 23 rows, and one more for the one action
+# The smallest menu fits 25 rows of 80 columns as it is: 24 rows, and one more for the one action
 # that is too wide for 80 columns
-test_smallest_menu_fits_24_rows_of_80_columns() {
+test_smallest_menu_fits_25_rows_of_80_columns() {
     fx_none
-    s_term 24 80
-    t_eq 23 "$(s_drawn_rows)"
+    s_term 25 80
+    t_eq 24 "$(s_drawn_rows)"
     t_eq "$(_menu_rows full 5 0 0 0 0)" "$(s_drawn_rows)" "the rows counted are the rows drawn"
     t_contains "$(cat "$HOME/out")" "DISCLAIMER"
     # Every line but that one action fits the 80 columns
@@ -257,8 +258,8 @@ test_smallest_menu_fits_24_rows_of_80_columns() {
 # A terminal a row too short for that gets the compact drawing
 test_smallest_menu_is_drawn_compact_on_a_terminal_that_is_too_short() {
     fx_none
-    s_term 23 80
-    t_eq 15 "$(s_drawn_rows)"
+    s_term 24 80
+    t_eq 16 "$(s_drawn_rows)"
     t_eq "$(_menu_rows compact 5 0 0 0 0)" "$(s_drawn_rows)" "the rows counted are the rows drawn"
     (($(s_widest_row) < 80)) || _t_die "a line is $(s_widest_row) columns wide and runs on"
     local out
@@ -273,7 +274,7 @@ test_smallest_menu_is_drawn_compact_on_a_terminal_that_is_too_short() {
 test_largest_menu_fits_24_rows_of_80_columns_with_its_notice() {
     s_largest_menu
     s_term 24 80
-    t_eq 22 "$(s_drawn_rows)"
+    t_eq 23 "$(s_drawn_rows)"
     t_eq "$(_menu_rows compact 8 1 1 1 0)" "$(s_drawn_rows)" "the rows counted are the rows drawn"
     (($(s_widest_row) < 80)) || _t_die "a line is $(s_widest_row) columns wide and runs on"
     (($(wc -l < "$HOME/out") <= 24)) || _t_die "more than 24 lines were printed: $(wc -l < "$HOME/out")"
@@ -283,7 +284,7 @@ test_largest_menu_fits_24_rows_of_80_columns_with_its_notice() {
     t_contains "$out" "Problems found: open Status / Help"
     for title in "Install Seerr" "Reinstall / Update" "Configure Subpath Proxy" "Auto-Configure Apps Now" \
         "Status / Help" "Restore Backup" "Uninstall Seerr" "Exit" "Use Ombi Subpath Proxy" \
-        "Auto-Configure Apps " "Subnet Everywhere" " s " "1-8" "Remove Seerr; choose what else goes"; do
+        "Auto-Configure Apps " "Subnet Everywhere" " s " "Media Server" " m " "Remove Seerr; choose what else goes"; do
         t_contains "$out" "$title"
     done
     [[ "$out" != *"Clean Start"* ]] || _t_die "the menu still lists Clean Start"
@@ -298,16 +299,16 @@ test_largest_menu_fits_24_rows_of_80_columns_with_its_notice() {
 
 test_menu_is_drawn_as_it_is_where_it_fits() {
     fx_none
-    # One action of the smallest menu is too wide for 80 columns: 23 rows and 1 more
-    s_term 23 80
-    t_eq 15 "$(s_drawn_rows)" "a row short"
+    # One action of the smallest menu is too wide for 80 columns: 24 rows and 1 more
     s_term 24 80
-    t_eq 23 "$(s_drawn_rows)"
+    t_eq 16 "$(s_drawn_rows)" "a row short"
+    s_term 25 80
+    t_eq 24 "$(s_drawn_rows)"
     (($(s_drawing | wc -l) + 1 + $(_menu_wrapped_rows 80 "Build latest release on standalone URL:port" \
         "Update to latest release, keep settings & repair units" "Check every part and explain any problem" \
-        "Remove Seerr; choose what else goes" "Quit installer") == 24)) || _t_die "the full drawing is not 24 rows"
-    s_term 23 100
-    t_eq 23 "$(s_drawn_rows)" "wide enough for every action"
+        "Remove Seerr; choose what else goes" "Quit installer") == 25)) || _t_die "the full drawing is not 25 rows"
+    s_term 24 100
+    t_eq 24 "$(s_drawn_rows)" "wide enough for every action"
     t_eq "$(_menu_rows full 5 0 0 0 0)" "$(s_drawn_rows)" "the rows counted are the rows drawn"
     local out
     out="$(cat "$HOME/out")"
@@ -315,13 +316,13 @@ test_menu_is_drawn_as_it_is_where_it_fits() {
     t_contains "$out" "Press [o] below"
     t_contains "$out" "Update to latest release, keep settings & repair units"
     s_term 50 80
-    t_eq 23 "$(s_drawn_rows)" "and no taller on a tall terminal"
+    t_eq 24 "$(s_drawn_rows)" "and no taller on a tall terminal"
 }
 
 test_largest_menu_is_drawn_as_it_is_on_a_tall_terminal() {
     s_largest_menu
     s_term 50 80
-    t_eq 29 "$(s_drawn_rows)"
+    t_eq 30 "$(s_drawn_rows)"
     t_eq "$(_menu_rows full 8 1 1 1 0)" "$(s_drawn_rows)" "the rows counted are the rows drawn"
     local out
     out="$(cat "$HOME/out")"
@@ -422,20 +423,20 @@ test_menu_with_the_proxy_on_fits_24_rows_of_80_columns() {
     local drawing rows
     drawing="$(< "$HOME/out")"; drawing="${drawing%$'\033[J'*}"; drawing="${drawing##*$'\033[J'}"
     rows="$(($(printf '%s' "$drawing" | wc -l) + 1))"
-    t_eq 18 "$rows"; t_eq "$(_menu_rows compact 6 1 0 0 0)" "$rows" "the rows counted are the rows drawn"
+    t_eq 19 "$rows"; t_eq "$(_menu_rows compact 6 1 0 0 0)" "$rows" "the rows counted are the rows drawn"
     (($(printf '%s' "$drawing" | s_widest) < 80)) || _t_die "a line is $(printf '%s' "$drawing" | s_widest) columns wide and runs on"
     t_contains "$drawing" "Subnet Everywhere"; t_contains "$drawing" "Subnet"; t_contains "$drawing" "installs Ombi if missing"
     # Ticked, it is no larger and no wider
     _menu < <(printf 'osq') > "$HOME/out"
     drawing="$(< "$HOME/out")"; drawing="${drawing%$'\033[J'*}"; drawing="${drawing##*$'\033[J'}"
-    t_eq 18 "$(($(printf '%s' "$drawing" | wc -l) + 1))"
+    t_eq 19 "$(($(printf '%s' "$drawing" | wc -l) + 1))"
     (($(printf '%s' "$drawing" | s_widest) < 80)) || _t_die "ticked, a line is $(printf '%s' "$drawing" | s_widest) columns wide"
     # On a terminal with the rows for it the full drawing has one row more than without the option
     s_term 50 100
     _menu < <(printf 'oq') > "$HOME/out"
     drawing="$(< "$HOME/out")"; drawing="${drawing%$'\033[J'*}"; drawing="${drawing##*$'\033[J'}"
     rows="$(($(printf '%s' "$drawing" | wc -l) + 1))"
-    t_eq 25 "$rows"; t_eq "$(_menu_rows full 6 1 0 0 0)" "$rows" "the rows counted are the rows drawn"
+    t_eq 26 "$rows"; t_eq "$(_menu_rows full 6 1 0 0 0)" "$rows" "the rows counted are the rows drawn"
     t_contains "$drawing" "DISCLAIMER & OMBI NOTICE"; t_contains "$drawing" "Subnet Everywhere"
 }
 
@@ -443,13 +444,15 @@ test_menu_with_the_proxy_on_fits_24_rows_of_80_columns() {
 test_largest_menu_with_the_subnet_option_on_fits_24_rows_of_80_columns() {
     s_largest_menu; echo 'SUBNET_ALL=1' >> "$HOME/.config/seerr/install.conf"
     s_term 24 80
-    t_eq 22 "$(s_drawn_rows)"
+    t_eq 23 "$(s_drawn_rows)"
     (($(s_widest_row) < 80)) || _t_die "a line is $(s_widest_row) columns wide and runs on"
     (($(wc -l < "$HOME/out") <= 24)) || _t_die "more than 24 lines were printed: $(wc -l < "$HOME/out")"
     t_eq 3 "$(s_drawing | grep -ac '\[x\]')"; t_eq 3 "$(s_drawing | grep -ac ' ON ')"
-    # The key bar names every key, on one row
+    # The key bar names the key of every option, on one row: with all of them there is no room left
+    # to say that a number jumps
     local bar; bar="$(s_drawing | tail -n 1)"
-    for key in " o " " a " " s " " Enter " " 1-8 " " q "; do t_contains "$bar" "$key"; done
+    for key in " o " " a " " s " " m " " Enter " " q "; do t_contains "$bar" "$key"; done
+    [[ "$bar" != *Jump* ]] || _t_die "the key bar still says that a number jumps"
 }
 
 # Run a whole run as at a terminal with the menu as it is, in which "Configure Subpath Proxy" is a
@@ -1498,4 +1501,315 @@ test_a_run_that_ends_on_the_alternate_screen_leaves_it() {
     t_eq "0 0" "$(s_count "$S_ALT_ON") $(s_count "$S_ALT_OFF")" "not on the alternate screen"
     ( trap _cleanup EXIT; _menu < <(printf 'q'); exit 0 ) > "$HOME/out" 2>&1; t_eq 0 "$?"
     t_eq "1 1" "$(s_count "$S_ALT_ON") $(s_count "$S_ALT_OFF")" "left once, by the menu"
+}
+
+# --- The media server ----------------------------------------------------------
+
+# A media server of the host that runs  $1 = plex | jellyfin | emby
+s_media_ready() {
+    fake_media "$1" 9030 active enabled
+}
+
+# Plex's settings with the token of its account in them
+s_plex_token() {
+    mkdir -p "$HOME/.plex/config"
+    printf '<?xml version="1.0" encoding="utf-8"?>\n<Preferences MachineIdentifier="abc-123" PlexOnlineToken="abcdefghij0123456789" AcceptedEULA="1"/>\n' \
+        > "$HOME/.plex/config/Preferences.xml"
+}
+
+# An install of this script whose Seerr nobody has set up, with an app to link and the option to
+# link the apps recorded as on
+s_not_set_up_with_an_app() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; fake_seerr_listens
+    printf '%s\n' '{"main":{"apiKey":"SEERRKEY"},"public":{"initialized":false}}' > "$HOME/.config/seerr/settings.json"
+    _detect_installed_apps_label() { echo "Radarr"; }
+    sed -i 's/^AUTO_CONFIG_APPS=0$/AUTO_CONFIG_APPS=1/' "$HOME/.config/seerr/install.conf"
+}
+
+# Print the row "Media Server" of the drawing the menu made last, as a terminal shows it
+s_media_row() {
+    s_last_drawing | t_shown | grep -a 'Media Server' || true
+}
+
+# Print the key bar of the drawing the menu made last, as a terminal shows it
+s_key_bar() {
+    s_last_drawing | t_shown | tail -n 1
+}
+
+# Print what the drawing the menu made last shows of the apps: its option, its key and its action
+s_apps_shown() {
+    local drawing shown=""
+    drawing="$(s_last_drawing | t_shown)"
+    [[ "$drawing" != *"Auto-Configure Apps  "* ]] || shown+="option "
+    [[ "$(tail -n 1 <<< "$drawing")" != *" a  Apps"* ]] || shown+="key "
+    [[ "$drawing" != *"Auto-Configure Apps Now"* ]] || shown+="action "
+    printf '%s\n' "${shown% }"
+}
+
+# The row is the last under OPTIONS in both drawings, and says what will happen
+test_the_menu_has_a_row_for_the_media_server_in_both_drawings() {
+    local size
+    for size in 50 20; do
+        s_term "$size" 80
+        fx_none
+        _menu < <(printf 'q') > "$HOME/out"
+        t_eq "     $G_RING  Media Server   none found: apps wait for your setup    m " "$(s_media_row)" "$size rows, nothing installed"
+        t_contains "$(s_last_drawing)" "${C_AMBER} $G_RING ${C_RESET}"
+        # Under the last option, above the actions
+        t_contains "$(s_last_drawing | t_shown)" "Use Ombi Subpath Proxy       ($OMBI_BASE_PATH)    OFF   o "$'\n'"     $G_RING  Media Server"
+        t_contains "$(s_last_drawing | t_shown)" "    m "$'\n\n'"  ACTIONS"
+        _menu < <(printf 'oq') > "$HOME/out"
+        t_contains "$(s_last_drawing | t_shown)" "  s "$'\n'"     $G_RING  Media Server"
+    done
+    for size in 50 20; do
+        s_term "$size" 80
+        # shellcheck disable=SC2034 # read by seerr.sh
+        MEDIA_DETECTED=0
+        s_media_ready plex; s_plex_token
+        _menu < <(printf 'q') > "$HOME/out"
+        t_eq "     $G_DOT  Media Server   Plex  signs in by itself    m " "$(s_media_row)" "$size rows, Plex with its token"
+        t_contains "$(s_last_drawing)" "${C_GREEN} $G_DOT ${C_RESET}"
+        t_contains "$(s_last_drawing)" "${C_BOLD}${C_GREEN}Plex${C_RESET}"
+        [[ "$(cat "$HOME/out")" != *abcdefghij0123456789* ]] || _t_die "the token was printed"
+    done
+    rm -rf "$HOME/.plex" "$HOME/.install"
+    # shellcheck disable=SC2034 # read by seerr.sh
+    MEDIA_DETECTED=0
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; fake_seerr_listens
+    for size in 50 20; do
+        s_term "$size" 80
+        _menu < <(printf 'q') > "$HOME/out"
+        t_eq "     $G_DOT  Media Server   Seerr is set up    m " "$(s_media_row)" "$size rows, Seerr is set up"
+    done
+    # Seerr names its server itself
+    fake_http /api/v1/settings/public 200 '{"initialized":true,"mediaServerType":2}'
+    _menu < <(printf 'q') > "$HOME/out"
+    t_eq "     $G_DOT  Media Server   Jellyfin  Seerr is set up    m " "$(s_media_row)"
+}
+
+# The longest thing the row says leaves it short of the last column
+test_the_row_for_the_media_server_is_never_wider_than_77_columns() {
+    fx_none; s_term 24 80
+    _media_menu_label() {
+        # shellcheck disable=SC2034 # read by seerr.sh
+        MEDIA_LABEL_NAME="Existing setup" MEDIA_LABEL_TEXT="not finished: Jellyfin signs in." MEDIA_LABEL_OK=1
+    }
+    _menu < <(printf 'q') > "$HOME/out"
+    t_contains "$(s_media_row)" "Existing setup  not finished: Jellyfin signs in.    m "
+    t_eq 77 "$(s_media_row | s_widest)"
+}
+
+# The apps are linked only once Seerr has an administrator. Until one is there or will be made, the
+# option, its key and its action are not in the menu, and the row for the media server says why.
+test_the_apps_option_is_hidden_until_the_apps_may_be_linked() {
+    s_not_set_up_with_an_app
+    s_media_ready jellyfin
+    _menu < <(printf 'q') > "$HOME/out"
+    t_eq "" "$(s_apps_shown)" "Seerr is not set up, and there is no password"
+    t_contains "$(s_media_row)" "Jellyfin  no password: apps wait for your setup"
+    t_eq "1" "$AUTO_CONFIG_APPS" "the tick is kept while its row is hidden"
+    # Its key does nothing: nothing is drawn again, and the tick stays
+    _menu < <(printf 'aA\n') > "$HOME/out"
+    t_eq "1 install" "$AUTO_CONFIG_APPS $MENU_ACTION"; t_eq 1 "$(s_count $'\033[J')" "drawings"
+    _menu "" 0 < <(printf 'a\n') > "$HOME/out"
+    t_eq "0" "$AUTO_CONFIG_APPS" "nor does it tick"
+    # A sign-in that is ready: a password
+    # shellcheck disable=SC2034 # read by seerr.sh
+    MEDIA_USER="admin" MEDIA_PASSWORD="secret"
+    _menu < <(printf 'q') > "$HOME/out"
+    t_eq "option key action" "$(s_apps_shown)" "a sign-in is ready"
+    t_contains "$(s_media_row)" "Jellyfin  signs in with your password"
+    t_contains "$(s_last_drawing | t_shown | grep -a 'Auto-Configure Apps  ')" "[x]"
+    _menu < <(printf 'a\n') > "$HOME/out"
+    t_eq "0" "$AUTO_CONFIG_APPS" "and its key ticks"; t_eq "option key" "$(s_apps_shown)"
+    # Seerr is set up: the password is not needed, and is not kept
+    fake_http /api/v1/settings/public 200 '{"initialized":true,"mediaServerType":2}'
+    _menu < <(printf 'q') > "$HOME/out"
+    t_eq "" "$MEDIA_PASSWORD"
+    t_eq "option key action" "$(s_apps_shown)" "Seerr is set up"
+    t_contains "$(s_media_row)" "Jellyfin  Seerr is set up"
+}
+
+# A Plex that is ready and whose token can be read is a sign-in that is ready
+test_the_apps_option_is_shown_when_plex_signs_in_by_itself() {
+    s_not_set_up_with_an_app
+    s_media_ready plex
+    _menu < <(printf 'q') > "$HOME/out"
+    t_eq "" "$(s_apps_shown)" "no token"
+    t_contains "$(s_media_row)" "Plex  no token found: apps wait for your setup"
+    s_plex_token
+    _menu < <(printf 'q') > "$HOME/out"
+    t_eq "option key action" "$(s_apps_shown)"
+    # Without an app to link there is nothing to show, whatever the sign-in
+    _detect_installed_apps_label() { :; }
+    _menu < <(printf 'a\n') > "$HOME/out"
+    t_eq "" "$(s_apps_shown)"; t_eq "0" "$AUTO_CONFIG_APPS"
+}
+
+# The tick comes back as it was when the row does: what the menu hands on is the tick
+test_the_tick_of_the_apps_option_survives_while_its_row_is_hidden() {
+    s_not_set_up_with_an_app
+    s_media_ready jellyfin
+    _action_status() { echo "STATUS PAGE"; }
+    _menu_until_action < <(printf 'ajj\nqk\n') > "$HOME/out"
+    t_eq "1 reinstall" "$AUTO_CONFIG_APPS $MENU_ACTION" "over Status / Help and back"
+    _menu "" 0 < <(printf '\n') > "$HOME/out"; t_eq "0" "$AUTO_CONFIG_APPS" "a tick that was taken away stays away"
+    # The menu comes back with the row: ticked as it was
+    # shellcheck disable=SC2034 # read by seerr.sh
+    MEDIA_USER="admin" MEDIA_PASSWORD="secret"
+    _menu "" 1 < <(printf 'q') > "$HOME/out"
+    t_contains "$(s_last_drawing | t_shown | grep -a 'Auto-Configure Apps  ')" "[x]"
+    _menu "" 0 < <(printf 'q') > "$HOME/out"
+    t_contains "$(s_last_drawing | t_shown | grep -a 'Auto-Configure Apps  ')" "[ ]"
+}
+
+# Status / Help names "Auto-Configure Apps Now" only while the menu lists it
+test_what_names_the_action_for_the_apps_follows_the_gate() {
+    s_not_set_up_with_an_app; _detect
+    s_media_ready plex
+    if _menu_opens_with_auto_config; then _t_die "named while the apps wait for the setup"; fi
+    t_eq 'run "Reinstall / Update", which offers to use settings.old.json in place of settings.json' "$(_chk_fix_old_settings)"
+    s_plex_token
+    _menu_opens_with_auto_config || _t_die "not named though a sign-in is ready"
+    t_contains "$(_chk_fix_old_settings)" 'run "Auto-Configure Apps Now"'
+    rm -rf "$HOME/.plex"
+    if _menu_opens_with_auto_config; then _t_die "named without a token"; fi
+    fake_http /api/v1/settings/public 200 '{"initialized":true}'
+    _menu_opens_with_auto_config || _t_die "not named though Seerr is set up"
+}
+
+# m opens the screen for the media server inside the menu's screen. Whatever is done there, the
+# menu comes back, with the highlight where it was and the row saying what was chosen.
+test_m_opens_the_screen_for_the_media_server_and_the_menu_comes_back() {
+    s_not_set_up_with_an_app
+    s_media_ready plex; s_media_ready jellyfin; s_plex_token
+    # Down to "Reinstall / Update", the screen, down to Jellyfin, Space, Tab to the password, the
+    # password, Enter for the screen, Enter for the menu
+    _menu < <(printf 'jm\033[B \t\tsecret\n\n') > "$HOME/out"
+    t_eq "reinstall" "$MENU_ACTION" "the highlight is on the action it was on"
+    # shellcheck disable=SC2153 # set by seerr.sh
+    t_eq "jellyfin 1 secret" "$MEDIA_CHOICE $MEDIA_CHOICE_BY_USER $MEDIA_PASSWORD"
+    t_contains "$(cat "$HOME/out")" "Seerr's first sign-in becomes its administrator"
+    t_contains "$(s_media_row)" "Jellyfin  signs in with your password"
+    t_eq "1 1" "$(s_count "$S_ALT_ON") $(s_count "$S_ALT_OFF")" "a screen inside the menu's screen"
+    [[ "$(cat "$HOME/out")" != *secret* ]] || _t_die "the password was printed"
+    # The capital, and a cancel: the menu comes back all the same, with everything as it was. (A
+    # newline that comes with Esc is read as part of that key, so one more is the Enter.)
+    _menu < <(printf 'jjM \033\n\n') > "$HOME/out"
+    t_eq "auto_config jellyfin secret" "$MENU_ACTION $MEDIA_CHOICE $MEDIA_PASSWORD"
+    t_contains "$(s_media_row)" "Jellyfin  signs in with your password"
+    # The server switched off on the screen: the row says so
+    _menu < <(printf 'm \nq') > "$HOME/out"
+    t_eq "none" "$MEDIA_CHOICE"
+    t_eq "     $G_RING  Media Server   none chosen: apps wait for your setup    m " "$(s_media_row)"
+    # Input that ends on the screen ends the menu through Exit
+    _menu < <(printf 'm') > "$HOME/out"
+    t_eq "exit" "$MENU_ACTION"
+}
+
+# A password typed on the screen opens the gate at once: the option for the apps is in the menu
+# that comes back
+test_a_password_typed_on_the_screen_opens_the_gate_at_once() {
+    s_not_set_up_with_an_app
+    s_media_ready jellyfin
+    _menu < <(printf 'jjmsecret\nq') > "$HOME/out"
+    t_eq "option key action" "$(s_apps_shown)"
+    t_contains "$(s_media_row)" "Jellyfin  signs in with your password"
+    # The first drawing had none of it, and the highlight was on Status / Help, which is now a row down
+    t_eq "" "$(s_drawing | t_shown | grep -a 'Auto-Configure Apps' || true)"
+    MEDIA_PASSWORD=""
+    _menu < <(printf 'jjmsecret\n\n') > "$HOME/out"
+    t_eq "status" "$MENU_ACTION" "the highlight stays on its action when the list grows"
+    # Taken away again on the screen (Tab to the field, Ctrl-U), the gate closes
+    _menu < <(printf 'm\t\t\x15\nq') > "$HOME/out"
+    t_eq "" "$(s_apps_shown)"; t_eq "" "$MEDIA_PASSWORD"
+}
+
+# The password is needed until Seerr has its administrator, and is not kept a menu longer
+test_the_password_is_emptied_once_seerr_is_set_up() {
+    fx_none
+    MEDIA_PASSWORD="secret"
+    _menu < <(printf 'q') > "$HOME/out"; t_eq "secret" "$MEDIA_PASSWORD" "nothing installed"
+    s_not_set_up_with_an_app
+    _menu < <(printf 'q') > "$HOME/out"; t_eq "secret" "$MEDIA_PASSWORD" "Seerr is not set up"
+    fake_http /api/v1/settings/public 200 '{"initialized":true,"mediaServerType":2}'
+    _menu < <(printf 'q') > "$HOME/out"; t_eq "" "$MEDIA_PASSWORD" "Seerr reports that it is set up"
+}
+
+# A Seerr that is set up but will be set aside for an empty one still needs the sign-in
+test_the_password_is_kept_for_a_seerr_that_will_be_set_aside() {
+    fx_base; fake_unit seerr.service inactive enabled
+    # shellcheck disable=SC2034 # read by seerr.sh
+    MEDIA_PASSWORD="secret" MEDIA_USE_EXISTING=0
+    _menu < <(printf 'q') > "$HOME/out"
+    t_eq "1 1 0 secret" "$MEDIA_HAS_EXISTING $MEDIA_SEERR_SET_UP $MEDIA_USE_EXISTING $MEDIA_PASSWORD"
+    MEDIA_USE_EXISTING=1
+    _menu < <(printf 'q') > "$HOME/out"
+    t_eq "" "$MEDIA_PASSWORD" "kept in use: not needed"
+    t_contains "$(s_media_row)" "Existing setup  kept: Seerr is set up there"
+}
+
+# The host is asked for its media servers once in a run, and Seerr once each time the menu opens.
+# No key makes a request.
+test_the_menu_asks_the_host_once_and_seerr_once_each_time_it_opens() {
+    s_not_set_up_with_an_app
+    s_media_ready plex; s_plex_token
+    _s_asked() {
+        printf '%s %s\n' "$(grep -c '^sudo -n box status plex$' "$HOME/.fake/calls")" "$(grep -c '^curl ' "$HOME/.fake/calls")"
+    }
+    _menu < <(printf 'jjkoasxq') > "$HOME/out"
+    t_eq "1 1" "$(_s_asked)" "one menu, eight keys"
+    t_called '^curl .*http://10\.0\.0\.5:12345/api/v1/settings/public$'
+    _menu < <(printf 'oajj\n') > "$HOME/out"
+    t_eq "1 2" "$(_s_asked)" "a second menu"
+    # The screen asks the host again each time it opens, and Seerr never
+    _menu < <(printf 'm\033\nq') > "$HOME/out"
+    t_eq "2 3" "$(_s_asked)" "a third menu, and the screen"
+    t_not_called '^sleep '
+}
+
+# The rows counted are the rows drawn, for the smallest and for the largest menu
+test_the_rows_of_the_menu_are_counted_with_the_row_for_the_media_server() {
+    fx_none
+    s_term 24 80; t_eq 16 "$(s_drawn_rows)"; t_eq "$(_menu_rows compact 5 0 0 0 0)" "$(s_drawn_rows)" "the smallest, 24 rows"
+    s_term 50 80; t_eq 24 "$(s_drawn_rows)"; t_eq "$(_menu_rows full 5 0 0 0 0)" "$(s_drawn_rows)" "the smallest, 50 rows"
+    s_largest_menu
+    s_term 24 80; t_eq 23 "$(s_drawn_rows)"; t_eq "$(_menu_rows compact 8 1 1 1 0)" "$(s_drawn_rows)" "the largest, 24 rows"
+    (($(s_widest_row) < 80)) || _t_die "a line is $(s_widest_row) columns wide and runs on"
+    s_term 50 80; t_eq 30 "$(s_drawn_rows)"; t_eq "$(_menu_rows full 8 1 1 1 0)" "$(s_drawn_rows)" "the largest, 50 rows"
+}
+
+# With an app found whose option is hidden, its row is not counted either
+test_a_hidden_apps_option_takes_no_row() {
+    s_not_set_up_with_an_app
+    loginctl() { echo "Linger=yes"; }
+    s_term 24 80; t_eq 16 "$(s_drawn_rows)"; t_eq "$(_menu_rows compact 5 0 0 0 0)" "$(s_drawn_rows)" "24 rows"
+    [[ "$(cat "$HOME/out")" != *"Problems found"* ]] || _t_die "the fixture has a problem of its own"
+    s_term 50 80; t_eq 24 "$(s_drawn_rows)"; t_eq "$(_menu_rows full 5 0 0 0 0)" "$(s_drawn_rows)" "50 rows"
+}
+
+# One key bar for every menu: the keys of the options that are drawn, two spaces apart, and never
+# as wide as the terminal. With the keys for the apps and the subnet both in it, it does not say
+# that a number jumps.
+test_the_key_bar_names_the_keys_of_the_options_that_are_drawn() {
+    s_term 24 80
+    _s_bar() {
+        (($(s_key_bar | s_widest) < 80)) || _t_die "the key bar is $(s_key_bar | s_widest) columns wide: [$(s_key_bar)]"
+        s_key_bar | tr -s ' '
+    }
+    fx_none
+    _menu < <(printf 'q') > "$HOME/out"
+    t_eq "   $G_UD  Move   o  Proxy   m  Media   Enter  Run   1-5  Jump   q  Quit" "$(s_key_bar)" "two spaces apart"
+    _menu < <(printf 'oq') > "$HOME/out"
+    t_eq " $G_UD Move o Proxy s Subnet m Media Enter Run 1-6 Jump q Quit" "$(_s_bar)" "the proxy"
+    t_eq 79 "$(s_key_bar | s_widest)" "the widest"
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0
+    _detect_installed_apps_label() { echo "Radarr, Sonarr, Tautulli"; }
+    sed -i 's/^AUTO_CONFIG_APPS=0$/AUTO_CONFIG_APPS=1/' "$HOME/.config/seerr/install.conf"
+    _menu < <(printf 'q') > "$HOME/out"
+    t_eq " $G_UD Move o Proxy a Apps m Media Enter Run 1-6 Jump q Quit" "$(_s_bar)" "the apps"
+    _menu < <(printf 'oq') > "$HOME/out"
+    t_eq " $G_UD Move o Proxy a Apps s Subnet m Media Enter Run q Quit" "$(_s_bar)" "the proxy and the apps"
+    # The digits still jump
+    _menu < <(printf 'o5\n') > "$HOME/out"; t_eq "status" "$MENU_ACTION"
 }

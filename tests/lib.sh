@@ -279,7 +279,7 @@ t_systemctl() {
     done
 
     if [[ "$user" -eq 0 ]]; then
-        _t_system_ombi "$cmd" "$quiet" "${units[0]:-}"
+        _t_system_ombi "$cmd" "$quiet" "${units[0]:-}" "$property" "$value"
         return
     fi
 
@@ -363,10 +363,65 @@ _t_ombi_unit_read() {
     fi
 }
 
+# A media server of the host (plex, jellyfin or emby): its lock file and the state of its system-wide
+# unit, which box and systemctl both answer from. An empty port leaves the lock file out, and an empty
+# state leaves the unit unknown to both.
+# $1 = app  $2 = the port in its lock file, "" for no lock file
+# $3 = active | inactive | activating, "" for no unit  $4 = enabled | disabled
+fake_media() {
+    local app="$1" port="$2" active="${3:-}" enabled="${4:-disabled}"
+    if [[ -n "$port" ]]; then
+        mkdir -p "$HOME/.install"
+        printf '%s\n' "$port" > "$HOME/.install/.$app.lock"
+    fi
+    if [[ -n "$active" ]]; then
+        printf '%s %s\n' "$active" "$enabled" > "$HOME/.fake/media_$app"
+    fi
+}
+
+# A Plex that the host confirms and whose settings hold the token of an account: once _media_detect
+# has run, a sign-in with it is ready  $1 = the token
+fake_plex_signed_in() {
+    fake_media plex 9030 active enabled
+    mkdir -p "$HOME/.plex/config"
+    printf '<?xml version="1.0" encoding="utf-8"?>\n<Preferences MachineIdentifier="abc-123" PlexOnlineToken="%s" AcceptedEULA="1"/>\n' \
+        "${1:-plextoken0123456789a}" > "$HOME/.plex/config/Preferences.xml"
+}
+
+# Set M_ACTIVE and M_ENABLED from what fake_media recorded. Status 1 for an app without a state.
+_t_media_read() {
+    M_ACTIVE="" M_ENABLED=""
+    case "$1" in
+        plex | jellyfin | emby) ;;
+        *) return 1 ;;
+    esac
+    [[ -f "$HOME/.fake/media_$1" ]] || return 1
+    read -r M_ACTIVE M_ENABLED < "$HOME/.fake/media_$1"
+}
+
+# systemd does not know the units of the media servers, as on a host that does not run them as
+# <app>@<user>: systemctl says "inactive" of each and names its load state "not-found". box goes on
+# answering from what fake_media recorded.
+fake_media_units_unknown() {
+    : > "$HOME/.fake/media_units_unknown"
+}
+
+# Every `sudo -n box status` prints nothing and fails, as where sudo wants a password
+fake_box_silent() {
+    : > "$HOME/.fake/box_silent"
+}
+
+# box prints the lines it prints on the host without a terminal around the status of a media server
+fake_box_noise() {
+    : > "$HOME/.fake/box_noise"
+}
+
 _t_system_ombi() {
-    local cmd="$1" quiet="$2" unit="$3"
+    local cmd="$1" quiet="$2" unit="$3" property="${4:-}" value="${5:-0}" out=""
     _t_ombi_unit_read
-    if [[ "$unit" != "ombi@$(whoami)" ]]; then
+    if [[ "$unit" == *"@$(whoami)" && ! -e "$HOME/.fake/media_units_unknown" ]] && _t_media_read "${unit%@*}"; then
+        O_ACTIVE="$M_ACTIVE" O_ENABLED="$M_ENABLED"
+    elif [[ "$unit" != "ombi@$(whoami)" ]]; then
         O_ENABLED=missing
     fi
     case "$cmd" in
@@ -383,6 +438,18 @@ _t_system_ombi() {
             [[ "$quiet" -eq 1 ]] || printf '%s\n' "$O_ENABLED"
             [[ "$O_ENABLED" == "enabled" ]] || return 1
             ;;
+        show)
+            # systemd answers for a unit it does not know as well, and names it "not-found"
+            if [[ "$property" == "LoadState" ]]; then
+                out=loaded
+                [[ "$O_ENABLED" != "missing" ]] || out=not-found
+            fi
+            if [[ "$value" -eq 1 ]]; then
+                printf '%s\n' "$out"
+            else
+                printf '%s=%s\n' "$property" "$out"
+            fi
+            ;;
         *) printf 'fake systemctl: %s without --user is not allowed\n' "$cmd" >&2; return 1 ;;
     esac
 }
@@ -393,6 +460,13 @@ _t_sudo() {
     _t_record "sudo $*"
     if [[ "${1:-}" == "-n" ]]; then
         shift
+    fi
+    if [[ "${1:-}" == "box" && "${2:-}" == "status" && -e "$HOME/.fake/box_silent" ]]; then
+        return 1
+    fi
+    if [[ "${1:-}" == "box" && "${2:-}" == "status" ]] && _t_media_read "${3:-}"; then
+        _t_box_media_status "$3"
+        return
     fi
     if [[ "${1:-}" != "box" || "${3:-}" != "ombi" ]]; then
         return 0
@@ -416,6 +490,35 @@ _t_sudo() {
             printf '     Active: %s\n' "$state"
             ;;
     esac
+}
+
+# What `box status <app>` prints for a media server, from M_ACTIVE and M_ENABLED. Like box it exits 3
+# for one that is not running.  $1 = app
+_t_box_media_status() {
+    local app="$1" state="inactive (dead)" noise=0
+    # shellcheck disable=SC2016 # box prints the name of the variable, not what it holds
+    local tput_line='tput: No value for $TERM and no -T specified'
+    [[ ! -e "$HOME/.fake/box_noise" ]] || noise=1
+    if [[ "$M_ACTIVE" == "active" ]]; then
+        state="active (running) since Wed 2026-12-30 09:00:00 UTC; 3h ago"
+    elif [[ "$M_ACTIVE" == "activating" ]]; then
+        state="activating (auto-restart) (Result: exit-code) since Wed 2026-12-30 09:00:00 UTC; 2s ago"
+    fi
+    if [[ "$noise" -eq 1 ]]; then
+        printf '%s\n' "$tput_line"
+        printf "fold: invalid number of columns: ''\n"
+        printf '* %s@%s.service - %s\n' "$app" "$(whoami)" "$app"
+    fi
+    printf '     Loaded: loaded (/etc/systemd/system/%s@.service; %s; vendor preset: enabled)\n' "$app" "$M_ENABLED"
+    if [[ "$noise" -eq 1 ]]; then
+        printf '%s\n' "$tput_line"
+    fi
+    printf '     Active: %s\n' "$state"
+    if [[ "$noise" -eq 1 ]]; then
+        printf '   Main PID: 4242 (%s)\n' "$app"
+        printf "fold: invalid number of columns: ''\n"
+    fi
+    [[ "$M_ACTIVE" == "active" ]] || return 3
 }
 
 # --- Processes and sockets ---------------------------------------------------
@@ -461,21 +564,42 @@ _t_pkill() {
 }
 
 # $1 = port  $2 = process name, - for a listener ss shows no process of  $3 = pid
+# $4 = the address it listens on, written as ss writes it (default 127.0.0.1)
 fake_listen() {
-    printf '%s %s %s\n' "$1" "$2" "${3:-1}" >> "$HOME/.fake/listen"
+    printf '%s %s %s %s\n' "$1" "$2" "${3:-1}" "${4:-127.0.0.1}" >> "$HOME/.fake/listen"
 }
 
 _t_ss() {
     _t_record "ss $*"
-    local port name pid
+    local port name pid address
     [[ -f "$HOME/.fake/listen" ]] || return 0
-    while read -r port name pid; do
+    while read -r port name pid address; do
+        address="${address:-127.0.0.1}"
         if [[ "$name" == "-" ]]; then
-            printf 'LISTEN 0 511 127.0.0.1:%s 0.0.0.0:*\n' "$port"
+            printf 'LISTEN 0 511 %s:%s 0.0.0.0:*\n' "$address" "$port"
         else
-            printf 'LISTEN 0 511 127.0.0.1:%s 0.0.0.0:* users:(("%s",pid=%s,fd=3))\n' "$port" "$name" "$pid"
+            printf 'LISTEN 0 511 %s:%s 0.0.0.0:* users:(("%s",pid=%s,fd=3))\n' "$address" "$port" "$name" "$pid"
         fi
     done < "$HOME/.fake/listen"
+}
+
+# What ss shows once fake_seerr_listens was called: the listeners of fake_listen, and this user's
+# Seerr on the port in its env.conf, while its unit runs, as the process that systemd names for the
+# unit. A test that stands in for ss itself calls this to keep Seerr among the listeners.
+_t_ss_with_seerr() {
+    local port=""
+    _t_ss "$@"
+    _t_unit_read seerr || return 0
+    [[ "$U_ACTIVE" == "active" ]] || return 0
+    port="$(grep -m1 -oP '^PORT=\K[0-9]+' "$HOME/seerr/env.conf" 2>/dev/null)" || return 0
+    printf 'LISTEN 0 511 *:%s *:* users:(("node",pid=%s,fd=21))\n' "$port" "$U_PID"
+}
+
+# From here on ss also shows this user's Seerr, beside the listeners of fake_listen. Seerr's word on
+# its setup is taken, and a sign-in is sent, only while it is the program on its port.
+# shellcheck disable=SC2329 # ss is called by seerr.sh
+fake_seerr_listens() {
+    ss() { _t_ss_with_seerr "$@"; }
 }
 
 fake_proc_env() {
@@ -498,6 +622,11 @@ fake_proc_stat() {
 
 # --- curl --------------------------------------------------------------------
 
+# An address that answers. The last rule whose text is in the address counts.
+# $1 = text in the address. Behind "GET ", "POST ", "PUT " or "DELETE " it counts for requests of
+#      that method only, and with "$" at its end the address has to end with it.
+# $2 = status, 000 for no answer  $3 = body; for a redirect (301, 302, 303, 307, 308) the address it
+#      sends to, which curl gives as %{redirect_url}
 fake_http() {
     local n=1
     while [[ -d "$HOME/.fake/http/$n" ]]; do
@@ -509,10 +638,96 @@ fake_http() {
     printf '%s' "$3" > "$HOME/.fake/http/$n/body"
 }
 
+# One more reply of the rule made last, for the replies of a sequence: the first request the rule
+# answers gets its first reply, the next request the next one, and the last reply stays.
+# $1 = status  $2 = body
+fake_http_then() {
+    local n=1 k=1
+    [[ -d "$HOME/.fake/http/1" ]] || _t_die "fake_http_then needs a rule"
+    while [[ -d "$HOME/.fake/http/$((n + 1))" ]]; do
+        n=$((n + 1))
+    done
+    while [[ -d "$HOME/.fake/http/$n/then/$k" ]]; do
+        k=$((k + 1))
+    done
+    mkdir -p "$HOME/.fake/http/$n/then/$k"
+    printf '%s' "$1" > "$HOME/.fake/http/$n/then/$k/status"
+    printf '%s' "$2" > "$HOME/.fake/http/$n/then/$k/body"
+}
+
+# Seerr's setup is complete: Seerr says so from here on, and has written it into its settings, which
+# it makes as the real one does when it has none
+fake_seerr_set_up() {
+    local file="$HOME/.config/seerr/settings.json"
+    fake_http 'GET /api/v1/settings/public$' 200 '{"initialized":true,"mediaServerType":1}'
+    mkdir -p "${file%/*}" "$HOME/.fake"
+    [[ -f "$file" ]] ||
+        printf '%s\n' '{"main":{"apiKey":"SEERRKEY","applicationUrl":""},"public":{"initialized":false},"network":{"trustProxy":false},"radarr":[],"sonarr":[],"tautulli":{}}' > "$file"
+    jq '.public.initialized = true | .main.mediaServerType = 1' "$file" > "$HOME/.fake/settings.new" &&
+        mv "$HOME/.fake/settings.new" "$file"
+}
+
+# A Seerr that is not set up and takes a first sign-in with Plex: every request of one is answered,
+# with two libraries, and the request that completes the setup does what fake_seerr_set_up says.
+# Whatever stands in for curl by now is kept and asked first.
+# shellcheck disable=SC2329 # curl is called by seerr.sh
+fake_seerr_first_signin() {
+    fake_http 'GET /api/v1/settings/public$' 200 '{"initialized":false,"mediaServerType":4}'
+    fake_http 'POST /api/v1/auth/plex$' 200 '{"id":1,"permissions":2,"userType":1,"displayName":"someone"}'
+    fake_http 'POST /api/v1/settings/plex$' 200 '{"name":"Home","machineId":"abc123","ip":"127.0.0.1","port":9030,"useSsl":false,"libraries":[]}'
+    fake_http 'POST /api/v1/settings/plex/library/sync$' 200 \
+        '[{"id":"1","name":"Movies","enabled":false,"type":"movie"},{"id":"2","name":"TV Shows","enabled":false,"type":"show"}]'
+    fake_http 'PUT /api/v1/settings/plex/library/' 200 '{"id":"1","name":"Movies","enabled":true,"type":"movie"}'
+    fake_http 'POST /api/v1/settings/plex/sync$' 200 '{"running":true,"progress":0,"total":2,"libraries":[]}'
+    fake_http 'POST /api/v1/settings/initialize$' 200 '{"initialized":true}'
+    fake_http 'POST /api/v1/auth/logout$' 200 '{"status":"ok"}'
+    eval "_t_curl_before_signin() $(declare -f curl | tail -n +2)"
+    curl() {
+        local rc=0
+        _t_curl_before_signin "$@" || rc=$?
+        [[ "${!#}" != */api/v1/settings/initialize ]] || fake_seerr_set_up
+        return "$rc"
+    }
+}
+
+# The session that the fake curl writes into a cookie jar: a secret, like the real one
+T_SESSION="s%3Afake-session-0a1b2c3d"
+
+# Print the requests whose body curl read from standard input, in the order they were made, as one
+# "<method> <address>" a line
+t_sent() {
+    local n=1
+    while [[ -d "$HOME/.fake/sent/$n" ]]; do
+        printf '%s %s\n' "$(< "$HOME/.fake/sent/$n/method")" "$(< "$HOME/.fake/sent/$n/url")"
+        n=$((n + 1))
+    done
+}
+
+# Print the body of one of those requests, as curl was given it  $1 = which, from 1
+t_sent_body() {
+    [[ -f "$HOME/.fake/sent/$1/body" ]] || _t_die "there is no request $1"
+    cat "$HOME/.fake/sent/$1/body"
+}
+
+# Print, on one line, the names of the variables in the environment of the command that runs now
+# which can hold a secret of the sign-in: JQ_... and MEDIA_... A program that is started is given
+# all of them, and whoever may read its environment reads them there.
+_t_secret_env() {
+    local name secret_names=""
+    for name in $(compgen -e); do
+        [[ "$name" != JQ_* && "$name" != MEDIA_* ]] || secret_names+="${secret_names:+ }$name"
+    done
+    printf '%s\n' "$secret_names"
+}
+
 _t_curl() {
     _t_record "curl $*"
-    local url="" out="" format="" fail=0 stdin_header=0
+    local url="" out="" format="" fail=0 stdin_header=0 stdin_data=0 method="GET" jar=""
     local arg opt val cluster
+    # What curl was given in its environment that it must never have, as "curl:<names>" in
+    # $HOME/.fake/env. Nothing is written for a call without one.
+    val="$(_t_secret_env)"
+    [[ -z "$val" ]] || printf 'curl:%s\n' "$val" >> "$HOME/.fake/env"
     while (($# > 0)); do
         arg="$1"
         shift
@@ -520,7 +735,8 @@ _t_curl() {
         case "$arg" in
             --fail) fail=1 ;;
             --output | --write-out | --header | --max-time | --connect-timeout | --noproxy | --proto | --proto-redir | \
-            --data | --data-raw | --data-binary | --request | --retry | --retry-delay | --user-agent)
+            --data | --data-raw | --data-binary | --request | --retry | --retry-delay | --user-agent | \
+            --cookie | --cookie-jar)
                 opt="$arg" val="${1:-}"
                 shift
                 ;;
@@ -533,7 +749,7 @@ _t_curl() {
                     cluster="${cluster:1}"
                     case "$opt" in
                         -f) fail=1 ;;
-                        -o | -w | -H | -X | -d | -m | -u | -A)
+                        -o | -w | -H | -X | -d | -m | -u | -A | -b | -c)
                             if [[ -n "$cluster" ]]; then
                                 val="$cluster"
                             else
@@ -551,26 +767,59 @@ _t_curl() {
             -o | --output) out="$val" ;;
             -w | --write-out) format="$val" ;;
             -H | --header) [[ "$val" != "@-" ]] || stdin_header=1 ;;
+            -X | --request) method="$val" ;;
+            -d | --data | --data-raw | --data-binary) [[ "$val" != "@-" ]] || stdin_data=1 ;;
+            -c | --cookie-jar) jar="$val" ;;
         esac
     done
     if [[ "$stdin_header" -eq 1 ]]; then
         cat >> "$HOME/.fake/curl_stdin"
     fi
+    # A body read from standard input is kept in a file of its own for each request
+    if [[ "$stdin_data" -eq 1 ]]; then
+        local sent=1
+        while [[ -d "$HOME/.fake/sent/$sent" ]]; do
+            sent=$((sent + 1))
+        done
+        mkdir -p "$HOME/.fake/sent/$sent"
+        printf '%s' "$method" > "$HOME/.fake/sent/$sent/method"
+        printf '%s' "$url" > "$HOME/.fake/sent/$sent/url"
+        cat > "$HOME/.fake/sent/$sent/body"
+    fi
 
     local n=1 rule="" match
     while [[ -d "$HOME/.fake/http/$n" ]]; do
         match="$(< "$HOME/.fake/http/$n/match")"
-        if [[ "$url" == *"$match"* ]]; then
-            rule="$HOME/.fake/http/$n"
-        fi
         n=$((n + 1))
+        if [[ "$match" =~ ^(GET|POST|PUT|DELETE)\ (.*)$ ]]; then
+            [[ "${BASH_REMATCH[1]}" == "$method" ]] || continue
+            match="${BASH_REMATCH[2]}"
+        fi
+        if [[ "$match" == *'$' ]]; then
+            [[ "$url" == *"${match%?}" ]] || continue
+        elif [[ "$url" != *"$match"* ]]; then
+            continue
+        fi
+        rule="$HOME/.fake/http/$((n - 1))"
     done
+    # A rule with more replies than one gives them in turn
+    if [[ -n "$rule" && -d "$rule/then" ]]; then
+        local turn=0
+        [[ ! -f "$rule/turn" ]] || turn="$(< "$rule/turn")"
+        printf '%s' "$((turn + 1))" > "$rule/turn"
+        while ((turn > 0)) && [[ ! -d "$rule/then/$turn" ]]; do
+            turn=$((turn - 1))
+        done
+        ((turn == 0)) || rule="$rule/then/$turn"
+    fi
 
     local status="000" rc=0
-    if [[ -z "$rule" ]]; then
-        rc=7
+    [[ -z "$rule" ]] || status="$(< "$rule/status")"
+    if [[ "$status" == "000" ]]; then
+        rule="" rc=7
     else
-        status="$(< "$rule/status")"
+        # An answer comes with the session, as Seerr's does
+        [[ -z "$jar" ]] || printf 'host.test\tFALSE\t/\tFALSE\t0\tconnect.sid\t%s\n' "$T_SESSION" > "$jar"
         if [[ "$fail" -eq 1 ]] && ((10#$status >= 400)); then
             rc=22
         elif [[ -n "$out" ]]; then
@@ -580,6 +829,12 @@ _t_curl() {
         fi
     fi
     if [[ -n "$format" ]]; then
+        # A rule whose status is a redirect holds the address it sends to as its body
+        local redirect=""
+        if [[ -n "$rule" && "$status" == 30[12378] ]]; then
+            redirect="$(< "$rule/body")"
+        fi
+        format="${format//'%{redirect_url}'/$redirect}"
         format="${format//'%{http_code}'/$status}"
         format="${format//'%{url_effective}'/$url}"
         printf '%b' "$format"

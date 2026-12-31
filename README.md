@@ -26,9 +26,10 @@ Run the same command again to get the newest version of the script.
 - **Installs and updates Seerr** to the latest release, with the Node version that release supports, as a `systemd --user` service.
 - **Keeps what is already there.** An existing install is found and updated, never wiped. A backup is taken first, and a change that leaves Seerr worse than it was is undone.
 - **Serves Seerr at `/<user>/ombi`**, if you want, through a small Node.js proxy on Ombi's port.
-- **Links your apps.** Radarr, Sonarr and Tautulli are added to Seerr's settings when they are found.
+- **Makes Seerr's first sign-in.** Whoever signs in to a new Seerr first becomes its administrator, so the script does it for you, with your Plex, Jellyfin or Emby.
+- **Links your apps.** Radarr, Sonarr and Tautulli are added to Seerr's settings when they are found, once Seerr is set up.
 - **Checks itself.** Status / Help looks at every part, says what is wrong and names the fix.
-- **Stays in your home folder.** The only privileged command is the host's own `sudo box`, used for Ombi.
+- **Stays in your home folder.** The only privileged command is the host's own `sudo box`, used for Ombi and to ask the state of your media servers.
 
 ## Requirements
 
@@ -46,8 +47,9 @@ Options are switched with their key. Actions are chosen with the arrow keys or t
 | Key | Option | What it does |
 | :--- | :--- | :--- |
 | `o` | **Use Ombi Subpath Proxy** | **OFF:** Seerr runs standalone at `http://<ip>:<port>`. **ON:** Seerr is served at `/<user>/ombi`. See [Subpath Proxy](#subpath-proxy-userombi). |
-| `a` | **Auto-Configure Apps** | Shown when Radarr, Sonarr or Tautulli is detected. Links them into Seerr's settings. See [Auto-Configure Apps](#auto-configure-apps). |
+| `a` | **Auto-Configure Apps** | Shown when Radarr, Sonarr or Tautulli is detected, and Seerr is set up or the script can set it up. Links them into Seerr's settings. See [Auto-Configure Apps](#auto-configure-apps). |
 | `s` | **Subnet Everywhere** | Shown while `o` is **ON**, and **OFF** unless you turn it on. Puts Seerr and the proxy on your subnet IP. See [Subnet Everywhere](#subnet-everywhere). |
+| `m` | **Media Server** | Always shown. Names the media server Seerr is signed in with, and opens a screen to choose it. See [Media Server](#media-server). |
 
 ### Actions
 
@@ -56,7 +58,7 @@ Options are switched with their key. Actions are chosen with the arrow keys or t
 | **Install Seerr** | Builds the latest release. An install that is already there keeps its settings and database: it is updated. |
 | **Reinstall / Update** | Updates to the latest release, keeps your settings and repairs the service units. |
 | **Configure Subpath Proxy** | Shown only while `o` is **ON**. Sets the proxy up again, with its port and settings, without rebuilding Seerr. |
-| **Auto-Configure Apps Now** | Shown only while `a` is **ON** and Seerr is installed. Links the detected apps without rebuilding Seerr. |
+| **Auto-Configure Apps Now** | Shown only while `a` is **ON** and Seerr is installed. Signs in to a Seerr that is not set up yet, then links the detected apps, without rebuilding Seerr. |
 | **Status / Help** | Checks the services, settings and proxy, says what is wrong and names the fix. It only looks: nothing is stopped, started or changed. |
 | **Restore Backup** | Shown once there is a backup. Puts back the settings and database from an earlier backup. |
 | **Uninstall Seerr** | Removes Seerr. You choose what else goes. See [Uninstall](#uninstall). |
@@ -96,13 +98,45 @@ The option takes effect when you run **Install Seerr**, **Reinstall / Update** o
 > [!CAUTION]
 > With the option on, Seerr and the proxy can also be reached directly on your subnet IP over plain HTTP, at `http://<ip>:<port>` and `http://<ip>:<proxy port>/<user>/ombi`, without going through the host's web server. Seerr trusts forwarding headers behind the proxy, so someone who reaches it directly can claim any client address. Leave the option off unless your host needs it.
 
+## Media Server
+
+Seerr makes the first account that signs in to it its administrator. A new Seerr that nobody has signed in to can be taken by anyone who reaches it first, so the script makes that first sign-in itself, right after Seerr starts. It then stores the media server in Seerr, turns on every movie and TV library, starts the first scan and completes Seerr's setup.
+
+The script finds the media servers the host runs for you. One that is found is chosen by itself, Plex before Jellyfin before Emby. `m` opens a screen to change that:
+
+| Server | How the script signs in |
+| :--- | :--- |
+| **Plex** | With the account your Plex server is claimed by, read from `~/.plex/config/Preferences.xml`. Nothing is asked. |
+| **Jellyfin**, **Emby** | With the name and password of one of the server's administrators, which you type on the screen. |
+
+On the screen, the arrow keys and Tab move, Space chooses a server or switches the chosen one off, Enter keeps what is shown and Esc cancels. In the name and the password every character you type is taken as typed, so no letter is a command there: Backspace removes one character, Ctrl-U all of them, and Ctrl-R shows or hides the password. Tab, Esc and other control keys cannot be part of a name or a password.
+
+- The name and the password are used once, to sign in. They are kept in memory until the script ends and are never written to a file or a log. On the screen the password is shown as dots unless you press Ctrl-R, and nothing of the screen stays in your terminal. The password is typed again in a later run, if a sign-in is still to be made.
+- The sign-in is sent only to your own Seerr: the script first checks that the program answering on Seerr's port is the `seerr` service of your account.
+- A server that is installed but neither enabled nor running cannot be chosen. Start it in the panel and open the screen again. The sign-in itself is made only while the chosen server is running.
+- Once Seerr is set up, nothing on the screen is used, and the row on the menu says that Seerr is set up.
+
+> [!WARNING]
+> Without a sign-in, Seerr is not set up by the script: when no media server is found or chosen, Plex's account is not found, or no password is typed. Install still works. Open Seerr as soon as it runs and complete its setup yourself, since whoever signs in first becomes its administrator. Your apps are not linked until then, and **Auto-Configure Apps** stays off the menu until Seerr is set up.
+
+When the sign-in fails, for example for a wrong password, the install is kept, the script says why, and the apps are not linked. Correct it on the screen and run **Auto-Configure Apps Now** or **Reinstall / Update**, or set Seerr up in your browser.
+
+### An install made by the original script
+
+Where Seerr's data from the original script is found (see [Installs Made by the Original Script](#installs-made-by-the-original-script)), the screen has one more row, **Use the existing setup**, which is ticked:
+
+- **Ticked:** the data is carried over and Seerr goes on with it. When its setup was never finished, the chosen server signs in after that.
+- **Not ticked:** the data is set aside as `~/seerr/config.unused-<time>`, with a copy in the backup, and Seerr starts anew with the chosen server. The folder goes when the next Reinstall / Update replaces the app folder. The backup stays: later backups never push it out, and **Restore Backup** brings the setup back. Only **Install Seerr** and **Reinstall / Update** do this. **Configure Subpath Proxy** and **Auto-Configure Apps Now** refuse to run until the row is ticked again, or Install or Reinstall / Update has run.
+
 ## Auto-Configure Apps
 
 Links Radarr, Sonarr and Tautulli into `~/.config/seerr/settings.json`.
 
+- The apps are linked only to a Seerr that says it is set up. A new install starts without their API keys, so that nobody who takes over a Seerr without an administrator finds them there, and they are added after the first sign-in. See [Media Server](#media-server).
+- A Seerr that somebody else set up while the script ran is not linked. The script says so and asks you to check who its administrator is.
 - Existing links that work are left as they are, and every change is listed.
 - An app that answers on every address (a bind address of `*` or `0.0.0.0`) is linked at your subnet IP when one is found, and at `127.0.0.1` when none is. An app that names an address of its own keeps it.
-- Only when Seerr has no settings file yet, the new file is also set to sign-in through your media server alone, with local sign-in turned off. A settings file that is already there keeps its sign-in options.
+- When the apps are linked to a Seerr that the script has just set up, it is also set to sign-in through your media server alone, with local sign-in turned off. A Seerr that you set up keeps its sign-in options.
 - Behind the subpath proxy, Seerr's proxy settings (`trustProxy` and the application URL) are set as well.
 
 ## Install and Update
@@ -112,9 +146,10 @@ Links Radarr, Sonarr and Tautulli into `~/.config/seerr/settings.json`.
 - Your settings and database are backed up first and put back if the new version does not start.
 - Your saved choices (`~/.config/seerr/install.conf`) are kept, and so is the port, unless something else has taken it: a free one is then picked and shown.
 - An install made by the original script is carried over to `~/.config/seerr`. See [Installs Made by the Original Script](#installs-made-by-the-original-script).
+- Once Seerr answers, a Seerr that is not set up is signed in to and set up, and only then are your apps linked. See [Media Server](#media-server).
 
 > [!NOTE]
-> An existing install is never wiped. Install and Reinstall / Update find the Seerr that is already there and keep its settings and database.
+> An existing install is never wiped. Install and Reinstall / Update find the Seerr that is already there and keep its settings and database. The one exception is your own choice: **Use the existing setup** not ticked on the Media Server screen sets the data aside, and keeps it.
 
 ## Status / Help
 
@@ -190,7 +225,7 @@ It opens with options for what else goes, all **OFF** until you press their key:
 
 - The first Install, Reinstall / Update, subpath proxy setup or app auto-configuration carries them over to `~/.config/seerr`.
 - The old folder is renamed to `~/seerr/config.adopted-<time>` and stays until the next Reinstall / Update replaces the app folder. A copy is in the backup.
-- Data found there that Seerr was not using is not carried over: it is renamed to `~/seerr/config.unused-<time>`, and is in the backup too.
+- Data found there that Seerr was not using is not carried over: it is renamed to `~/seerr/config.unused-<time>`, and is in the backup too. The same is done with data you chose not to use, with **Use the existing setup** not ticked on the [Media Server](#media-server) screen.
 - Without the subpath proxy, an install carried over keeps listening on every interface, as it did before.
 - Auto-Configure Apps does not choose how Seerr is reached. When such an install is recorded as behind the subpath proxy, it changes nothing and names the two actions that carry the data over your way: Configure Subpath Proxy and Reinstall / Update.
 

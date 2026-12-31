@@ -574,3 +574,134 @@ test_finish_leaves_a_named_folder_it_cannot_read() {
     t_eq "0" "$(_app_count 'config.adopted-*')"
     t_file "$HOME/seerr/config/db/db.sqlite3"
 }
+
+# --- An existing setup that is set aside by choice ----------------------------
+# With "Use the existing setup" not ticked, data in the app folder that Seerr uses is not carried
+# over: ~/.config/seerr is emptied of settings and database, each once the backup holds it, and Seerr
+# is pointed there.
+
+# A base install in use beside settings and a database that lie unused in ~/.config/seerr, backed up
+_fx_set_aside() {
+    fx_base_after_proxy; sed -i '/^CONFIG_DIRECTORY=/d' "$HOME/seerr/env.conf"
+    echo '{"older":true}' > "$HOME/.config/seerr/settings.old.json"
+    echo wal > "$HOME/.config/seerr/db/db.sqlite3-wal"
+    _detect; t_eq "legacy" "$DET_DATA_KIND"; _backup_create update full
+    MEDIA_USE_EXISTING=0
+}
+
+test_set_aside_by_choice_empties_the_home_folder_and_copies_nothing() {
+    _fx_set_aside
+    local legacy home rel; legacy="$(_data_files | grep '^seerr/config/')"; home="$(_data_files | grep '^\.config/seerr/')"
+    _adopt_legacy 0 /usr/bin/node; t_eq 0 "$?"
+    t_eq "set-aside 0 1 1" "$ADOPT_RESULT $ADOPT_LISTEN_ALL $ADOPT_REPLACED_HOME $ADOPT_NOT_USED_BY_CHOICE"
+    [[ "$ADOPT_RENAME_TO" == "$HOME"/seerr/config.unused-* ]] || _t_die "the folder is to become [$ADOPT_RENAME_TO]"
+    for rel in "${ADOPT_FILES[@]}"; do t_nofile "$HOME/.config/seerr/$rel"; t_nofile "$HOME/.config/seerr/$rel.adopt-tmp"; done
+    # What was removed is in the backup as it was, and the app folder's data is untouched until the finish
+    t_eq "$home" "$(cd "$BACKUP_DIR/config-home" && find . -type f ! -name install.conf | LC_ALL=C sort |
+        while IFS= read -r rel; do printf '.config/seerr/%s %s\n' "${rel#./}" "$(cksum < "$rel")"; done)"
+    t_eq "$legacy" "$(_data_files | grep '^seerr/config/')"
+    # Seerr is pointed at the folder that is now empty, as a carry-over points it there
+    t_eq "2725" "$(_env_conf_get PORT)"; t_eq "$HOME/.config/seerr" "$(_env_conf_get CONFIG_DIRECTORY)"
+    t_contains "$(cat "$HOME/.config/systemd/user/seerr.service")" "ExecStart=/usr/bin/node dist/index.js"
+}
+
+# An install of the original script has no ~/.config/seerr at all: nothing is there to remove, and
+# nothing is said of data that made way
+test_set_aside_by_choice_of_a_plain_base_install_reports_no_replaced_data() {
+    fx_base; rmdir "$HOME/.config/seerr"; _detect; _backup_create update full
+    MEDIA_USE_EXISTING=0
+    _adopt_legacy 0 /usr/bin/node; t_eq 0 "$?"
+    t_eq "set-aside 0 0 1" "$ADOPT_RESULT $ADOPT_LISTEN_ALL $ADOPT_REPLACED_HOME $ADOPT_NOT_USED_BY_CHOICE"
+    t_nofile "$HOME/.config/seerr/settings.json"; t_nofile "$HOME/.config/seerr/db/db.sqlite3"
+    t_file "$HOME/seerr/config/settings.json"; t_eq "$HOME/.config/seerr" "$(_env_conf_get CONFIG_DIRECTORY)"
+    local out; out="$(_adopt_finish | t_shown)"
+    t_contains "$out" "The existing setup in $HOME/seerr/config was not used"
+    t_eq "" "$(grep -F 'that was not in use' <<< "$out" || true)"
+}
+
+test_set_aside_by_choice_in_proxy_mode_sets_loopback() {
+    fx_base; _detect; _backup_create update full
+    MEDIA_USE_EXISTING=0
+    _adopt_legacy 1 /usr/bin/node; t_eq 0 "$?"
+    t_eq "127.0.0.1" "$(_env_conf_get HOST)"; t_eq "0" "$ADOPT_LISTEN_ALL"
+}
+
+test_set_aside_by_choice_says_where_the_setup_is_and_how_to_get_it_back() {
+    _fx_set_aside; _adopt_legacy 0 /usr/bin/node
+    _adopt_finish > "$HOME/out"; t_eq 0 "$?"
+    local out; out="$(t_shown < "$HOME/out")"
+    t_contains "$out" "The existing setup in $HOME/seerr/config was not used"; t_contains "$out" '"Media Server"'
+    t_contains "$out" "$BACKUP_DIR"; t_contains "$out" "Restore Backup"
+    t_contains "$out" "The folder is now $HOME/seerr/config.unused-"
+    # The data that lay unused in ~/.config/seerr made way for an empty Seerr, not for the old data
+    t_contains "$out" "in $HOME/.config/seerr that was not in use"
+    t_eq "" "$(grep -F 'has replaced it' <<< "$out" || true)"; t_eq "" "$(grep -F 'keeps using' <<< "$out" || true)"
+    t_eq "1|0" "$(_app_count 'config.unused-*')|$(_app_count 'config.adopted-*')"
+    t_eq "" "$(find "$HOME/seerr/config" -type f)"
+    t_eq "" "$(_adopt_finish)"; t_eq "0" "$ADOPT_NOT_USED_BY_CHOICE"        # said once
+}
+
+# What a carry-over needs before it touches anything, this needs too
+test_set_aside_by_choice_removes_nothing_that_the_backup_does_not_hold() {
+    _fx_set_aside
+    echo changed >> "$HOME/.config/seerr/db/db.sqlite3"     # settings.json comes first and still matches
+    _expect_refused
+    t_contains "$(< "$HOME/out")" "is not what the backup holds"
+}
+test_set_aside_by_choice_removes_nothing_that_came_after_the_backup() {
+    _fx_set_aside
+    t_contains "$(_manifest_absent "$BACKUP_DIR")" "config-home/db/db.sqlite3-shm"
+    echo shm > "$HOME/.config/seerr/db/db.sqlite3-shm"
+    _expect_refused
+}
+test_set_aside_by_choice_needs_the_setup_to_be_in_the_backup() {
+    _fx_set_aside
+    echo changed >> "$HOME/seerr/config/settings.json"
+    _expect_refused
+}
+test_set_aside_by_choice_needs_a_full_backup_a_stopped_seerr_and_a_node() {
+    fx_base_after_proxy; sed -i '/^CONFIG_DIRECTORY=/d' "$HOME/seerr/env.conf"; _detect
+    MEDIA_USE_EXISTING=0
+    _backup_create update settings; _expect_refused
+    _backup_create update full
+    local before; before="$(_data_files)"
+    _adopt_legacy 0 "" > /dev/null; t_eq 1 "$?"; t_eq "$before" "$(_data_files)"
+    fake_unit seerr active enabled; _expect_refused
+}
+test_set_aside_by_choice_refuses_a_misread_env_conf_before_the_data_is_touched() {
+    _fx_set_aside; printf '%s\n' "OPTS=a \\" >> "$HOME/seerr/env.conf"
+    _expect_refused
+    t_contains "$(< "$HOME/out")" "ends in a backslash"
+}
+test_set_aside_by_choice_that_cannot_remove_a_file_stops_there() {
+    _fx_set_aside
+    # shellcheck disable=SC2329 # called by seerr.sh
+    rm() { return 1; }
+    _adopt_legacy 0 /usr/bin/node > "$HOME/out"; t_eq 1 "$?"
+    unset -f rm
+    t_contains "$(< "$HOME/out")" "Could not remove"; t_eq "none" "$ADOPT_RESULT"; t_eq "" "$ADOPT_RENAME_TO"
+    t_file "$HOME/.config/seerr/db/db.sqlite3"; t_eq "PORT=2725" "$(cat "$HOME/seerr/env.conf")"
+}
+
+# Data in the app folder that Seerr does not use is set aside as it always was, whatever was chosen:
+# the data in use stays where it is
+test_home_in_use_sets_legacy_aside_whatever_was_chosen() {
+    fx_base_after_proxy; _detect; _backup_create proxy full; local before out
+    MEDIA_USE_EXISTING=0
+    before="$(_data_files)"
+    _adopt_legacy 1 /usr/bin/node; t_eq 0 "$?"
+    t_eq "set-aside 0 0" "$ADOPT_RESULT $ADOPT_REPLACED_HOME $ADOPT_NOT_USED_BY_CHOICE"; t_eq "$before" "$(_data_files)"
+    out="$(_adopt_finish)"
+    t_eq "$(grep '^\.config/seerr/' <<< "$before")" "$(_data_files | grep '^\.config/seerr/')"
+    t_contains "$out" "that was not in use"; t_contains "$out" "Seerr keeps using $HOME/.config/seerr"
+    t_eq "" "$(grep -E 'was not used|Media Server' <<< "$out" || true)"
+}
+
+# Ticked, which is what a run starts with, the setup is carried over
+test_carry_over_is_what_a_run_does_until_the_choice_is_taken_away() {
+    t_eq "1" "$MEDIA_USE_EXISTING" "the choice a run starts with"
+    fx_base; _detect; _backup_create update full
+    _adopt_legacy 0 /usr/bin/node; t_eq 0 "$?"
+    t_eq "carried 1 0" "$ADOPT_RESULT $ADOPT_LISTEN_ALL $ADOPT_NOT_USED_BY_CHOICE"
+    t_same "$HOME/seerr/config/db/db.sqlite3" "$HOME/.config/seerr/db/db.sqlite3"
+}
