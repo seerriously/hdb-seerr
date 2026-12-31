@@ -37,7 +37,15 @@ const cookies = {
 // "/two" is passed through as it comes, the others go the way of a text body that is rewritten
 const types = { '/two': 'application/octet-stream' };
 
+// A page of Seerr's, as a test wrote it beside this file
+const chunk = new URL('./chunk.js', import.meta.url);
+
 const server = http.createServer((req, res) => {
+  if (req.url === '/chunk.js' && fs.existsSync(chunk)) {
+    res.writeHead(200, { 'content-type': 'application/javascript' });
+    res.end(fs.readFileSync(chunk));
+    return;
+  }
   if (req.url === '/redirect') {
     res.writeHead(302, { location: '/setup' });
     res.end();
@@ -184,6 +192,49 @@ test_proxy_still_rewrites_a_redirect() {
     t_contains "$out" "status: 302"
     t_contains "$out" "location: $S_BASE/setup"
     t_eq "" "$(s_cookies "$out")"
+}
+
+# --- Addresses that name Jellyfin or Emby -------------------------------------
+# A web server in front can take every address that holds /jellyfin/ or /emby/ for the media server's
+# own and never hand it to the proxy. So a browser is given those two segments of Seerr's API with a
+# "~" behind the name, and the proxy takes that away again before Seerr.
+
+test_proxy_gives_a_browser_another_spelling_of_jellyfin_and_emby_in_the_api() {
+    s_proxy_written || { echo "$S_NO_NODE"; return 0; }
+    s_proxy_up
+    local out
+    # shellcheck disable=SC2016 # the page is JavaScript, and ${...} is its own
+    printf '%s' 'h.f.post("/api/v1/settings/jellyfin/library/sync");' \
+        'h.f.put(`/api/v1/settings/jellyfin/library/${e}`,{enabled:!0});' \
+        'U("/api/v1/settings/jellyfin/sync");' \
+        'f.f.post(`/api/v1/user/${l?.id}/settings/linked-accounts/jellyfin/quickconnect`);' \
+        'x("/api/v1/settings/emby/users");' \
+        'r={route:"/settings/jellyfin",regex:/^\/settings\/jellyfin/};' \
+        'a="/api/v1/auth/jellyfin";b="see /docs/jellyfin/setup or /emby/web";' \
+        'c="/api/v1/settings/plex/library";d="/api/v1/x" + "/jellyfin/y"' > "$HOME/chunk.js"
+    out="$(s_get /chunk.js)"
+    t_contains "$out" "status: 200"
+    # shellcheck disable=SC2016 # as above
+    t_eq 'body: h.f.post("/tester/ombi/api/v1/settings/jellyfin~/library/sync");h.f.put(`/tester/ombi/api/v1/settings/jellyfin~/library/${e}`,{enabled:!0});U("/tester/ombi/api/v1/settings/jellyfin~/sync");f.f.post(`/tester/ombi/api/v1/user/${l?.id}/settings/linked-accounts/jellyfin~/quickconnect`);x("/tester/ombi/api/v1/settings/emby~/users");r={route:"/settings/jellyfin",regex:/^\/settings\/jellyfin/};a="/tester/ombi/api/v1/auth/jellyfin";b="see /docs/jellyfin/setup or /emby/web";c="/tester/ombi/api/v1/settings/plex/library";d="/tester/ombi/api/v1/x" + "/jellyfin/y"' \
+        "$(grep '^body: ' <<< "$out")"
+}
+
+test_proxy_hands_seerr_the_address_as_seerr_knows_it() {
+    s_proxy_written || { echo "$S_NO_NODE"; return 0; }
+    s_proxy_up
+    t_contains "$(s_get '/api/v1/settings/jellyfin~/library/sync')" "body: upstream saw /api/v1/settings/jellyfin/library/sync"
+    t_contains "$(s_get '/api/v1/settings/emby~/users')" "body: upstream saw /api/v1/settings/emby/users"
+    t_contains "$(s_get '/api/v1/user/7/settings/linked-accounts/jellyfin~/quickconnect')" \
+        "body: upstream saw /api/v1/user/7/settings/linked-accounts/jellyfin/quickconnect"
+    # An address that reaches the proxy as Seerr knows it, as at the proxy's own port, is handed on
+    t_contains "$(s_get /api/v1/settings/jellyfin/sync)" "body: upstream saw /api/v1/settings/jellyfin/sync"
+    # Only that segment, only in the path, and only in Seerr's API
+    t_contains "$(s_get '/api/v1/settings/jellyfin~')" "body: upstream saw /api/v1/settings/jellyfin~"
+    t_contains "$(s_get '/api/v1/settings/plex~/sync')" "body: upstream saw /api/v1/settings/plex~/sync"
+    t_contains "$(s_get '/api/v1/search?query=/jellyfin~/x')" "body: upstream saw /api/v1/search?query=/jellyfin~/x"
+    t_contains "$(s_get '/api/v1/settings/emby~/users?take=5&q=/emby~/')" \
+        "body: upstream saw /api/v1/settings/emby/users?take=5&q=/emby~/"
+    t_contains "$(s_get '/x/jellyfin~/y')" "body: upstream saw /x/jellyfin~/y"
 }
 
 # --- The addresses -----------------------------------------------------------

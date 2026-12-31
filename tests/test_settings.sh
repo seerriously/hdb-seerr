@@ -746,3 +746,130 @@ test_tautulli_on_every_address_is_linked_at_the_subnet_address_unless_it_serves_
     _settings_apply 0 1 > "$HOME/out"; t_eq 0 "$?"
     t_eq '127.0.0.1|8181|false' "$(jq -r '.tautulli|[.hostname,.port,.useSsl]|map(tostring)|join("|")' "$(_t_settings)")"
 }
+
+# --- The address of Jellyfin or Emby for a browser ---------------------------
+# Seerr makes its links to a film or a show from this address, and from the one it asks the server
+# at itself when it has none: an address inside the host, which no browser reaches.
+
+# Seerr's settings name Jellyfin or Emby as its server, at an address inside the host, and hold no
+# address for a browser  $1 = Seerr's number for the server (2 Jellyfin, 3 Emby)
+s_media() {
+    fx_ours standalone; _t_no_apps
+    # shellcheck disable=SC2016 # $type is a jq variable
+    _t_edit --argjson type "$1" '.main.mediaServerType = $type
+        | .jellyfin = {name: "home", ip: "10.9.8.7", port: 8096, useSsl: false, urlBase: "",
+            externalHostname: "", serverId: "abc123", apiKey: "MEDIAKEY", libraries: []}'
+}
+
+# The host's web server answers for a media server at /<user>/<app>
+# $1 = jellyfin | emby  $2 = the status  $3 = the reply
+s_media_public() {
+    fake_http "https://host.test/$(whoami)/$1/System/Info/Public" "$2" "$3"
+}
+
+_t_external() {
+    jq -r '.jellyfin.externalHostname' "$(_t_settings)"
+}
+
+test_external_address_of_jellyfin_is_the_one_the_host_serves_it_at() {
+    s_media 2; s_media_public jellyfin 200 '{"Id":"abc123","ServerName":"home"}'
+    local url; url="https://host.test/$(whoami)/jellyfin"
+    _settings_apply 0 0 > "$HOME/out"; t_eq "1" "$SETTINGS_CHANGED"
+    t_eq "$url" "$(_t_external)"
+    t_contains "$(cat "$HOME/out")" "Jellyfin: links in Seerr open at $url"
+    t_contains "$(cat "$HOME/out")" "jellyfin.externalHostname: \"\" → $url"; t_eq "1" "$(grep -c ' → ' "$HOME/out")"
+    # Asked without a proxy, and an error page is no answer
+    t_called "^curl .*--noproxy \* .*$url/System/Info/Public\$"
+    t_called "^curl .*(--fail|-[a-zA-Z]*f)[a-zA-Z]* .*$url/System/Info/Public\$"
+    _t_no_leftovers
+}
+
+test_external_address_of_emby_is_the_one_the_host_serves_it_at() {
+    s_media 3; s_media_public emby 200 '{"Id":"abc123","ServerName":"home"}'
+    # Jellyfin is served too, and is not the server Seerr is signed in to
+    s_media_public jellyfin 200 '{"Id":"abc123","ServerName":"other"}'
+    _settings_apply 0 0 > "$HOME/out"; t_eq "1" "$SETTINGS_CHANGED"
+    t_eq "https://host.test/$(whoami)/emby" "$(_t_external)"
+    t_contains "$(cat "$HOME/out")" "Emby: links in Seerr open at https://host.test/$(whoami)/emby"
+    t_not_called "/$(whoami)/jellyfin/System/Info/Public"
+}
+
+test_external_address_is_written_once() {
+    s_media 2; s_media_public jellyfin 200 '{"Id":"abc123"}'
+    _settings_apply 0 0 > /dev/null; t_eq "1" "$SETTINGS_CHANGED"
+    local before; before="$(_t_sum)"; : > "$HOME/.fake/calls"
+    fake_unit seerr.service active enabled 4242 0
+    _settings_apply 0 0 > "$HOME/out"; t_eq "0" "$SETTINGS_CHANGED"; t_eq "$before" "$(_t_sum)"
+    t_contains "$(cat "$HOME/out")" "nothing to change"
+    t_not_called 'System/Info/Public'; t_not_called '^systemctl --user stop'
+}
+
+# Only the server that Seerr is signed in to counts: it names the Id that Seerr stored
+test_external_address_is_not_written_where_another_server_or_none_answers() {
+    local reply before
+    s_media 2; before="$(_t_sum)"
+    _settings_apply 0 0 > "$HOME/out"; t_eq "0" "$SETTINGS_CHANGED" "nothing answers"; t_eq "$before" "$(_t_sum)"
+    t_contains "$(cat "$HOME/out")" "nothing to change"
+    for reply in '{"Id":"another"}' '{"ServerName":"abc123"}' '{"Id":["abc123"]}' '"abc123"' '<html>abc123</html>' ''; do
+        s_media_public jellyfin 200 "$reply"
+        _settings_apply 0 0 > "$HOME/out"; t_eq "0" "$SETTINGS_CHANGED" "[$reply]"; t_eq "$before" "$(_t_sum)" "[$reply]"
+        t_contains "$(cat "$HOME/out")" "nothing to change"
+    done
+    # An error page that names the Id is no answer of the server's either
+    for reply in 404 502; do
+        s_media_public jellyfin "$reply" '{"Id":"abc123"}'
+        _settings_apply 0 0 > /dev/null; t_eq "0" "$SETTINGS_CHANGED" "status $reply"; t_eq "$before" "$(_t_sum)" "status $reply"
+    done
+    _t_no_leftovers
+}
+
+test_external_address_of_the_users_own_is_kept() {
+    s_media 2; s_media_public jellyfin 200 '{"Id":"abc123"}'
+    _t_edit '.jellyfin.externalHostname = "https://my.domain/jf"'
+    local before; before="$(_t_sum)"
+    _settings_apply 0 0 > /dev/null; t_eq "0" "$SETTINGS_CHANGED"; t_eq "$before" "$(_t_sum)"
+    t_not_called 'System/Info/Public'
+}
+
+test_external_address_is_for_jellyfin_and_emby_alone() {
+    local type before
+    s_media 2
+    s_media_public jellyfin 200 '{"Id":"abc123"}'; s_media_public emby 200 '{"Id":"abc123"}'
+    s_media_public plex 200 '{"Id":"abc123"}'
+    # Plex, and a Seerr without a media server
+    for type in 1 4 null '"2"'; do
+        # shellcheck disable=SC2016 # $type is a jq variable
+        _t_edit --argjson type "$type" '.main.mediaServerType = $type'; before="$(_t_sum)"
+        _settings_apply 0 0 > /dev/null; t_eq "0" "$SETTINGS_CHANGED" "type $type"; t_eq "$before" "$(_t_sum)" "type $type"
+    done
+    # A server that Seerr holds no Id of, or no address of, is not one it is signed in to
+    _t_edit '.main.mediaServerType = 2 | .jellyfin.serverId = ""'; before="$(_t_sum)"
+    s_media_public jellyfin 200 '{"Id":""}'
+    _settings_apply 0 0 > /dev/null; t_eq "0" "$SETTINGS_CHANGED" "no Id"; t_eq "$before" "$(_t_sum)" "no Id"
+    s_media_public jellyfin 200 '{"Id":"abc123"}'
+    _t_edit '.jellyfin.serverId = "abc123" | .jellyfin.ip = ""'; before="$(_t_sum)"
+    _settings_apply 0 0 > /dev/null; t_eq "0" "$SETTINGS_CHANGED" "no address"; t_eq "$before" "$(_t_sum)" "no address"
+    t_not_called 'System/Info/Public'
+}
+
+# The address is made of the host's name: without one nothing is asked, and nothing fails
+test_external_address_is_not_written_without_the_name_of_the_host() {
+    s_media 2; s_media_public jellyfin 200 '{"Id":"abc123"}'
+    local before answer; before="$(_t_sum)"
+    for answer in "return 1" ":" "printf 'not a/name\n'"; do
+        eval "hostname() { $answer; }"
+        _settings_apply 0 0 > /dev/null 2>&1; t_eq 0 "$?" "hostname: $answer"
+        t_eq "$before" "$(_t_sum)" "hostname: $answer"
+    done
+    t_not_called 'System/Info/Public'
+}
+
+# Settings that are restored as not set up hold no media server any more
+test_external_address_is_not_written_to_settings_made_as_new() {
+    s_media 2; s_media_public jellyfin 200 '{"Id":"abc123"}'
+    # shellcheck disable=SC2034 # read by seerr.sh
+    SETTINGS_AS_NEW=1
+    _settings_apply 0 0 > /dev/null; t_eq 0 "$?"
+    t_eq "" "$(_t_external)"
+    t_not_called 'System/Info/Public'
+}

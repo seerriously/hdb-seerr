@@ -80,6 +80,8 @@ Messages that need your attention are drawn in a box with a title: **INFO**, **T
 
 **ON:** the script provisions or reads Ombi's port (`~/.install/.ombi.lock`), stops and disables Ombi (`sudo box stop ombi`, `sudo box disable ombi`), and runs a local Node.js subpath proxy (`proxy.mjs`) on that port. Seerr and the proxy then listen on `127.0.0.1` alone, unless **Subnet Everywhere** is on. Ombi is turned off only after you say yes at the terminal.
 
+On some hosts the web server keeps every address that holds `/jellyfin/` or `/emby/` for the media server itself, wherever in the address it stands. Seerr's own settings page for Jellyfin and Emby would then get `502 Bad Gateway` for its libraries, its scan and its users. So the proxy gives the browser those addresses of Seerr's API with a `~` behind the name (`/api/v1/settings/jellyfin~/library`) and turns them back before they reach Seerr. Your browser keeps Seerr's pages for a day: after an update of the script that changes the proxy, reload Seerr once with Ctrl+Shift+R.
+
 > [!WARNING]
 > Ombi has to stay off. Turning it back on in the Swizzin panel takes back the address Seerr is using, and Seerr stops answering there. Turn Ombi off again (`sudo box stop ombi`, `sudo box disable ombi`), then run **Configure Subpath Proxy**.
 
@@ -116,6 +118,7 @@ On the screen, the arrow keys and Tab move, Space chooses a server or switches t
 - The sign-in is sent only to your own Seerr: the script first checks that the program answering on Seerr's port is the `seerr` service of your account.
 - A server that is installed but neither enabled nor running cannot be chosen. Start it in the panel and open the screen again. The sign-in itself is made only while the chosen server is running.
 - Once Seerr is set up, nothing on the screen is used, and the row on the menu says that Seerr is set up.
+- For Jellyfin and Emby the script also gives Seerr the address at which a browser reaches the server, `https://<host>/<user>/jellyfin` or `https://<host>/<user>/emby` (**External URL** in Seerr's settings). Seerr's links to a film or a show then open there, and not at the address inside the host that Seerr itself asks the server at. It is written at the sign-in, and by every later action that brings `settings.json` up to date, such as **Reinstall / Update** and **Auto-Configure Apps Now**. It is written only where Seerr holds no such address, and only when that address answers as the same server: an address you typed yourself is kept. Plex needs none, as its links open at Plex's own site.
 
 > [!WARNING]
 > Without a sign-in, Seerr is not set up by the script: when no media server is found or chosen, Plex's account is not found, or no password is typed. Install still works. Open Seerr as soon as it runs and complete its setup yourself, since whoever signs in first becomes its administrator. Your apps are not linked until then, and **Auto-Configure Apps** stays off the menu until Seerr is set up.

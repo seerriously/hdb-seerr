@@ -4006,12 +4006,29 @@ const oneAddress = (value = '') =>
 const TARGET_HOST = oneAddress(process.env.TARGET_HOST) || LOOPBACK;
 const LISTEN_HOST = oneAddress(process.env.LISTEN_HOST);
 
+// A web server in front can take every address that holds the segment /jellyfin/ or /emby/ for the
+// media server's own, wherever in the path it stands, and never hand it to this proxy: Seerr's page
+// for Jellyfin and Emby then gets 502 for its library list, its scan and its users. So the pages a
+// browser is sent name those two segments of Seerr's API with a "~" behind the name
+// (/api/v1/settings/jellyfin~/library), and seerrPath() takes it away again before Seerr. Only an
+// address of the API is changed: one that begins with /api/v1/ within the same text, before any
+// quote or space.
+const MEDIA_SEGMENT = [/\/(jellyfin|emby)\/(?<=\/api\/v1\/[^"'`\s]*)/g, '/$1~/'];
+
+function seerrPath(url) {
+  const query = url.indexOf('?');
+  const path = query === -1 ? url : url.slice(0, query);
+  if (!path.startsWith('/api/v1/')) return url;
+  return path.replace(/\/(jellyfin|emby)~(?=\/)/g, '/$1') + (query === -1 ? '' : url.slice(query));
+}
+
 // Negative lookbehind (?<![\\/\w.-]) ensures we ONLY rewrite true root-relative paths
 // (e.g. "/_next", '/api/v1') and NEVER corrupt:
 //   - escaped JS regex literals (\/_next)
 //   - external URLs (https://plex.tv/images/..., //cdn/images/...)
 //   - already-prefixed paths (/<user>/ombi/_next)
 const REGEX_REPLACEMENTS = [
+  MEDIA_SEGMENT,
   [/(?<![/\w.-])\\\/_next/g, `${ESC_BASE}\\/_next`],
   [/(?<![\\/\w.-])\/_next/g, `${BASE_PATH}/_next`],
   [/href="\/"/g, `href="${BASE_PATH}"`],
@@ -4057,7 +4074,7 @@ function stripBase(rawUrl = '/') {
 const agent = new http.Agent({ keepAlive: true, maxSockets: 64 });
 
 const onRequest = (req, res) => {
-  const url = stripBase(req.url || '/');
+  const url = seerrPath(stripBase(req.url || '/'));
   const headers = { ...req.headers };
   delete headers['accept-encoding']; // prevent upstream compression so text paths can be rewritten
 
@@ -4993,7 +5010,32 @@ _configure_tautulli() {
 	AUTO_NOTES+=("Tautulli: ${done_note}")
 }
 
-# Work out the new settings.json on a copy; the file read is not touched. Fills AUTO_NOTES.
+# Give settings that name Jellyfin or Emby as Seerr's media server the address of that server for a
+# browser, where they hold none (_media_external_url): Seerr's links to a film or a show then open
+# there. An address that is set is the user's own, or this script's from before, and is kept. Plex
+# needs none. Settings without a server's address or Id are those of a Seerr that is signed in to
+# none, and nothing is asked for them. Without an address that answers as this server the file is
+# left as it is, and that is no failure. Adds a line to AUTO_NOTES for an address it writes. Status
+# 1 only when the file cannot be written.  $1 = the settings file to read and to write
+_configure_media_external() {
+	local settings_file="$1" app="" url out
+	local -a facts=()
+	mapfile -t facts < <(jq -r '
+        (.main.mediaServerType | if type == "number" then tostring else "" end),
+        (.jellyfin.serverId | if type == "string" then . else "" end),
+        (if ((.jellyfin.ip // "") | type == "string" and . != "") and (.jellyfin.externalHostname // "") == ""
+         then "1" else "0" end)' "$settings_file" 2> /dev/null)
+	[[ ${facts[2]:-0} == "1" ]] || return 0
+	app="$(_media_server_of_type "${facts[0]:-}")"
+	[[ $app == "jellyfin" || $app == "emby" ]] || return 0
+	url="$(_media_external_url "$app" "${facts[1]:-}")" || return 0
+	out="$(jq --arg url "$url" '.jellyfin.externalHostname = $url' "$settings_file")" || return 1
+	printf '%s\n' "$out" > "$settings_file" || return 1
+	AUTO_NOTES+=("$(_media_name "$app"): links in Seerr open at $url")
+}
+
+# Work out the new settings.json on a copy; the file read is not touched. Fills AUTO_NOTES. Settings
+# that name Jellyfin or Emby get the address of that server for a browser where they hold none.
 # Status 1 when the file read, or the result, is not a settings file. The login defaults are among
 # the new settings only while SETTINGS_LOGIN_DEFAULTS says so. While SETTINGS_UNLINK_APPS or
 # SETTINGS_AS_NEW says so, the links to the apps are taken out, AUTO_UNLINKED names the apps that
@@ -5025,6 +5067,8 @@ _auto_config_compute() {
 		fi
 		[[ -z $without ]] || printf '%s\n' "$without" > "$out_file" || return 1
 	fi
+	# Not a link to an app, and no secret: whatever was asked for
+	_configure_media_external "$out_file" || return 1
 	if [[ $auto_apps -eq 1 ]]; then
 		if app_config="$(_find_radarr_xml)"; then
 			_configure_arr_app radarr "$app_config" "$out_file" || return 1
@@ -9320,6 +9364,46 @@ _media_base_path() {
 	printf '%s\n' "$guess"
 }
 
+# Print the address at which a browser reaches Jellyfin or Emby: https://<this host>/<user>/<app>,
+# where the host's web server puts it. Seerr makes its links to a film or a show from the address
+# it is given for a browser, and without one from the address it asks the server at itself, which
+# is inside the host and opens in no browser. Only an address that answers as the same server
+# counts: /System/Info/Public needs no sign-in and names the server's Id, which Seerr stored when
+# it was signed in to. An error page, a redirect and another server's answer do not count. Status
+# 1, printing nothing, without such an address, without the Id and without the name of the host.
+# $1 = jellyfin | emby  $2 = the server's Id, as Seerr stored it
+_media_external_url() {
+	local app="$1" id="$2" host="" url answer
+	[[ -n $id ]] || return 1
+	host="$(hostname -f 2> /dev/null)" || return 1
+	# The name becomes part of an address that Seerr keeps
+	[[ $host =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || return 1
+	url="https://$host/$(whoami)/$app"
+	answer="$(curl -fs --noproxy '*' --max-time 5 "$url/System/Info/Public" 2> /dev/null)" || return 1
+	printf '%s' "$answer" | jq -e --arg id "$id" 'type == "object" and .Id == $id' > /dev/null 2>&1 || return 1
+	printf '%s\n' "$url"
+}
+
+# Give a Seerr that the sign-in of this run has just stored Jellyfin or Emby in the address of that
+# server for a browser (_media_external_url), within the session of the sign-in. Seerr has written
+# the server's Id into its settings by the time it answers the sign-in. An address that the
+# settings hold already is kept, and without an address that answers as this server nothing is
+# sent. A Seerr that does not take the address is set up all the same: that is a warning, which
+# names the address and where it is typed in. Always status 0. Needs _detect and MEDIA_JAR.
+# $1 = jellyfin | emby
+_media_external_signin() {
+	local app="$1" file="${DET_DATA_DIR:-$CONFIG_DIR}/settings.json" id="" url name
+	name="$(_media_name "$app")"
+	id="$(jq -r 'if (.jellyfin.externalHostname // "") == "" then .jellyfin.serverId // "" else "" end
+		| if type == "string" then . else "" end' "$file" 2> /dev/null)" || return 0
+	url="$(_media_external_url "$app" "$id")" || return 0
+	_media_api POST /settings/jellyfin < <(jq -cn --arg url "$url" '{externalHostname: $url}')
+	[[ $HTTP_CODE == "200" ]] \
+		|| _warn "Seerr did not take the address of $name for a browser ($(_media_reply_said))" \
+			"Its links to a film or a show open at the address Seerr asks $name at, which no browser reaches. Type $url into Seerr's settings, under $name: External URL."
+	return 0
+}
+
 # Print the name to offer for the sign-in to Jellyfin or Emby. A Jellyfin that the host set up has
 # one user, whose name its database holds: that name when sqlite3 is there and the database names
 # exactly one user. In every other case the account's own name, which is what the host uses.
@@ -10346,6 +10430,10 @@ _media_bootstrap_steps() {
 			_media_request_failed "Seerr could not connect to Plex at $host:$port" "$runs"
 			return 1
 		fi
+	else
+		# Plex's links open at Plex's own site. Those of the other two need the address at which a
+		# browser reaches the server
+		_media_external_signin "$app"
 	fi
 
 	# Every library the server has is enabled and scanned once. Whatever fails here can be put right

@@ -2507,6 +2507,102 @@ test_signin_emby_in_full() {
     _expect_no_secret pass-WORD-123
 }
 
+# --- The address of Jellyfin or Emby for a browser ---
+
+# Seerr has stored the server it was signed in to by the time it answers the sign-in, and the host's
+# web server answers for a server at /<user>/<app>. Seerr takes the address it is then given.
+# $1 = jellyfin | emby  $2 = the Id Seerr stored  $3 = the Id that is named at the public address
+_signin_served_publicly() {
+    local file="$HOME/.config/seerr/settings.json"
+    # shellcheck disable=SC2016 # $id is a jq variable
+    jq --arg id "$2" '.jellyfin = {ip: "127.0.0.1", externalHostname: "", serverId: $id}' "$file" > "$HOME/t" &&
+        mv "$HOME/t" "$file"
+    fake_http "https://host.test/$(whoami)/$1/System/Info/Public" 200 "{\"Id\":\"$3\"}"
+    fake_http 'POST /api/v1/settings/jellyfin$' 200 '{"name":"home","ip":"127.0.0.1","apiKey":"MEDIAKEY"}'
+}
+
+test_signin_gives_seerr_the_address_of_jellyfin_for_a_browser() {
+    _signin_jellyfin jellyfin 11104
+    _seerr_answers jellyfin 2
+    _signin_served_publicly jellyfin abc123 abc123
+    _signin
+    _expect_end 0 1 0
+    _expect_sent "GET /settings/public" "POST /auth/jellyfin" "POST /settings/jellyfin" \
+        "POST /settings/jellyfin/library/sync" "PUT /settings/jellyfin/library/1" "PUT /settings/jellyfin/library/2" \
+        "POST /settings/jellyfin/sync" "POST /settings/initialize" "GET /settings/public"
+    _expect_body 3 "{\"externalHostname\":\"https://host.test/$(whoami)/jellyfin\"}"
+    t_called "^curl .*--noproxy \* .*https://host\.test/$(whoami)/jellyfin/System/Info/Public\$"
+    t_contains "$(_said)" "Seerr is set up with Jellyfin: 2 libraries enabled"
+    _expect_no_secret pass-WORD-123
+}
+
+test_signin_gives_seerr_the_address_of_emby_for_a_browser() {
+    _signin_jellyfin emby 8096
+    _seerr_answers jellyfin 3
+    _signin_served_publicly emby abc123 abc123
+    _signin
+    _expect_end 0 1 0
+    _expect_sent "GET /settings/public" "POST /auth/jellyfin" "POST /settings/jellyfin" \
+        "POST /settings/jellyfin/library/sync" "PUT /settings/jellyfin/library/1" "PUT /settings/jellyfin/library/2" \
+        "POST /settings/jellyfin/sync" "POST /settings/initialize" "GET /settings/public"
+    _expect_body 3 "{\"externalHostname\":\"https://host.test/$(whoami)/emby\"}"
+}
+
+# Another server at that address, no server there, and an address the settings hold already
+test_signin_gives_seerr_no_address_that_is_not_this_servers() {
+    _signin_jellyfin jellyfin 11104
+    _seerr_answers jellyfin 2
+    _signin_served_publicly jellyfin abc123 another
+    _signin
+    _expect_end 0 1 0
+    _expect_sent "GET /settings/public" "POST /auth/jellyfin" \
+        "POST /settings/jellyfin/library/sync" "PUT /settings/jellyfin/library/1" "PUT /settings/jellyfin/library/2" \
+        "POST /settings/jellyfin/sync" "POST /settings/initialize" "GET /settings/public"
+}
+
+test_signin_keeps_an_address_for_a_browser_that_seerr_holds() {
+    _signin_jellyfin jellyfin 11104
+    _seerr_answers jellyfin 2
+    _signin_served_publicly jellyfin abc123 abc123
+    jq '.jellyfin.externalHostname = "https://my.domain/jf"' "$HOME/.config/seerr/settings.json" > "$HOME/t" &&
+        mv "$HOME/t" "$HOME/.config/seerr/settings.json"
+    _signin
+    _expect_end 0 1 0
+    _expect_sent "GET /settings/public" "POST /auth/jellyfin" \
+        "POST /settings/jellyfin/library/sync" "PUT /settings/jellyfin/library/1" "PUT /settings/jellyfin/library/2" \
+        "POST /settings/jellyfin/sync" "POST /settings/initialize" "GET /settings/public"
+    t_not_called 'host\.test/.*System/Info/Public'
+}
+
+# Seerr is set up all the same: the address can be typed into its settings
+test_signin_goes_on_when_seerr_does_not_take_the_address_for_a_browser() {
+    _signin_jellyfin jellyfin 11104
+    _seerr_answers jellyfin 2
+    _signin_served_publicly jellyfin abc123 abc123
+    fake_http 'POST /api/v1/settings/jellyfin$' 500 '{"message":"UNKNOWN"}'
+    _signin
+    _expect_end 0 1 1
+    _expect_sent "GET /settings/public" "POST /auth/jellyfin" "POST /settings/jellyfin" \
+        "POST /settings/jellyfin/library/sync" "PUT /settings/jellyfin/library/1" "PUT /settings/jellyfin/library/2" \
+        "POST /settings/jellyfin/sync" "POST /settings/initialize" "GET /settings/public"
+    t_contains "$(_said)" "Seerr did not take the address of Jellyfin for a browser (HTTP 500: UNKNOWN)"
+    t_contains "$(_said)" "https://host.test/$(whoami)/jellyfin"
+    t_contains "$(_said)" "Seerr is set up with Jellyfin: 2 libraries enabled"
+}
+
+# Plex's links open at Plex's own site
+test_signin_with_plex_asks_for_no_address_for_a_browser() {
+    _signin_plex
+    _seerr_answers plex 1
+    _signin_served_publicly plex abc123 abc123
+    _signin
+    _expect_end 0 1 0
+    _expect_sent "GET /settings/public" "POST /auth/plex" "POST /settings/plex" \
+        "POST /settings/plex/library/sync" "PUT /settings/plex/library/1" "PUT /settings/plex/library/2" \
+        "POST /settings/plex/sync" "POST /settings/initialize" "GET /settings/public" "POST /auth/logout"
+    t_not_called 'System/Info/Public'
+}
+
 test_signin_plex_port_is_read_where_it_is_used() {
     _signin_plex
     _seerr_answers plex 1
