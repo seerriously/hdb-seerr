@@ -62,7 +62,9 @@ Options are switched with their key. Actions are chosen with the arrow keys or t
 | **Uninstall Seerr** | Removes Seerr. You choose what else goes. See [Uninstall](#uninstall). |
 | **Exit** | Ends the script. |
 
-When an action is done, any key brings the menu back, so you can go on to the next one without starting the script again. An action that fails or is interrupted ends the script, with what went wrong left on the screen.
+When an action is done, Enter brings the menu back, so you can go on to the next one without starting the script again. An action that fails or is interrupted ends the script, with what went wrong left on the screen.
+
+The menu and every action are shown on a screen of their own, which the script leaves when it ends: your terminal is then as it was before, with nothing of the menu or of a finished action in it. Read what an action says before you press Enter: where it said more than fits in the window, you can scroll through it with the arrow keys or the mouse wheel first. Only what an action that failed or was interrupted had said is printed in your terminal, so that it is still there afterwards. What the host's `box` command printed is not part of that, so when `box` fails the script asks you to read what it said before it goes on.
 
 Messages that need your attention are drawn in a box with a title: **INFO**, **TIP**, **NOTICE**, **WARNING** or **ERROR**. The lines of a step in progress are plain lines.
 

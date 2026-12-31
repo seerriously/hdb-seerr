@@ -124,8 +124,8 @@ p_edit() {
 test_the_old_proxy_and_app_functions_are_gone() {
     ! declare -F _proxy_setup > /dev/null || _t_die "_proxy_setup is still there"
     ! declare -F _apply_auto_config > /dev/null || _t_die "_apply_auto_config is still there"
-    local main; main="$(declare -f _main)"
-    t_contains "$main" "_action_proxy"; t_contains "$main" "_action_auto_config"
+    local run; run="$(declare -f _action_process)"
+    t_contains "$run" "_action_proxy"; t_contains "$run" "_action_auto_config"
     # The proxy's unit is written in one place, and env.conf is read by _env_conf_get alone
     t_eq 1 "$(grep -c '^Description=Seerr Subpath Proxy$' "$T_ROOT/seerr.sh")"
     t_eq 0 "$(grep -cE 'grep .*env\.conf.*\| *head' "$T_ROOT/seerr.sh")"

@@ -87,15 +87,344 @@ LOG_STARTED=0
 # The folder of the backup taken last
 BACKUP_DIR=""
 
+# The menu, the options of an uninstall, Status / Help and every action are shown on the terminal's
+# alternate screen, as a pager shows a file. Erasing the terminal's own screen for them would push
+# what it shows into the scrollback, as a block of blank rows when little was on it. There
+# nothing is pushed anywhere, nothing of them is left behind, and the terminal's own screen is back
+# as it was when the alternate one is left: the row above the cursor there is what it was, so
+# GAP_OPEN is kept. A terminal without an alternate screen ignores the switch and is erased as
+# before, also on the way out, so that what follows starts at its top.
+
+# How many screens deep the alternate screen is shown: 0 when it is not. The menu that Status / Help
+# comes back to is a screen inside a screen, and only the outermost one switches.
+ALT_SCREEN=0
+# What GAP_OPEN was when the alternate screen was entered
+SCREEN_GAP=0
+# The process that switched to the alternate screen. Only it switches back: the process of an action
+# is shown on the screen of the run, and ends before the run does.
+SCREEN_PID=""
+
+# The count is raised before the switch and set to 0 after the switch back: a run that is
+# interrupted between the two then switches back once too often, never once too rarely, which would
+# leave the user on the alternate screen.
+_screen_enter() {
+	if ((ALT_SCREEN == 0)); then
+		SCREEN_GAP="${GAP_OPEN:-0}"
+		ALT_SCREEN=1
+		SCREEN_PID="$BASHPID"
+		printf '\033[?1049h'
+	else
+		ALT_SCREEN=$((ALT_SCREEN + 1))
+	fi
+	printf '\033[2J\033[H'
+	tput civis 2> /dev/null || true
+}
+
+# Leave a screen. The outermost one goes back to the terminal's own screen, with the cursor shown
+# and lines wrapping as they do there. Nothing when the alternate screen is not shown: a second
+# switch back would erase the terminal's own screen, and move the cursor to where the first switch
+# had found it.  $1 = all to leave however many screens deep, as a run that ends does (optional)
+_screen_leave() {
+	((ALT_SCREEN > 0)) || return 0
+	if ((ALT_SCREEN > 1)) && [[ ${1:-} != "all" ]]; then
+		ALT_SCREEN=$((ALT_SCREEN - 1))
+		return 0
+	fi
+	[[ $SCREEN_PID == "$BASHPID" ]] || return 0
+	printf '\033[?7h\033[2J\033[H\033[?1049l'
+	ALT_SCREEN=0
+	tput cnorm 2> /dev/null || true
+	GAP_OPEN="$SCREEN_GAP"
+}
+
+# --- What an action says, kept for a run that ends badly ----------------------
+# An action is shown on the alternate screen, where nothing of it stays. What one that fails or is
+# interrupted has said must not go with that screen, so at a terminal all an action prints goes
+# through a pipe that also writes it to a file, the record. A run that ends with a record prints it
+# on the terminal's own screen, where it stays. The record of an action that ended well is removed.
+
+# True when what the run prints is shown on a terminal
+_screen_is_terminal() {
+	[[ -t 1 ]]
+}
+
+# The terminal itself, as a file descriptor, while actions are recorded: "" elsewhere
+SCREEN_FD=""
+# The record of the action that runs, "" without one, and the process that keeps it
+SCREEN_RECORD=""
+SCREEN_RECORD_PID=""
+# The pipe to the record, as a file descriptor of the process that keeps the record, and the
+# process that reads it and writes the record
+SCREEN_PIPE=""
+SCREEN_TEE_PID=""
+# 1 in the process of an action that is recorded
+SCREEN_RECORDED=0
+
+# True when a file descriptor of this process is the pipe to the record. The process of an action
+# keeps no file descriptor of its own to compare with: every program it starts would inherit that
+# one, and one that lives on would hold the pipe open with it. It compares with the one of the
+# process that keeps the record.  $1 = file descriptor
+_screen_recorded() {
+	[[ $SCREEN_RECORDED -eq 1 && /dev/fd/$1 -ef /proc/$SCREEN_RECORD_PID/fd/$SCREEN_PIPE ]]
+}
+
+# Let go of the pipe to the record and wait until all that was printed is in the record: what writes
+# it ends when the last process that could print has ended. Two seconds at most, as a program that
+# an action started and that lives on with the pipe open must not hold the run up.
+_screen_record_end() {
+	[[ -n $SCREEN_PIPE && $SCREEN_RECORD_PID == "$BASHPID" ]] || return 0
+	exec {SCREEN_PIPE}>&-
+	SCREEN_PIPE=""
+	[[ -z $SCREEN_TEE_PID ]] || timeout 2 tail --pid="$SCREEN_TEE_PID" -f /dev/null 2> /dev/null || true
+}
+
+# Start an empty screen for what an action says, with the cursor shown: its questions are answered
+# there. Printed on the terminal itself, not into the record. Nothing is erased where the alternate
+# screen is not shown.
+_screen_fresh() {
+	if ((ALT_SCREEN > 0)); then
+		printf '\033[2J\033[H' 1>&"${SCREEN_FD:-1}"
+		GAP_OPEN=0
+	fi
+	tput cnorm 2> /dev/null 1>&"${SCREEN_FD:-1}" || true
+}
+
+# Remove the record. Only the process that keeps it does.
+_screen_record_drop() {
+	[[ -n $SCREEN_RECORD && $SCREEN_RECORD_PID == "$BASHPID" ]] || return 0
+	rm -f "$SCREEN_RECORD"
+	SCREEN_RECORD=""
+}
+
+# Print the record where the run ends, and remove it. It starts with the blank row that stands above
+# what the action said, which is left out under a row that is blank already.
+# A record that ends in the middle of a row, as after Ctrl-C at a question, has that row ended: the
+# prompt of the user's shell then starts on a row of its own.
+_screen_record_print() {
+	[[ -n $SCREEN_RECORD && $SCREEN_RECORD_PID == "$BASHPID" ]] || return 0
+	if [[ -s $SCREEN_RECORD ]]; then
+		if [[ $GAP_OPEN -eq 1 ]]; then
+			tail -n +2 "$SCREEN_RECORD"
+		else
+			cat "$SCREEN_RECORD"
+		fi
+		[[ -z "$(tail -c 1 "$SCREEN_RECORD")" ]] || printf '\n'
+		GAP_OPEN=0
+	fi
+	_screen_record_drop
+}
+
+# Run the host's box command. It can ask for a password and draw as it likes, so where what an
+# action prints is recorded, box still has the terminal itself as its output: it runs as it does
+# without a record, and nothing of it is in one. Output that the caller sent elsewhere stays there.
+# $1... = what box is told
+_host_box() {
+	local out=1 err=2 rc=0
+	! _screen_recorded 1 || out="$SCREEN_FD"
+	! _screen_recorded 2 || err="$SCREEN_FD"
+	sudo box "$@" 1>&"$out" 2>&"$err" || rc=$?
+	[[ $rc -eq 0 || $out == 1 || $err == 2 ]] || _host_box_said
+	return "$rc"
+}
+
+# box ended with an error, and what it said of it is on the alternate screen alone: it is in no
+# record, and the action may end the run with its next step, which takes that screen away. So the
+# user is asked to read it first. Not where nothing may be asked, as while a run that was
+# interrupted undoes its change.
+_host_box_said() {
+	[[ ${ROLLBACK_INTERACTIVE:-1} -eq 1 ]] && _can_ask || return 0
+	printf '  %bbox ended with an error. What it said above is not kept: read it, then press Enter to go on%b\n' \
+		"$C_MUTED" "$C_RESET" 1>&"$SCREEN_FD"
+	_discard_typed
+	_read_go_on || return 0
+	printf '\033[1A\033[2K' 1>&"$SCREEN_FD"
+}
+
+# The terminal's modes as they were when the run started: "" when they could not be read, as
+# without a terminal
+TTY_MODES=""
+_tty_save() {
+	TTY_MODES="$(stty -g 2> /dev/null)" || TTY_MODES=""
+}
+
+# A key is read with the terminal's echo turned off. bash turns it on again when the run ends at
+# such a read, but not when the process of an action ends there (Ctrl-C at the options of an
+# uninstall): the user's prompt then shows nothing that is typed. So the modes are put back by
+# every process of the run as it ends: last of all, and never from the background. stty stops a
+# process there (Ctrl-Z, then a kill), which must have undone its change by then, and the terminal
+# is the user's shell's while the run is in the background.
+_tty_restore() {
+	[[ -n $TTY_MODES ]] || return 0
+	_tty_in_foreground || return 0
+	(
+		trap '' TTOU
+		stty "$TTY_MODES"
+	) 2> /dev/null || true
+}
+
+# True when this process is in the foreground of its terminal, or that cannot be told
+_tty_in_foreground() {
+	local pgid="" tpgid=""
+	read -r pgid tpgid < <(ps -o pgid=,tpgid= -p "$BASHPID" 2> /dev/null) || return 0
+	[[ -z $pgid || -z $tpgid || $pgid == "$tpgid" ]]
+}
+
+# --- Keys ----------------------------------------------------------------------
+# A terminal sends one byte for most keys and several for the rest: Esc, then [ or O, then up to the
+# byte that ends the key. On the alternate screen it also turns a mouse wheel into arrow keys, by
+# the hundred. So a key is always read whole, by _read_key, and a screen acts only on the keys it
+# knows by name: no byte of a longer key is ever taken for a key of its own.
+
+# True when the keys come from a terminal, and not from a script that feeds them
+_keys_from_terminal() {
+	[[ -t 0 ]]
+}
+
+# Throw away what was typed before a screen or a question asked for it: keys pressed while an action
+# ran, or the arrow keys a mouse wheel left behind, must not answer what the user has not seen yet.
+# Only at a terminal. It ends when nothing has come for a hundredth of a second.
+_discard_typed() {
+	local n=0
+	_keys_from_terminal || return 0
+	while ((n < 8192)) && IFS= read -rsn1 -t 0.01 _; do
+		n=$((n + 1))
+	done
+	return 0
+}
+
+# How long the rest of a key that began with Esc is waited for, in seconds. Esc alone is known only
+# by nothing following it, and over a slow connection the bytes of one key can arrive apart.
+readonly KEY_WAIT=0.25
+
+# The key read last, by its name: up, down, pgup, pgdn, home, end, enter, esc, the character of a
+# key that sends one, or "" for any other key
+KEY=""
+
+# Read one key, whole, and set KEY. Status 1 when the input is closed (a dropped session).
+_read_key() {
+	local byte seq="" final="" other=0 n=0
+	KEY=""
+	IFS= read -rsn1 byte || return 1
+	case "$byte" in
+		"")
+			KEY="enter"
+			return 0
+			;;
+		$'\x1b') ;;
+		*)
+			KEY="$byte"
+			return 0
+			;;
+	esac
+	# What follows Esc. One more Esc is Alt held with the key, as PuTTY sends it: the key is what
+	# follows that one.
+	while :; do
+		if ! IFS= read -rsn1 -t "$KEY_WAIT" byte || [[ -z $byte ]]; then
+			KEY="esc"
+			return 0
+		fi
+		[[ $byte == $'\x1b' ]] || break
+		n=$((n + 1))
+		((n < 8)) || return 0
+	done
+	case "$byte" in
+		"[") ;;
+		O)
+			# A cursor key in the terminal's other mode, or F1 to F4: one more byte
+			IFS= read -rsn1 -t "$KEY_WAIT" byte || return 0
+			case "$byte" in
+				A) KEY="up" ;;
+				B) KEY="down" ;;
+				H) KEY="home" ;;
+				F) KEY="end" ;;
+			esac
+			return 0
+			;;
+		# Alt with a key
+		*) return 0 ;;
+	esac
+	# Numbers and what separates them, then the byte that ends the key. A key with other bytes
+	# before that one is none the script knows, and is read to its end all the same. So is one
+	# longer than any terminal sends.
+	n=0
+	while ((n < 1024)); do
+		IFS= read -rsn1 -t "$KEY_WAIT" byte || return 0
+		n=$((n + 1))
+		case "$byte" in
+			[0-9] | ";" | ":" | "<" | "=" | ">" | "?") ((n > 64)) || seq+="$byte" ;;
+			" " | "!" | '"' | "#" | "$" | "%" | "&" | "'" | "(" | ")" | "*" | "+" | "," | "-" | "." | "/") other=1 ;;
+			*)
+				final="$byte"
+				break
+				;;
+		esac
+	done
+	[[ $other -eq 0 && $n -le 64 ]] || return 0
+	case "$final" in
+		A) KEY="up" ;;
+		B) KEY="down" ;;
+		H) KEY="home" ;;
+		F) KEY="end" ;;
+		"~")
+			case "${seq%%;*}" in
+				1 | 7) KEY="home" ;;
+				4 | 8) KEY="end" ;;
+				5) KEY="pgup" ;;
+				6) KEY="pgdn" ;;
+			esac
+			;;
+		M)
+			# A mouse report of the older form: three more bytes follow it, which need not be
+			# characters, so they are read as bytes
+			[[ -n $seq ]] || LC_ALL=C IFS= read -rsn3 -t "$KEY_WAIT" byte || true
+			;;
+	esac
+	return 0
+}
+
+# Ask for Enter under what an action printed. Once it came, the row that asked is taken away again:
+# the cursor goes up into it, and the row is erased. The blank row above it is then the row above.
+# Status 1, with the row left, when the input is closed (a dropped session).
+_wait_for_key() {
+	printf '  %bPress Enter to return to the menu%b\n' "$C_MUTED" "$C_RESET"
+	GAP_OPEN=0
+	_discard_typed
+	_read_go_on || return 1
+	printf '\033[1A\033[2K'
+	GAP_OPEN=1
+}
+
+# Read keys until one that means "go on": Enter, q or Esc, as on every screen that is only read.
+# No other key does, so that the arrow keys a mouse wheel sends take nothing away that has not
+# been read. Status 1 when the input is closed.
+_read_go_on() {
+	while _read_key; do
+		case "$KEY" in
+			enter | q | Q | esc) return 0 ;;
+		esac
+	done
+	return 1
+}
+
 # Runs on every exit. A change that is still in progress was not finished, so it is undone, without
 # asking anything: the run may have been interrupted.
 # shellcheck disable=SC2329 # Invoked indirectly via trap
 _cleanup() {
 	local rc=$? was_stopped running="" when="after Ombi was removed"
+	# What is printed here can have lost its reader, as when the terminal is gone: printing then
+	# fails, and must not end this before it has undone and let go
+	trap '' PIPE
 	# At a terminal an interrupt leaves "^C" in the row the cursor is in, which is then no blank row
 	# any more: what is said next starts below it
 	[[ $rc -ne 130 ]] || ! _style_rich 1 || GAP_OPEN=0
-	tput cnorm 2> /dev/null || true
+	# The terminal's own screen comes back, and with it the row above the cursor as it was, since
+	# the "^C" went with the alternate screen. What an action that ended badly had said went with it
+	# too, and is printed here.
+	_screen_leave all
+	_screen_record_end
+	_screen_record_print
+	# On the terminal itself: in the process of an action it would end the record in the middle of a row
+	tput cnorm 2> /dev/null 1>&"${SCREEN_FD:-1}" || true
 	if [[ -n ${TMP_TARBALL:-} && -f $TMP_TARBALL ]]; then
 		rm -f "$TMP_TARBALL"
 	fi
@@ -121,6 +450,7 @@ _cleanup() {
 	# to another copy that is still running.
 	[[ ${LOCK_HELD:-0} -ne 1 ]] || ! _lock_names_this_run || _txn_drop_work_files
 	_lock_release
+	_tty_restore
 }
 trap _cleanup EXIT
 # Exit on Ctrl-C / SIGTERM (the EXIT trap then runs _cleanup) instead of carrying on with the next step
@@ -168,7 +498,8 @@ _style_rich() {
 		1) return 0 ;;
 		0) return 1 ;;
 	esac
-	[[ -t $1 ]]
+	# What an action prints is recorded on its way to the terminal
+	[[ -t $1 ]] || _screen_recorded "$1"
 }
 
 # Set REPLY to a text as it is printed. At a terminal every address and every file or folder in it
@@ -397,6 +728,9 @@ FAIL_SAID=0
 
 _fail() {
 	FAIL_SAID=1
+	# Said on the terminal's own screen, where it stays. The process of an action stays where it is:
+	# the run prints what it said as it ends.
+	_screen_leave all
 	_admonition danger -t "ERROR" -- "$1" >&2
 	if [[ $LOG_STARTED -eq 1 && -s $log ]]; then
 		_log_tail
@@ -2773,7 +3107,7 @@ _txn_offer_ombi() {
 	fi
 	if [[ $answer -eq 0 ]]; then
 		for command in "${commands[@]}"; do
-			sudo box "$command" ombi || _warn "'sudo box $command ombi' failed"
+			_host_box "$command" ombi || _warn "'sudo box $command ombi' failed"
 		done
 		return
 	fi
@@ -3346,8 +3680,8 @@ _stop_and_disable_ombi() {
 		_ombi_off_record || _fail "Could not write $OMBI_OFF_FILE, so Ombi was not turned off"
 		TXN_OMBI_STOPPED=1
 	fi
-	sudo box stop ombi 2> /dev/null || true
-	sudo box disable ombi || _fail "'sudo box disable ombi' failed"
+	_host_box stop ombi 2> /dev/null || true
+	_host_box disable ombi || _fail "'sudo box disable ombi' failed"
 
 	local waited=0
 	while pgrep -u "$(whoami)" -f 'Apps/Ombi/Ombi' > /dev/null 2>&1 && ((waited < 10)); do
@@ -3369,7 +3703,7 @@ _stop_and_disable_ombi() {
 _ensure_ombi_route() {
 	if [[ ! -f "$INSTALL_DIR/.ombi.lock" ]]; then
 		_step "Provisioning ${OMBI_BASE_PATH} Nginx route via 'sudo box install ombi'..."
-		sudo box install ombi || _fail "'sudo box install ombi' failed"
+		_host_box install ombi || _fail "'sudo box install ombi' failed"
 	fi
 
 	if [[ ! -f "$INSTALL_DIR/.ombi.lock" ]]; then
@@ -6855,7 +7189,7 @@ _uninstall_ombi() {
 	local p left=0 by_host=1 earlier=""
 	_step "Running 'sudo box remove ombi'..."
 	UNINSTALL_OMBI_STARTED=1
-	if sudo box remove ombi; then
+	if _host_box remove ombi; then
 		UNINSTALL_OMBI_GONE=1
 		UNINSTALL_OMBI_STARTED=0
 		_ombi_off_report quiet
@@ -7186,12 +7520,17 @@ _read_answer() {
 	ANSWER=""
 	# The question was printed on the row above
 	GAP_OPEN=0
+	# What was typed before the question was asked is no answer to it
+	_discard_typed
 	if ! read -r ANSWER; then
 		ANSWER=""
 		# The prompt's line was not ended by an Enter
 		echo ""
 		return 1
 	fi
+	# The terminal showed what was typed, and the Enter ended the row of the question. Neither came
+	# through the pipe to the record, so both are written to it here.
+	[[ $SCREEN_RECORDED -ne 1 || -z $SCREEN_RECORD ]] || printf '%s\n' "$ANSWER" >> "$SCREEN_RECORD"
 }
 
 # Ask a question whose default answer is no. Only y or yes counts, and never without a terminal.
@@ -7634,17 +7973,15 @@ _uninstall_option_row() {
 # UNINSTALL_LEFTOVERS and UNINSTALL_OMBI. Status 1, with none of them set, when the user cancels or
 # the input ends (a dropped session).  $1 = 1 with the menu's proxy option on
 _uninstall_options() {
-	local backups=0 leftovers=0 ombi=0 has_ombi=0 chosen=0 count key seq more
-	# What a key of more than three bytes has sent so far, short of the byte that ends it
-	local unfinished='^\[[0-9;]*$'
+	local backups=0 leftovers=0 ombi=0 has_ombi=0 chosen=0 count was
 	if [[ ${1:-0} -eq 1 || "$(_installed_proxy_mode)" == "1" || -e "$INSTALL_DIR/.ombi.lock" ]]; then
 		has_ombi=1
 	fi
 	count="$(_backup_list | grep -c '')"
 	[[ $count =~ ^[1-9][0-9]*$ ]] || count="none"
 
-	tput civis 2> /dev/null || true
-	printf '\033[2J\033[H'
+	_screen_enter
+	_discard_typed
 	while true; do
 		# Drawn over the last drawing, which had the same rows. Each box leaves the blank row above
 		# it and the one below it.
@@ -7670,42 +8007,34 @@ _uninstall_options() {
 			"$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET" "$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET" \
 			"$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET"
 
-		key=""
-		# Input closed (dropped session, no terminal): cancelled, as by q
-		IFS= read -rsn1 key || break
-		case "$key" in
-			$'\x1b')
-				# Esc alone cancels. An arrow or function key sends more bytes after Esc, up to the
-				# one that ends it: none of them is a key here, where a letter ticks an option.
-				read -rsn2 -t 0.05 seq || seq=""
-				[[ -n $seq ]] || break
-				while [[ $seq =~ $unfinished ]] && IFS= read -rsn1 -t 0.05 more && [[ -n $more ]]; do
-					seq+="$more"
-				done
-				;;
-			b | B) backups=$((1 - backups)) ;;
-			l | L) leftovers=$((1 - leftovers)) ;;
-			m | M) [[ $has_ombi -eq 0 ]] || ombi=$((1 - ombi)) ;;
-			a | A)
-				# All that are shown, or none when all of them were on already
-				if ((backups + leftovers + ombi == 2 + has_ombi)); then
-					backups=0 leftovers=0 ombi=0
-				else
-					backups=1 leftovers=1 ombi=$has_ombi
-				fi
-				;;
-			"")
-				chosen=1
-				break
-				;;
-			q | Q) break ;;
-		esac
+		# Keys are read until one changes what is drawn: a key that does nothing here, and the arrow
+		# keys a mouse wheel sends, draw nothing
+		was="$backups $leftovers $ombi"
+		while [[ "$backups $leftovers $ombi" == "$was" ]]; do
+			# Input closed (dropped session, no terminal): cancelled, as by q
+			_read_key || break 2
+			case "$KEY" in
+				b | B) backups=$((1 - backups)) ;;
+				l | L) leftovers=$((1 - leftovers)) ;;
+				m | M) [[ $has_ombi -eq 0 ]] || ombi=$((1 - ombi)) ;;
+				a | A)
+					# All that are shown, or none when all of them were on already
+					if ((backups + leftovers + ombi == 2 + has_ombi)); then
+						backups=0 leftovers=0 ombi=0
+					else
+						backups=1 leftovers=1 ombi=$has_ombi
+					fi
+					;;
+				enter)
+					chosen=1
+					break 2
+					;;
+				q | Q | esc) break 2 ;;
+			esac
+		done
 	done
 
-	tput cnorm 2> /dev/null || true
-	# End the row of the key bar, and leave a blank row below the screen
-	printf '\n\n'
-	GAP_OPEN=1
+	_screen_leave
 	[[ $chosen -eq 1 ]] || return 1
 	UNINSTALL_BACKUPS=$backups
 	UNINSTALL_LEFTOVERS=$leftovers
@@ -7939,8 +8268,8 @@ _menu() {
 	local has_backups=0
 	[[ -z "$(_backup_list)" ]] || has_backups=1
 
-	tput civis 2> /dev/null || true
-	printf '\033[2J\033[H'
+	_screen_enter
+	_discard_typed
 
 	while true; do
 		local titles=()
@@ -8138,151 +8467,373 @@ _menu() {
 		fi
 		printf '\033[J'
 
-		local key="" seq=""
-		# Input closed (dropped session, no terminal): leave via Exit, never run an action
-		IFS= read -rsn1 key || {
-			selected=$((count - 1))
-			break
-		}
-		if [[ $key == $'\x1b' ]]; then
-			read -rsn2 -t 0.05 seq || seq=""
-			case "$seq" in
-				"[A") ((selected = (selected - 1 + count) % count)) ;;
-				"[B") ((selected = (selected + 1) % count)) ;;
-				"")
+		# Keys are read until one changes what is drawn. A key that does nothing here draws
+		# nothing, and the highlight stops at the first and at the last action: the arrow keys a
+		# mouse wheel sends by the hundred run it to one end, where the rest of them change
+		# nothing, so they are worked off at once and a held key does not carry it round to Exit.
+		local changed=0
+		while [[ $changed -eq 0 ]]; do
+			# Input closed (dropped session, no terminal): leave via Exit, never run an action
+			if ! _read_key; then
+				selected=$((count - 1))
+				break 2
+			fi
+			case "$KEY" in
+				up | k)
+					if ((selected > 0)); then
+						selected=$((selected - 1))
+						changed=1
+					fi
+					;;
+				down | j)
+					if ((selected < count - 1)); then
+						selected=$((selected + 1))
+						changed=1
+					fi
+					;;
+				o | O)
+					checked=$((1 - checked))
+					keep="${actions[$selected]}"
+					changed=1
+					;;
+				a | A)
+					if [[ $has_detected_apps -eq 1 ]]; then
+						auto_checked=$((1 - auto_checked))
+						keep="${actions[$selected]}"
+						changed=1
+					fi
+					;;
+				s | S)
+					if [[ $checked -eq 1 ]]; then
+						subnet_checked=$((1 - subnet_checked))
+						keep="${actions[$selected]}"
+						changed=1
+					fi
+					;;
+				enter) break 2 ;;
+				q | Q | esc)
 					selected=$((count - 1))
-					break
-					;; # Esc
+					break 2
+					;;
+				[1-9])
+					# Jump only: Enter runs the highlighted action
+					if ((KEY <= count && KEY - 1 != selected)); then
+						selected=$((KEY - 1))
+						changed=1
+					fi
+					;;
 			esac
-		elif [[ $key == "o" || $key == "O" ]]; then
-			((checked = 1 - checked))
-			keep="${actions[$selected]}"
-		elif [[ ($has_detected_apps -eq 1) && ($key == "a" || $key == "A") ]]; then
-			((auto_checked = 1 - auto_checked))
-			keep="${actions[$selected]}"
-		elif [[ ($checked -eq 1) && ($key == "s" || $key == "S") ]]; then
-			((subnet_checked = 1 - subnet_checked))
-			keep="${actions[$selected]}"
-		elif [[ $key == "k" ]]; then
-			((selected = (selected - 1 + count) % count))
-		elif [[ $key == "j" ]]; then
-			((selected = (selected + 1) % count))
-		elif [[ $key == "" ]]; then
-			break # Enter
-		elif [[ $key =~ ^[1-9]$ ]] && ((key <= count)); then
-			selected=$((key - 1)) # Jump only: Enter runs the highlighted action
-		elif [[ $key == "q" || $key == "Q" ]]; then
-			selected=$((count - 1))
-			break
-		fi
+		done
 	done
 
-	tput cnorm 2> /dev/null || true
-	# End the row of the key bar, and leave a blank row below the menu
-	printf '\n\n'
-	GAP_OPEN=1
+	_screen_leave
 	USE_OMBI_PROXY=$checked
 	AUTO_CONFIG_APPS=$auto_checked
 	USE_SUBNET_ALL=$subnet_checked
 	MENU_ACTION="${actions[$selected]}"
 }
 
-# Show the menu until an action is chosen that is run, or Exit. Status / Help changes nothing, so
-# after it any key brings the menu back, as it was left. Input that is closed on the status page (a
-# dropped session) ends the run through Exit.
-_menu_until_action() {
-	local key
-	_menu
-	while [[ $MENU_ACTION == "status" ]]; do
-		printf '\033[2J\033[H'
-		GAP_OPEN=0
-		_action_status
-		_gap
-		printf '  %bPress any key to return to the menu%b\n' "$C_MUTED" "$C_RESET"
-		if ! IFS= read -rsn1 key; then
-			MENU_ACTION="exit"
-			return 0
+# --- The pager -----------------------------------------------------------------
+# What is taller than the terminal is shown a screenful at a time, as the alternate screen has no
+# scrollback: Status / Help, and what an action that is done has said.
+
+# The rows to show, as they were printed, and as a terminal of PAGE_COLS columns shows them
+PAGE_ROWS=()
+PAGE_FOLDED=()
+PAGE_COLS=0
+# 1 once the terminal has changed its size while a page is shown
+PAGE_RESIZED=0
+# What a terminal acts on and does not show, at the start of a text, and the text after it
+readonly PAGE_RE_SEQ=$'^(\033\\[[0-9;?]*[A-Za-z])(.*)$'
+
+# Set PAGE_FOLDED to the rows of PAGE_ROWS as a terminal shows them: a row wider than the terminal
+# takes as many rows as it runs on into, so that all of it can be read. The colour a row is cut in
+# is carried into the next.  $1 = the columns of the terminal
+_page_fold() {
+	local cols="$1" row rest run out sgr width room
+	PAGE_FOLDED=()
+	PAGE_COLS="$cols"
+	for row in ${PAGE_ROWS[@]+"${PAGE_ROWS[@]}"}; do
+		# With what is not shown counted in, it is no wider than this
+		if ((${#row} <= cols)); then
+			PAGE_FOLDED+=("$row")
+			continue
 		fi
-		# An arrow or function key sends more bytes after Esc: they are not keys for the menu
-		[[ $key != $'\x1b' ]] || read -rsn2 -t 0.05 key || true
-		_menu "$USE_OMBI_PROXY" "$AUTO_CONFIG_APPS" status "$USE_SUBNET_ALL"
+		rest="$row" out="" sgr="" width=0
+		while [[ -n $rest ]]; do
+			if [[ $rest =~ $PAGE_RE_SEQ ]]; then
+				out+="${BASH_REMATCH[1]}" rest="${BASH_REMATCH[2]}"
+				[[ ${BASH_REMATCH[1]} != *m ]] || sgr="${BASH_REMATCH[1]}"
+				continue
+			fi
+			# The text up to what is not shown next, or the Esc that starts nothing known
+			run="${rest%%$'\033'*}"
+			[[ -n $run ]] || run="${rest:0:1}"
+			rest="${rest:${#run}}"
+			while [[ -n $run ]]; do
+				room=$((cols - width))
+				if ((room <= 0)); then
+					PAGE_FOLDED+=("$out")
+					out="$sgr" width=0 room=$cols
+				fi
+				out+="${run:0:room}"
+				((${#run} > room)) || room=${#run}
+				width=$((width + room))
+				run="${run:room}"
+			done
+		done
+		PAGE_FOLDED+=("$out")
 	done
 }
 
+# Show PAGE_ROWS on the alternate screen, which is entered already. The arrow keys, which are also
+# what a mouse wheel sends there, scroll by a row, Space and b or Page Down and Page Up by a
+# screenful, g and G or Home and End to either end. It stops at both ends and is drawn only when it
+# moves, so the keys of a wheel are worked off at once. Enter, q and Esc leave, and no other key
+# does. After the terminal changed its size, the next key draws it again for the new one. Status 1
+# when the input is closed (a dropped session).  $1 = end to start at the last screenful (optional)
+_page_show() {
+	local at="${1:-}" top=0 shown=-1 view=1 blank=1 lowest=0 total=0 bottom i frame rc=0 tall=0 cols=0
+	PAGE_RESIZED=1
+	trap 'PAGE_RESIZED=1' WINCH
+	_discard_typed
+	while :; do
+		if [[ $PAGE_RESIZED -eq 1 ]]; then
+			PAGE_RESIZED=0
+			tall="$(_term_size lines)" cols="$(_term_size cols)"
+			[[ $cols == "$PAGE_COLS" && ${#PAGE_FOLDED[@]} -gt 0 ]] || _page_fold "$cols"
+			total=${#PAGE_FOLDED[@]}
+			# All rows but two are the page's: a blank row and the key bar stand under it. A
+			# terminal of fewer than four rows has no room for the blank row.
+			view=$((tall - 2)) blank=1
+			((tall >= 4)) || view=$((tall - 1)) blank=0
+			((view >= 1)) || view=1
+			lowest=$((total - view))
+			((lowest >= 0)) || lowest=0
+			[[ $at != "end" ]] || top=$lowest
+			at=""
+			shown=-1
+		fi
+		((top >= 0)) || top=0
+		((top <= lowest)) || top=$lowest
+		if ((top != shown)); then
+			bottom=$((top + view))
+			((bottom <= total)) || bottom=$total
+			# One write for the whole drawing. Lines do not wrap while it is made: a row that is
+			# too wide after all would push the top of the drawing off the screen.
+			frame=$'\033[H\033[?7l'
+			for ((i = top; i < top + view; i++)); do
+				frame+="${PAGE_FOLDED[i]:-}"$'\033[K\n'
+			done
+			[[ $blank -eq 0 ]] || frame+=$'\033[K\n'
+			printf '%s' "$frame"
+			# The key bar: the last row, left without a newline
+			if ((lowest > 0)); then
+				printf '  %b %s %b %bScroll%b   %b Space %b %bPage%b   %b q %b %bBack to the menu%b   %b%d-%d of %d%b' \
+					"$C_KEY" "$G_UD" "$C_RESET" "$C_MUTED" "$C_RESET" \
+					"$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET" \
+					"$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET" \
+					"$C_MUTED" "$((top + 1))" "$bottom" "$total" "$C_RESET"
+			else
+				printf '  %b q %b %bBack to the menu%b' "$C_KEY" "$C_RESET" "$C_MUTED" "$C_RESET"
+			fi
+			printf '\033[K\033[?7h\033[J'
+			shown=$top
+		fi
+		if ! _read_key; then
+			rc=1
+			break
+		fi
+		case "$KEY" in
+			up | k) top=$((top - 1)) ;;
+			down | j) top=$((top + 1)) ;;
+			pgup | b) top=$((top - view)) ;;
+			pgdn | " ") top=$((top + view)) ;;
+			home | g) top=0 ;;
+			end | G) top=$lowest ;;
+			enter | q | Q | esc) break ;;
+		esac
+	done
+	trap - WINCH
+	return "$rc"
+}
+
+# Show Status / Help on the alternate screen, as the menu is shown, so that nothing of it is left on
+# the terminal's own screen. The page can be taller than the terminal: so it is run first, with
+# what it prints kept, and then shown by the pager. Status 1 when the input is closed (a dropped
+# session).
+_status_page() {
+	local text rich=0 rc=0
+	_screen_enter
+	# The checks can take seconds
+	GAP_OPEN=0
+	_gap
+	_step "Checking every part..."
+	# What the page prints goes into a variable: styled as at a terminal when that is where it is
+	# shown. Its errors are part of the page.
+	! _style_rich 1 || rich=1
+	text="$(
+		[[ $rich -eq 0 ]] || STYLE_RICH=1
+		_action_status 2>&1
+	)"
+	mapfile -t PAGE_ROWS <<< "$text"
+	PAGE_FOLDED=()
+	_page_show || rc=1
+	_screen_leave
+	return "$rc"
+}
+
+# After an action that ended well: what it said stays on the screen until Enter, q or Esc brings the
+# menu back. Where it said more than the terminal has rows, the top of it has run off a screen
+# that has no scrollback: it is then shown by the pager, from its record, at its end, which is what
+# the screen showed. The record is removed. Status 1 when the input is closed (a dropped session).
+_action_done() {
+	local rc=0
+	PAGE_ROWS=() PAGE_FOLDED=()
+	[[ -z $SCREEN_RECORD || ! -s $SCREEN_RECORD ]] || mapfile -t PAGE_ROWS < "$SCREEN_RECORD"
+	_screen_record_drop
+	if ((${#PAGE_ROWS[@]} > 0)); then
+		_page_fold "$(_term_size cols)"
+		# Its rows, the row that asks for Enter and the row the cursor is left in
+		if ((${#PAGE_FOLDED[@]} + 2 > $(_term_size lines))); then
+			_screen_enter
+			_page_show end || rc=1
+			_screen_leave
+			return "$rc"
+		fi
+	fi
+	_wait_for_key
+}
+
+# Show the menu until an action is chosen that is run, or Exit. Status / Help changes nothing, so
+# after it the menu comes back, as it was left. Input that is closed on the status page (a dropped
+# session) ends the run through Exit. The menu, the page and the menu after it are one stay on the
+# alternate screen.
+_menu_until_action() {
+	_screen_enter
+	_menu
+	while [[ $MENU_ACTION == "status" ]]; do
+		if ! _status_page; then
+			MENU_ACTION="exit"
+			break
+		fi
+		_menu "$USE_OMBI_PROXY" "$AUTO_CONFIG_APPS" status "$USE_SUBNET_ALL"
+	done
+	_screen_leave
+}
+
+# The action the menu gave, as the process of its own that _action_shown starts for it. What it
+# sets, the lock it holds and a change it has in progress end with that process, which undoes and
+# lets go as a whole run does when it ends, so the menu that follows starts as the first one did.
+# The traps are set again: a process started this way does not have them.
+_action_process() {
+	local chosen=1
+	trap _cleanup EXIT
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
+	if [[ -n $SCREEN_PIPE ]]; then
+		# What is printed from here on goes through the pipe to the record. Errors go the same way
+		# where they were shown on the same terminal, so that the record has them in their place.
+		# The file descriptor this process was given the pipe as is closed: see _screen_recorded.
+		exec {SCREEN_PIPE}>&-
+		SCREEN_RECORDED=1
+		[[ ! /dev/fd/2 -ef /dev/fd/$SCREEN_FD ]] || exec 2>&1
+	fi
+	# The options of an uninstall are a screen of their own, drawn on the terminal itself
+	[[ $MENU_ACTION != "uninstall" ]] || _uninstall_options "$USE_OMBI_PROXY" 1>&"${SCREEN_FD:-1}" || chosen=0
+	# An action starts on an empty screen, one blank row above what it says
+	_screen_fresh
+	_gap
+	case "$MENU_ACTION" in
+		"install")
+			_start_log
+			_action_install "$USE_OMBI_PROXY" "$AUTO_CONFIG_APPS" || exit 1
+			;;
+		"reinstall")
+			_start_log
+			_action_update "$USE_OMBI_PROXY" "$AUTO_CONFIG_APPS" 0 || exit 1
+			;;
+		"proxy")
+			_start_log
+			_action_proxy || exit 1
+			;;
+		"auto_config")
+			_start_log
+			# In the mode Seerr is installed in, not the one the on-screen proxy toggle shows
+			_action_auto_config || exit 1
+			;;
+		"restore")
+			_action_restore
+			;;
+		"uninstall")
+			if [[ $chosen -eq 0 ]]; then
+				_info "Aborted. Nothing was removed."
+			else
+				_action_uninstall || exit 1
+			fi
+			;;
+	esac
+	# One blank row above the row that asks for a key, also after a box, which left its own
+	_gap
+	exit 0
+}
+
+# Run the action the menu gave and show it on the alternate screen, recorded where that is a
+# terminal. Status: that of the action. The record is left: _action_done shows or removes that of
+# an action that ended well, and _cleanup prints that of one that did not as the run ends, also
+# after Ctrl-C, where the run ends the moment the action has.
+_action_shown() {
+	local rc=0
+	SCREEN_RECORD="" SCREEN_PIPE="" SCREEN_TEE_PID=""
+	if _screen_is_terminal; then
+		# What runs that were killed have left
+		find "$LOG_DIR" -maxdepth 1 -name 'seerr-screen.*' -mmin +1440 -delete 2> /dev/null || true
+		SCREEN_RECORD="$(mktemp "$LOG_DIR/seerr-screen.XXXXXX" 2> /dev/null)" || SCREEN_RECORD=""
+		SCREEN_RECORD_PID="$BASHPID"
+		# Without a record the action is printed where what it says stays, as it was before the
+		# alternate screen
+		[[ -n $SCREEN_RECORD ]] || _screen_leave all
+	fi
+	if [[ -n $SCREEN_RECORD ]]; then
+		# What writes the record must outlive all that ends a run, or the action would lose where
+		# it prints and end before it has undone its change: Ctrl-C, and a terminate or a hangup
+		# sent to the whole run. It adds to the record, as does an answer that was typed.
+		exec {SCREEN_PIPE}> >(
+			trap '' HUP TERM
+			exec tee -ia "$SCREEN_RECORD"
+		)
+		SCREEN_TEE_PID="${!:-}"
+		(_action_process) 1>&"$SCREEN_PIPE" || rc=$?
+		_screen_record_end
+	else
+		(_action_process) || rc=$?
+	fi
+	return "$rc"
+}
+
 _main() {
-	local key
 	if [[ ! -t 0 ]]; then
 		printf '%s\n' "seerr.sh is interactive and needs a terminal on stdin. Run it directly: ./seerr.sh" >&2
 		exit 1
 	fi
 
+	_tty_save
 	_preflight
-	# An action that is done does not end the run: any key brings the menu back, drawn again from
+	# At a terminal what an action prints is recorded: this is the terminal itself, for what is
+	# drawn on it and is no part of the record
+	! _screen_is_terminal || exec {SCREEN_FD}>&1
+	# An action that is done does not end the run: Enter brings the menu back, drawn again from
 	# what is installed now, until Exit is chosen. One that failed or was interrupted has said why,
 	# and the run ends there with its status.
 	while :; do
+		# The whole run is one stay on the alternate screen: the menu, the action it gave and the
+		# menu after it. Exit says nothing, and the run leaves the terminal's own screen as it was.
+		((ALT_SCREEN > 0)) || _screen_enter
 		_menu_until_action
-		# Exit says nothing: the menu has shown the cursor again and ended below its key bar
 		[[ $MENU_ACTION != "exit" ]] || exit 0
-		# Each action runs in a process of its own. What it sets, the lock it holds and a change it
-		# has in progress end with that process, which undoes and lets go as a whole run does when
-		# it ends, so the menu that follows starts as the first one did. The traps are set again:
-		# a process started this way does not have them.
-		(
-			trap _cleanup EXIT
-			trap 'exit 130' INT
-			trap 'exit 143' TERM
-			case "$MENU_ACTION" in
-				"install")
-					printf '\033[2J\033[H'
-					GAP_OPEN=0
-					_start_log
-					_action_install "$USE_OMBI_PROXY" "$AUTO_CONFIG_APPS" || exit 1
-					;;
-				"reinstall")
-					printf '\033[2J\033[H\n'
-					GAP_OPEN=1
-					_start_log
-					_action_update "$USE_OMBI_PROXY" "$AUTO_CONFIG_APPS" 0 || exit 1
-					;;
-				"proxy")
-					printf '\033[2J\033[H\n'
-					GAP_OPEN=1
-					_start_log
-					_action_proxy || exit 1
-					;;
-				"auto_config")
-					printf '\033[2J\033[H\n'
-					GAP_OPEN=1
-					_start_log
-					# In the mode Seerr is installed in, not the one the on-screen proxy toggle shows
-					_action_auto_config || exit 1
-					;;
-				"restore")
-					printf '\033[2J\033[H\n'
-					GAP_OPEN=1
-					_action_restore
-					;;
-				"uninstall")
-					if ! _uninstall_options "$USE_OMBI_PROXY"; then
-						_info "Aborted. Nothing was removed."
-						_gap
-						exit 0
-					fi
-					printf '\033[2J\033[H'
-					GAP_OPEN=0
-					_action_uninstall || exit 1
-					;;
-			esac
-			# One blank row above the row that asks for a key, also after a box, which left its own
-			_gap
-			exit 0
-		) || exit
-		printf '  %bPress any key to return to the menu%b\n' "$C_MUTED" "$C_RESET"
+		_action_shown || exit
 		# Input that is closed here (a dropped session) ends the run
-		IFS= read -rsn1 key || exit 0
-		# An arrow or function key sends more bytes after Esc: they are not keys for the menu
-		[[ $key != $'\x1b' ]] || read -rsn2 -t 0.05 key || true
+		_action_done || exit 0
 	done
 }
 

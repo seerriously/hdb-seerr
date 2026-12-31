@@ -403,13 +403,13 @@ test_menu_that_comes_back_is_given_the_subnet_option() {
 # Status / Help brings the menu back with the option as it was left, turned on or turned off
 test_status_returns_to_the_menu_with_the_subnet_option_as_it_was() {
     fx_none
-    _menu_until_action < <(printf 'osjjj\n k\n') > "$HOME/out"
+    _menu_until_action < <(printf 'osjjj\nqk\n') > "$HOME/out"
     t_eq "1 1 proxy" "$USE_OMBI_PROXY $USE_SUBNET_ALL $MENU_ACTION" "one row up from Status / Help, both options still on"
     t_eq 1 "$(grep -c 'Seerr is not installed' "$HOME/out")"
     t_contains "$(s_subnet_row)" "[x]"
     fx_ours proxy; fake_unit seerr.service active enabled 4242 0; echo 'SUBNET_ALL=1' >> "$HOME/.config/seerr/install.conf"
     _action_status() { echo "STATUS PAGE"; }
-    _menu_until_action < <(printf 'sjjj\n k\n') > "$HOME/out"
+    _menu_until_action < <(printf 'sjjj\nqk\n') > "$HOME/out"
     t_eq "1 0 proxy" "$USE_OMBI_PROXY $USE_SUBNET_ALL $MENU_ACTION" "recorded as on, turned off, and still off"
     t_eq 1 "$(grep -c 'STATUS PAGE' "$HOME/out")"; t_contains "$(s_subnet_row)" "[ ]"
 }
@@ -462,7 +462,7 @@ s_run_with_the_menu() {
     _preflight() { :; }
     _start_log() { :; }
     : > "$HOME/ran"
-    ( _main ) > "$HOME/out" 2>&1
+    ( trap _cleanup EXIT; _main ) > "$HOME/out" 2>&1
 }
 
 # The action is run with the option as the menu left it, and the menu that comes back after it
@@ -497,29 +497,29 @@ test_checkboxes_use_a_one_cell_mark() {
     [[ "$out" != *"[$G_CHECK]"* ]] || _t_die "the wide tick is still drawn inside a checkbox"
 }
 
-# Status / Help changes nothing, so the run does not end after it: any key brings the menu back,
-# with the highlight still on Status / Help
+# Status / Help changes nothing, so the run does not end after it: q brings the menu back, with the
+# highlight still on Status / Help
 test_status_returns_to_the_menu() {
     fx_none
-    _menu_until_action < <(printf 'jj\n \n q') > "$HOME/out"
+    _menu_until_action < <(printf 'jj\nq\nqq') > "$HOME/out"
     t_eq "exit" "$MENU_ACTION"
     t_eq 2 "$(grep -c 'Seerr is not installed' "$HOME/out")" "Enter on the menu that came back ran it again"
-    t_eq 2 "$(grep -c 'Press any key to return to the menu' "$HOME/out")"
     t_contains "$(declare -f _main)" "_menu_until_action"
 }
 
 # The menu that comes back has the options as they were set, not as they are installed
 test_status_returns_to_the_menu_with_the_options_as_they_were() {
     fx_none
-    _menu_until_action < <(printf 'ojjj\n k\n') > "$HOME/out"
+    _menu_until_action < <(printf 'ojjj\nqk\n') > "$HOME/out"
     t_eq "1 proxy" "$USE_OMBI_PROXY $MENU_ACTION" "one row up from Status / Help, the proxy still on"
     t_eq 1 "$(grep -c 'Seerr is not installed' "$HOME/out")"
 }
 
-# An arrow key is three bytes: the two after Esc must not reach the menu, where Esc alone quits
-test_an_arrow_key_on_the_status_page_only_brings_the_menu_back() {
+# An arrow key scrolls the status page and does not bring the menu back. It is three bytes: the two
+# after Esc must not reach the menu, where Esc alone quits.
+test_an_arrow_key_on_the_status_page_does_not_bring_the_menu_back() {
     fx_none
-    _menu_until_action < <(printf 'jj\n\033[Ak\n') > "$HOME/out"
+    _menu_until_action < <(printf 'jj\n\033[A\033[Bqk\n') > "$HOME/out"
     t_eq "reinstall" "$MENU_ACTION" "one row up from Status / Help"
 }
 
@@ -703,7 +703,7 @@ s_run_uninstall() {
     _uninstall_options() { echo "options $*" >> "$HOME/ran"; return "$S_OPTIONS"; }
     _action_uninstall() { echo "uninstall" >> "$HOME/ran"; return "$S_UNINSTALL"; }
     : > "$HOME/ran"
-    ( _main ) < /dev/null > "$HOME/out" 2>&1
+    ( trap _cleanup EXIT; _main ) < /dev/null > "$HOME/out" 2>&1
 }
 
 # Run a whole run as at a terminal, in which the menu gives the actions named in S_MENU one after
@@ -722,7 +722,7 @@ s_run_actions() {
         MENU_ACTION="${S_MENU[S_MENUS - 1]:-exit}"; USE_OMBI_PROXY=1 AUTO_CONFIG_APPS=0
     }
     : > "$HOME/ran"
-    ( _main ) > "$HOME/out" 2>&1
+    ( trap _cleanup EXIT; _main ) > "$HOME/out" 2>&1
 }
 
 # An action that ends well does not end the run: any key brings the menu back, and Exit ends it
@@ -731,9 +731,9 @@ test_an_action_returns_to_the_menu_when_it_is_done() {
     S_MENU=(restore proxy)
     _action_restore() { echo restore >> "$HOME/ran"; }
     _action_proxy() { echo proxy >> "$HOME/ran"; }
-    s_run_actions < <(printf ' x'); t_eq 0 "$?"
+    s_run_actions < <(printf '\n\n'); t_eq 0 "$?"
     t_eq "menu [],restore,menu [],proxy,menu []" "$(paste -sd, "$HOME/ran")"
-    t_eq 2 "$(grep -c 'Press any key to return to the menu' "$HOME/out")"
+    t_eq 2 "$(grep -c 'Press Enter to return to the menu' "$HOME/out")"
     [[ "$(cat "$HOME/out")" != *"Bye"* ]] || _t_die "a farewell was printed as the run ended"
 }
 
@@ -743,20 +743,23 @@ test_exit_ends_the_run_and_says_nothing() {
     S_MENU=()
     s_run_actions < /dev/null; t_eq 0 "$?"
     t_eq "menu []" "$(paste -sd, "$HOME/ran")"
-    t_eq "" "$(cat "$HOME/out")" "what Exit printed"
+    t_eq "1 1" "$(s_count "$S_ALT_ON") $(s_count "$S_ALT_OFF")"
+    t_eq "x" "$(s_own_screen; printf x)" "what Exit printed on the terminal's own screen"
 }
 
-# The run ends as the menu leaves the terminal: the cursor shown again, and a blank row under the key bar
+# The run ends as the menu leaves the terminal: the cursor shown again, and its own screen back with
+# nothing printed on it
 test_exit_leaves_the_terminal_as_the_menu_left_it() {
     fx_none
     eval "$(declare -f _main | sed 's/\[\[ ! -t 0 \]\]/! s_terminal/')"
     s_terminal() { return 0; }
     _preflight() { :; }
     s_term 24 80
-    ( _main ) < <(printf 'q') > "$HOME/out" 2>&1; t_eq 0 "$?"
+    ( trap _cleanup EXIT; _main ) < <(printf 'q') > "$HOME/out" 2>&1; t_eq 0 "$?"
     [[ "$(cat "$HOME/out")" != *"Bye"* ]] || _t_die "a farewell was printed after the menu"
     t_called '^tput cnorm'
-    t_eq $'\n\nx' "$(tail -c 2 "$HOME/out"; printf x)" "the run ends with the blank row under the menu"
+    t_eq "1 1" "$(s_count "$S_ALT_ON") $(s_count "$S_ALT_OFF")"
+    t_eq "x" "$(s_own_screen; printf x)" "what the run printed on the terminal's own screen"
 }
 
 # What an action set, and the lock it held, end with it: the menu that follows starts as the first
@@ -770,7 +773,7 @@ test_what_an_action_leaves_does_not_reach_the_menu_that_follows() {
         [[ -f "$LOCK_FILE" ]] || echo "no lock" >> "$HOME/ran"
         echo "restore [$BACKUP_DIR]" >> "$HOME/ran"
     }
-    s_run_actions < <(printf ' '); t_eq 0 "$?"
+    s_run_actions < <(printf '\n'); t_eq 0 "$?"
     t_eq "menu [],restore [set by the action],menu []" "$(paste -sd, "$HOME/ran")"
     t_nofile "$LOCK_FILE"
 }
@@ -781,12 +784,15 @@ test_the_row_that_asks_for_a_key_stands_one_blank_row_below_what_the_action_said
     S_MENU=(restore proxy)
     _action_restore() { _ok "Restored"; }
     _action_proxy() { _warn "Careful"; }
-    s_run_actions < <(printf '  '); t_eq 0 "$?"
+    s_run_actions < <(printf '\n\n'); t_eq 0 "$?"
     local out; out="$(sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g' "$HOME/out")"
-    t_contains "$out" "Restored"$'\n\n'"  Press any key to return to the menu"
+    t_contains "$out" "Restored"$'\n\n'"  Press Enter to return to the menu"
     t_contains "$out" "Careful"$'\n'"  ${G_BL}"
-    t_eq 2 "$(grep -c 'Press any key to return to the menu' <<< "$out")"
-    t_boxes_stand_alone "$out"
+    t_eq 2 "$(grep -c 'Press Enter to return to the menu' <<< "$out")"
+    # The screen of the second action, as the terminal shows it: between the erase it starts with and
+    # the one the run ends with
+    out="$(cat "$HOME/out")"; out="${out%$'\033[2J\033[H'*}"
+    t_boxes_stand_alone "$(printf '%s' "${out##*$'\033[2J\033[H'}" | t_shown)"
 }
 
 # An action that failed has said why: the run ends there with its status, and what it held is let
@@ -795,12 +801,12 @@ test_an_action_that_fails_ends_the_run() {
     fx_none
     S_MENU=(restore restore)
     _action_restore() { _action_lock; echo restore >> "$HOME/ran"; exit 1; }
-    s_run_actions < <(printf '  '); t_eq 1 "$?"
+    s_run_actions < <(printf '\n\n'); t_eq 1 "$?"
     t_eq "menu [],restore" "$(paste -sd, "$HOME/ran")" "the menu came back after an action that failed"
     [[ "$(cat "$HOME/out")" != *"Press any key"* ]] || _t_die "a key was asked for after an action that failed"
     t_nofile "$LOCK_FILE"
     _action_restore() { echo restore >> "$HOME/ran"; exit 130; }
-    s_run_actions < <(printf '  '); t_eq 130 "$?"
+    s_run_actions < <(printf '\n\n'); t_eq 130 "$?"
     t_eq "menu [],restore" "$(paste -sd, "$HOME/ran")" "the menu came back after an interrupt"
 }
 
@@ -829,4 +835,667 @@ test_main_ends_at_cancelled_options_without_uninstalling() {
     s_run_uninstall 1; t_eq 0 "$?"
     t_eq "options 1" "$(paste -sd, "$HOME/ran")" "the uninstall ran after its options were cancelled"
     t_contains "$(cat "$HOME/out")" "Aborted. Nothing was removed."
+}
+
+# --- The alternate screen ----------------------------------------------------
+
+# What switches a terminal to its alternate screen, and back to its own
+S_ALT_ON=$'\033[?1049h' S_ALT_OFF=$'\033[?1049l'
+
+# Print how often a text is in $HOME/out  $1 = the text
+s_count() {
+    grep -aoF -- "$1" "$HOME/out" | wc -l
+}
+
+# Print what of $HOME/out was printed on the terminal's own screen: all but what stands between a
+# switch to the alternate screen and the switch back
+s_own_screen() {
+    local out rest
+    out="$(cat "$HOME/out"; printf x)"; out="${out%x}"
+    while [[ "$out" == *"$S_ALT_ON"* ]]; do
+        printf '%s' "${out%%"$S_ALT_ON"*}"
+        rest="${out#*"$S_ALT_ON"}"
+        [[ "$rest" == *"$S_ALT_OFF"* ]] || _t_die "the alternate screen was not left"
+        out="${rest#*"$S_ALT_OFF"}"
+    done
+    printf '%s' "$out"
+}
+
+# The menu is drawn on the alternate screen, as a pager draws: the terminal's own screen keeps what
+# it showed, nothing of it is pushed into the scrollback, and not a row of the menu is printed on it.
+# The row above the cursor there is what it was.
+test_the_menu_is_drawn_on_the_alternate_screen() {
+    fx_none
+    local keys
+    for keys in 'q' 'o\n' 'jj\n' '\033' ''; do
+        GAP_OPEN=0
+        _menu < <(printf '%b' "$keys") > "$HOME/out"
+        t_eq "1 1" "$(s_count "$S_ALT_ON") $(s_count "$S_ALT_OFF")" "[$keys]"
+        t_eq "x" "$(s_own_screen; printf x)" "[$keys] what was printed on the terminal's own screen"
+        t_eq 0 "$GAP_OPEN" "[$keys] the row above was not blank, and is not now"
+    done
+    # A terminal without an alternate screen ignores the switch: there the erase on the way in gives
+    # the menu the screen, and the erase on the way out lets what follows start at its top
+    t_contains "$(cat "$HOME/out")" "$S_ALT_ON"$'\033[2J\033[H'
+    t_contains "$(cat "$HOME/out")" $'\033[2J\033[H'"$S_ALT_OFF"
+    t_called '^tput civis'; t_called '^tput cnorm'
+    GAP_OPEN=1
+    _menu < <(printf 'q') > "$HOME/out"
+    t_eq 1 "$GAP_OPEN" "the row above was blank, and still is"
+}
+
+test_the_options_of_an_uninstall_are_drawn_on_the_alternate_screen() {
+    fx_ours proxy
+    local keys
+    for keys in '\n' 'bl\n' 'q' '\033' ''; do
+        GAP_OPEN=0
+        s_options "$keys"
+        t_eq "1 1" "$(s_count "$S_ALT_ON") $(s_count "$S_ALT_OFF")" "[$keys]"
+        t_eq "x" "$(s_own_screen; printf x)" "[$keys] what was printed on the terminal's own screen"
+        t_eq 0 "$GAP_OPEN" "[$keys] the row above was not blank, and is not now"
+    done
+    t_contains "$(cat "$HOME/out")" "$S_ALT_ON"$'\033[2J\033[H'
+    t_contains "$(cat "$HOME/out")" $'\033[2J\033[H'"$S_ALT_OFF"
+    t_called '^tput civis'; t_called '^tput cnorm'
+    GAP_OPEN=1
+    s_options 'q'
+    t_eq 1 "$GAP_OPEN" "the row above was blank, and still is"
+}
+
+# --- The status page ----------------------------------------------------------
+
+# A status page of so many rows, each "status row N."  $1 = how many
+s_long_status() {
+    S_STATUS_ROWS="$1"
+    _action_status() {
+        local i
+        for ((i = 1; i <= S_STATUS_ROWS; i++)); do echo "status row $i."; done
+    }
+}
+
+# Show the status page, press these keys, and print the first and the last row of the status that
+# the drawing made last shows, as 1-22. What was printed is left in $HOME/out.
+# $1 = the keys, as printf %b takes them
+s_page_shows() {
+    _status_page < <(printf '%b' "$1") > "$HOME/out"
+    s_last_drawing | grep -ao 'status row [0-9]*' | grep -o '[0-9]*$' | sed -n '1p;$p' | paste -sd-
+}
+
+# Status / Help is shown on the alternate screen, as the menu is: not a row of it is printed on the
+# terminal's own screen, so that none is left there when the run ends. The menu, the page and the
+# menu that comes back are one stay on the alternate screen.
+test_the_status_page_is_shown_on_the_alternate_screen() {
+    fx_none
+    GAP_OPEN=0
+    _menu_until_action < <(printf 'jj\nq\nqq') > "$HOME/out"
+    t_eq "exit" "$MENU_ACTION"
+    t_eq "1 1" "$(s_count "$S_ALT_ON") $(s_count "$S_ALT_OFF")" "one stay for the menu, the page and the menu after it"
+    t_eq "x" "$(s_own_screen; printf x)" "what was printed on the terminal's own screen"
+    t_eq 2 "$(grep -c 'Seerr is not installed' "$HOME/out")"
+    t_eq 0 "$GAP_OPEN" "the row above was not blank, and is not now"
+    [[ "$(cat "$HOME/out")" != *"Press any key"* ]] || _t_die "the page still asks for any key"
+    # The checks can take seconds: the page says so before it runs them
+    _status_page < <(printf 'q') > "$HOME/out"
+    t_contains "$(cat "$HOME/out")" "Checking every part"
+}
+
+# Enter, q and Esc bring the menu back. No other key does, so that a key pressed by mistake, or a
+# mouse wheel, cannot: the page stays until one of the three. Input that ends there ends the run.
+test_only_enter_q_and_esc_leave_the_status_page() {
+    fx_none; s_long_status 3
+    local key
+    for key in '\n' 'q' 'Q' '\033'; do
+        _status_page < <(printf '%b' "x1 o\033[C$key") > "$HOME/out"; t_eq 0 "$?" "[$key]"
+    done
+    _status_page < <(printf 'x1 o') > "$HOME/out"; t_eq 1 "$?" "the input ended"
+    _menu_until_action < <(printf 'jj\nxyz') > "$HOME/out"
+    t_eq "exit" "$MENU_ACTION" "the input ended on the page"
+}
+
+# A page taller than the terminal is scrolled with the arrow keys, which is also what a mouse wheel
+# sends on the alternate screen, by the page with Space and b or Page Down and Page Up, and to
+# either end with g and G or Home and End. It stops at both ends.
+test_the_status_page_scrolls_where_the_terminal_is_too_short_for_it() {
+    fx_none; s_long_status 60; s_term 24 80
+    t_eq "1-22" "$(s_page_shows 'q')" "22 rows of the page, a blank row and the key bar"
+    t_contains "$(s_last_drawing | tail -n 1)" "1-22 of 60"
+    t_contains "$(s_last_drawing | tail -n 1)" "Scroll"
+    (($(s_last_drawing | tail -n 1 | s_widest) < 80)) || _t_die "the key bar runs on"
+    t_eq "2-23" "$(s_page_shows '\033[Bq')"; t_eq "2-23" "$(s_page_shows 'jq')"; t_eq "2-23" "$(s_page_shows '\033OBq')"
+    t_eq 24 "$(($(s_last_drawing | wc -l) + 1))" "the rows of a drawing"
+    t_eq "2-23" "$(s_page_shows 'jj\033[Aq')"; t_eq "2-23" "$(s_page_shows 'jjkq')"
+    t_eq "23-44" "$(s_page_shows ' q')"; t_eq "23-44" "$(s_page_shows '\033[6~q')"
+    t_eq "1-22" "$(s_page_shows ' \033[5~q')"; t_eq "2-23" "$(s_page_shows 'j bq')"
+    t_eq "1-22" "$(s_page_shows 'jbq')" "a page up stops at the top"
+    t_eq "39-60" "$(s_page_shows 'Gq')"; t_eq "39-60" "$(s_page_shows '\033[Fq')"; t_eq "39-60" "$(s_page_shows '   q')"
+    t_contains "$(s_last_drawing | tail -n 1)" "39-60 of 60"
+    t_eq "1-22" "$(s_page_shows 'Ggq')"; t_eq "1-22" "$(s_page_shows 'G\033[Hq')"
+    t_eq "38-59" "$(s_page_shows 'Gjjkq')" "a row down stops at the end"
+    # A page that fits is drawn once, and offers no scrolling
+    s_long_status 5
+    t_eq "1-5" "$(s_page_shows 'jjG kq')"
+    t_eq 1 "$(s_count $'\033[J')" "drawings"
+    [[ "$(s_last_drawing | tail -n 1)" != *Scroll* ]] || _t_die "a page that fits offers scrolling"
+}
+
+# Print the drawing of a page that was made last, without what was printed before it
+s_frame() {
+    local drawing
+    drawing="$(s_last_drawing; printf x)"
+    drawing="${drawing%x}"
+    printf '%s' "${drawing##*$'\033[H'}"
+}
+
+# A row wider than the terminal takes as many rows as it runs on into, so that all of it can be
+# read, and is counted as that many
+test_a_row_of_a_page_that_is_too_wide_is_folded() {
+    fx_none; s_term 24 20
+    _action_status() { echo "short"; printf '%bABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789%b\n' "$C_GREEN" "$C_RESET"; echo "end"; }
+    _status_page < <(printf 'q') > "$HOME/out"
+    local shown; shown="$(s_frame | sed -e 's/\x1b\[[?0-9;]*[A-Za-z]//g')"
+    t_eq "short|ABCDEFGHIJKLMNOPQRST|UVWXYZabcdefghijklmn|opqrstuvwxyz01234567|89|end" "$(head -n 6 <<< "$shown" | paste -sd'|')"
+    # The colour the row was cut in is carried into each of its rows
+    t_eq 4 "$(s_frame | grep -acF -- "$C_GREEN")"
+    # shellcheck disable=SC2034 # read by seerr.sh
+    PAGE_ROWS=("0123456789" "" "abc"); _page_fold 4
+    t_eq "0123|4567|89||abc" "$(printf '%s\n' "${PAGE_FOLDED[@]}" | paste -sd'|')"
+}
+
+# A terminal that changes its size under the page: the next key draws the page for the new size. A
+# terminal of very few rows gets no more rows than it has.
+test_a_page_follows_the_size_of_the_terminal() {
+    fx_none; s_long_status 60
+    echo 40 > "$HOME/rows"
+    tput() { case "${1:-}" in lines) cat "$HOME/rows" ;; cols) echo 80 ;; esac; }
+    local me="$BASHPID"
+    _status_page < <(command sleep 0.3; echo 10 > "$HOME/rows"; kill -WINCH "$me"; command sleep 0.3; printf 'jq') > "$HOME/out"
+    t_eq "2-9" "$(s_last_drawing | grep -ao 'status row [0-9]*' | grep -o '[0-9]*$' | sed -n '1p;$p' | paste -sd-)"
+    t_eq 10 "$(($(s_last_drawing | wc -l) + 1))" "the rows of a drawing after the terminal shrank"
+    local rows
+    for rows in 3 2; do
+        s_term "$rows" 80
+        _status_page < <(printf 'q') > "$HOME/out"
+        t_eq "$rows" "$(($(s_frame | wc -l) + 1))" "the rows of a drawing on a terminal of $rows"
+    done
+}
+
+# What an action that is done has said and that is taller than the terminal is shown by the pager,
+# at its end: the alternate screen has no scrollback to find its top in. What fits is left as it is.
+test_what_a_finished_action_said_is_paged_where_it_is_too_tall() {
+    fx_none; s_term 24 80
+    S_MENU=(restore)
+    _action_restore() { local i; for ((i = 1; i <= 60; i++)); do echo "status row $i."; done; }
+    s_run_recorded < <(printf 'k \033[B\n'); t_eq 0 "$?"
+    [[ "$(cat "$HOME/out")" != *"Press Enter to return"* ]] || _t_die "the row that asks for Enter was printed under a page"
+    t_contains "$(cat "$HOME/out")" "Back to the menu"
+    # Its last screenful first, then a row up, a screenful down (the end again), a row down
+    t_eq "39-60" "$(s_last_drawing | grep -ao 'status row [0-9]*' | grep -o '[0-9]*$' | sed -n '1p;$p' | paste -sd-)"
+    t_eq 3 "$(s_count $'\033[J')" "drawings: the end, a row up, the end"
+    t_eq "x" "$(s_own_screen; printf x)"; t_eq "" "$(find "$HOME/.logs" -name 'seerr-screen.*')"
+    t_eq "menu [],menu []" "$(paste -sd, "$HOME/ran")"
+    # What fits: no page
+    _action_restore() { echo "one row"; }
+    s_run_recorded < <(printf 'k \n'); t_eq 0 "$?"
+    t_eq "0 1" "$(s_count $'\033[J') $(s_count 'Press Enter to return to the menu')"
+    # The input ends on the page: the run ends
+    _action_restore() { local i; for ((i = 1; i <= 60; i++)); do echo "status row $i."; done; }
+    S_MENU=(restore restore)
+    s_run_recorded < <(printf 'k'); t_eq 0 "$?"
+    t_eq "menu []" "$(paste -sd, "$HOME/ran")"
+}
+
+# A mouse wheel sends arrow keys by the hundred. The page is drawn only when it moves, so that the
+# keys are worked off at once and it stands still as soon as the wheel does.
+test_a_flood_of_arrow_keys_draws_the_status_page_no_more_often_than_it_moves() {
+    fx_none; s_long_status 60; s_term 24 80
+    local flood
+    flood="$(printf '\033[B%.0s' {1..300})"
+    t_eq "39-60" "$(s_page_shows "${flood}q")"
+    t_eq 39 "$(s_count $'\033[J')" "drawn once, and once for each of the 38 rows down"
+    flood="$(printf '\033[A%.0s' {1..300})"
+    t_eq "1-22" "$(s_page_shows "${flood}q")"
+    t_eq 1 "$(s_count $'\033[J')" "at the top already: drawn once"
+}
+
+# A screen shown from inside another stays on the alternate screen until the outer one is left, and a
+# run that ends inside both leaves it once
+test_a_screen_inside_a_screen_leaves_the_alternate_screen_once() {
+    fx_none
+    { _screen_enter; _screen_enter; _screen_leave; } > "$HOME/out"
+    t_eq "1 0" "$(s_count "$S_ALT_ON") $(s_count "$S_ALT_OFF")" "the inner one is left"
+    _screen_leave >> "$HOME/out"
+    t_eq "1 1" "$(s_count "$S_ALT_ON") $(s_count "$S_ALT_OFF")" "the outer one is left"
+    _screen_leave >> "$HOME/out"
+    t_eq "1 1" "$(s_count "$S_ALT_ON") $(s_count "$S_ALT_OFF")" "left already"
+    ( trap _cleanup EXIT; _screen_enter; _screen_enter; printf 'drawn'; exit 130 ) > "$HOME/out" 2>&1; t_eq 130 "$?"
+    t_eq "1 1" "$(s_count "$S_ALT_ON") $(s_count "$S_ALT_OFF")"
+    t_eq "x" "$(s_own_screen; printf x)"
+}
+
+# --- Keys ----------------------------------------------------------------------
+
+# Read every key of what is given and print their names, each in brackets
+# $1 = the keys, as printf %b takes them
+s_keys() {
+    local names=""
+    while _read_key; do names+="[$KEY]"; done < <(printf '%b' "$1")
+    printf '%s\n' "$names"
+}
+
+# A key that sends several bytes is read whole and given a name. One the script has no use for is
+# read whole all the same and has no name, so that none of its bytes is taken for a key.
+test_a_key_is_read_whole_and_named() {
+    t_eq "[a][Q][5][ ]" "$(s_keys 'aQ5 ')"
+    t_eq "[enter][esc]" "$(s_keys '\n\033')"
+    t_eq "[up][down][up][down]" "$(s_keys '\033[A\033[B\033OA\033OB')" "in either mode of the cursor keys"
+    t_eq "[up][down]" "$(s_keys '\033[1;5A\033[1;2B')" "with Ctrl or Shift"
+    t_eq "[pgup][pgdn][home][end][home][end][home][end]" "$(s_keys '\033[5~\033[6~\033[H\033[F\033[1~\033[4~\033OH\033OF')"
+    # Delete, F5, F1, the arrow right, a mouse wheel reported in either form, Alt with a letter
+    t_eq "[][][][][][][][x]" "$(s_keys '\033[3~\033[15~\033OP\033[C\033[<64;10;5M\033[M`!!\033zx')"
+    _read_key < /dev/null; t_eq 1 "$?" "the input ended"
+    # Alt held with a cursor key, as PuTTY sends it: the key, and no letter of it
+    t_eq "[down][up][up][x]" "$(s_keys '\033\033[B\033\033[A\033\033OAx')"
+    t_eq "[esc]" "$(s_keys '\033\033')"
+    # A key with bytes before the one that ends it, and one longer than any terminal sends: read
+    # to their end, and the key after them is the next key
+    t_eq "[][x]" "$(s_keys '\033[1 qx')"
+    t_eq "[][x]" "$(s_keys "\\033[$(printf '1;%.0s' {1..60})Ax")"
+    # A mouse report of the older form whose last byte is the start of a character that the key
+    # after it does not finish, where characters are more than one byte
+    t_eq "[][x]" "$(LC_ALL=C.UTF-8; s_keys '\033[M !\0303x')"
+    t_eq "[][x]" "$(s_keys '\033[M \0377\0377x')"
+}
+
+# What is thrown away is bounded: input that never pauses does not hold a screen up for ever
+test_what_is_thrown_away_before_a_screen_is_bounded() {
+    _keys_from_terminal() { return 0; }
+    t_eq 11808 "$({ _discard_typed; wc -c; } < <(head -c 20000 /dev/zero | tr '\0' 'x'))"
+}
+
+# Only Enter, q and Esc bring the menu back after an action: the arrow keys a mouse wheel sends, and
+# any other key, leave what the action said on the screen
+test_only_enter_q_and_esc_bring_the_menu_back_after_an_action() {
+    fx_none
+    local key
+    for key in '\n' 'q' 'Q' '\033'; do
+        _wait_for_key < <(printf '%b' " x\033[A\033[B5$key") > "$HOME/out"; t_eq 0 "$?" "[$key]"
+    done
+    _wait_for_key < <(printf ' x\033[A') > "$HOME/out"; t_eq 1 "$?" "the input ended"
+}
+
+# The highlight stops at the first and at the last action. A mouse wheel then runs it to one end,
+# where it stays, and a held key does not carry it round to Exit.
+test_the_highlight_of_the_menu_stops_at_both_ends() {
+    fx_none
+    _menu < <(printf 'k\n') > "$HOME/out"; t_eq "install" "$MENU_ACTION"
+    _menu < <(printf '\033[A\033[A\n') > "$HOME/out"; t_eq "install" "$MENU_ACTION"
+    _menu < <(printf 'jjjjjjjjjjjj\n') > "$HOME/out"; t_eq "exit" "$MENU_ACTION"
+    _menu < <(printf 'jjjjjjjjjjjjk\n') > "$HOME/out"; t_eq "uninstall" "$MENU_ACTION"
+    _menu < <(printf '\033[B\033[B\033[B\033[B\033[B\033[B\033[B\033[B\033[A\n') > "$HOME/out"; t_eq "uninstall" "$MENU_ACTION"
+}
+
+# A mouse wheel sends arrow keys by the hundred. The menu is drawn only when it changes, so that the
+# keys are worked off at once: a key pressed after the wheel acts on what the menu shows.
+test_a_flood_of_arrow_keys_draws_the_menu_no_more_often_than_it_changes() {
+    fx_none
+    local flood
+    flood="$(printf '\033[B%.0s' {1..300})"
+    _menu < <(printf '%s\n' "$flood") > "$HOME/out"
+    t_eq "exit" "$MENU_ACTION"
+    t_eq 5 "$(s_count $'\033[J')" "five actions: drawn once, and once for each of the four rows down"
+    # A key that changes nothing draws nothing
+    _menu < <(printf 'xk \033[C1\n') > "$HOME/out"
+    t_eq "install" "$MENU_ACTION"; t_eq 1 "$(s_count $'\033[J')" "drawings"
+    s_options 'x1 jko\033[A\n'; t_eq 1 "$(s_count $'\033[J')" "drawings of the options"
+    s_options 'bx\n'; t_eq 2 "$(s_count $'\033[J')" "drawings of the options"
+}
+
+# Every byte of a key that sends several belongs to that key: none of them is a key of the menu
+test_the_bytes_of_a_long_key_are_not_keys_of_the_menu() {
+    fx_none
+    _menu < <(printf '\033[1;3B\n') > "$HOME/out"
+    t_eq "reinstall" "$MENU_ACTION" "Alt with the arrow down is one row down: its 3 does not jump to the third"
+    _menu < <(printf '\033[3~\033[15~\033[<64;10;5M\n') > "$HOME/out"
+    t_eq "install" "$MENU_ACTION" "Delete, F5 and a mouse wheel report"
+}
+
+# What was typed before a screen asked for a key does not answer it: keys pressed while an action
+# ran, or the hundreds a mouse wheel left behind, are thrown away as each screen is shown. Only at a
+# terminal: keys that are fed in by a script are all read.
+test_what_was_typed_before_a_screen_asked_is_thrown_away() {
+    fx_none
+    local rest="unset"
+    { _discard_typed; IFS= read -r rest; } < <(printf 'abc\n')
+    t_eq "abc" "$rest" "not at a terminal: kept"
+    _keys_from_terminal() { return 0; }
+    { _discard_typed; IFS= read -rn1 rest; t_eq 1 "$?" "something was left to read"; } < <(printf 'ab\033[B\n\ncd')
+    # Each screen that reads a key, and each question
+    _menu < <(printf 'jj\n') > "$HOME/out"; t_eq "exit" "$MENU_ACTION" "the menu"
+    s_options 'bl\n'; t_eq 1 "$?" "the options of an uninstall"
+    _wait_for_key < <(printf '\n') > "$HOME/out"; t_eq 1 "$?" "the row that asks for a key"
+    s_long_status 3
+    _status_page < <(printf 'q') > "$HOME/out"; t_eq 1 "$?" "the status page"
+    _read_answer < <(printf 'y\n') > "$HOME/out"; t_eq 1 "$?" "a question"
+    # shellcheck disable=SC2153 # set by _read_answer
+    t_eq "" "$ANSWER"
+}
+
+# An action is shown on the alternate screen, as the menu is: on a screen of its own that starts
+# empty, one blank row above what it says. Nothing of an action that ended well is printed on the
+# terminal's own screen, and the whole run is one stay on the alternate screen.
+test_an_action_is_shown_on_the_alternate_screen() {
+    fx_none
+    _action_install() { _ok "Done"; }
+    _action_update() { _ok "Done"; }
+    _action_proxy() { _ok "Done"; }
+    _action_auto_config() { _ok "Done"; }
+    _action_restore() { _ok "Done"; }
+    _action_uninstall() { _ok "Done"; }
+    _uninstall_options() { return 0; }
+    local action
+    for action in install reinstall proxy auto_config restore uninstall; do
+        S_MENU=("$action")
+        s_run_actions < <(printf '\n'); t_eq 0 "$?" "$action"
+        t_eq "1 1" "$(s_count "$S_ALT_ON") $(s_count "$S_ALT_OFF")" "$action"
+        t_eq "x" "$(s_own_screen; printf x)" "$action: what was printed on the terminal's own screen"
+        t_contains "$(cat "$HOME/out")" $'\033[2J\033[H\033[K\n'"  ${C_GREEN}${G_CHECK}"
+        t_eq $'\n'"  ${G_CHECK}  Done"$'\n\n'"  Press Enter to return to the menu" \
+            "$(sed -e 's/\x1b\[[?0-9;]*[A-Za-z]//g' "$HOME/out")" "$action"
+        # The cursor is shown while an action runs: its questions are answered there
+        t_called '^tput cnorm'
+    done
+    # An uninstall that is cancelled at its options says so in the same place
+    _uninstall_options() { return 1; }
+    S_MENU=(uninstall)
+    s_run_actions < <(printf '\n'); t_eq 0 "$?"
+    t_eq $'\n'"     Aborted. Nothing was removed."$'\n\n'"  Press Enter to return to the menu" \
+        "$(sed -e 's/\x1b\[[?0-9;]*[A-Za-z]//g' "$HOME/out")"
+    t_eq "x" "$(s_own_screen; printf x)"
+}
+
+# A whole run with the menu and the options as they are: Uninstall Seerr, cancelled at its options,
+# any key, Exit. It is one stay on the alternate screen, and leaves nothing on the terminal's own.
+test_a_whole_run_is_one_stay_on_the_alternate_screen() {
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0
+    _action_uninstall() { echo uninstall >> "$HOME/ran"; }
+    s_run_with_the_menu < <(printf 'jjjjjjjjjk\nq\nq'); t_eq 0 "$?"
+    t_eq "" "$(cat "$HOME/ran")" "the uninstall ran after its options were cancelled"
+    t_eq "1 1" "$(s_count "$S_ALT_ON") $(s_count "$S_ALT_OFF")" "the menu, the options, what was said, the menu"
+    t_contains "$(cat "$HOME/out")" "Aborted. Nothing was removed."
+    t_eq "x" "$(s_own_screen; printf x)" "what was printed on the terminal's own screen"
+}
+
+# --- What an action that ended badly leaves in the terminal ------------------
+
+# Run a whole run as at a terminal whose screen is one too, so that what an action prints is
+# recorded: s_run_actions with that said.  stdin = the keys
+s_run_recorded() {
+    _screen_is_terminal() { return 0; }
+    s_run_actions
+}
+
+# An action that fails or is interrupted ends the run, and what it had on its screen is then printed
+# on the terminal's own, where it stays: the alternate screen takes it along when it is left. All of
+# it, as an error can point at what was said before it.
+test_what_a_failed_action_said_is_left_in_the_terminal() {
+    fx_none
+    S_MENU=(restore)
+    _action_restore() { _ok "Step one"; _fail "It broke"; }
+    s_run_recorded < <(printf '\n'); t_eq 1 "$?"
+    t_eq "1 1" "$(s_count "$S_ALT_ON") $(s_count "$S_ALT_OFF")" "the process of the action does not switch screens"
+    local own; own="$(s_own_screen | t_shown)"
+    t_contains "$own" $'\n'"  ${G_CHECK}  Step one"$'\n'; t_contains "$own" "ERROR"; t_contains "$own" "It broke"
+    t_boxes_stand_alone "$own"
+    t_eq 2 "$(grep -c 'Step one' "$HOME/out")" "shown as it happened, and left in the terminal"
+    t_eq "" "$(find "$HOME/.logs" -name 'seerr-screen.*')" "the record is removed"
+    # One that ends badly without an error box: a warning, and status 1
+    S_MENU=(proxy)
+    _action_proxy() { _info "The checks, listed"; _warn "What is wrong is listed above."; return 1; }
+    s_run_recorded < <(printf '\n'); t_eq 1 "$?"
+    own="$(s_own_screen | t_shown)"
+    t_contains "$own" "The checks, listed"; t_contains "$own" "What is wrong is listed above."
+    # One that is interrupted, with what it says as it ends
+    S_MENU=(restore)
+    # shellcheck disable=SC2034 # read by seerr.sh
+    _action_restore() { _ok "Halfway"; UNINSTALL_OMBI_GONE=1; exit 130; }
+    s_run_recorded < <(printf '\n'); t_eq 130 "$?"
+    own="$(s_own_screen | t_shown)"
+    t_contains "$own" "Halfway"; t_contains "$own" "The uninstall was interrupted"
+    # One that is interrupted at a question: the row of the question is ended, so that the prompt of
+    # the user's shell starts on a row of its own
+    _action_restore() { printf '  Sure? [y/N]: '; exit 130; }
+    s_run_recorded < <(printf '\n'); t_eq 130 "$?"
+    t_eq "  Sure? [y/N]: "$'\n'"x" "$(s_own_screen | t_shown | tail -n 1; printf x)"
+    t_eq "" "$(find "$HOME/.logs" -name 'seerr-screen.*')" "the record is removed"
+}
+
+# What an action that ended well said is not left in the terminal, and its record is removed
+test_what_an_action_that_ended_well_said_is_not_left_in_the_terminal() {
+    fx_none
+    S_MENU=(restore proxy)
+    _action_restore() { _ok "Restored"; }
+    _action_proxy() { _warn "Careful"; }
+    s_run_recorded < <(printf '\n\n'); t_eq 0 "$?"
+    t_eq "x" "$(s_own_screen; printf x)"
+    t_eq 1 "$(grep -c 'Restored' "$HOME/out")"
+    t_eq "" "$(find "$HOME/.logs" -name 'seerr-screen.*')" "the records are removed"
+    t_eq "menu [],menu [],menu []" "$(paste -sd, "$HOME/ran")"
+}
+
+# What is recorded goes through a pipe. The action must not notice: what it prints is styled as at
+# a terminal, and the host's box command, which may ask or draw, still has the terminal itself as
+# its output, so that nothing of it is in the record.
+test_an_action_that_is_recorded_runs_as_at_a_terminal() {
+    fx_none
+    S_MENU=(restore)
+    sudo() { _t_record "sudo $*"; echo "BOX SAYS"; }
+    _action_restore() {
+        if _style_rich 1; then echo "STYLED"; else echo "PLAIN"; fi
+        _host_box install ombi
+        exit 1
+    }
+    s_run_recorded < <(printf '\n'); t_eq 1 "$?"
+    t_called '^sudo box install ombi$'
+    t_contains "$(s_own_screen)" "STYLED"
+    t_eq 1 "$(grep -c 'BOX SAYS' "$HOME/out")" "what box said was shown once"
+    [[ "$(s_own_screen)" != *"BOX SAYS"* ]] || _t_die "what box said is in the record"
+    # Not at a terminal nothing is recorded, and the action is run as it always was
+    _screen_is_terminal() { return 1; }
+    s_run_actions < <(printf '\n'); t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "PLAIN"; t_eq 1 "$(grep -c 'BOX SAYS' "$HOME/out")"
+    t_eq "" "$(find "$HOME/.logs" -name 'seerr-screen.*')"
+}
+
+# Without a record the host's box command is run as it was, with what it prints and what it says of
+# an error where the caller's go. With one, output that the caller sent elsewhere stays there.
+test_the_box_command_of_the_host_is_run_with_its_output_as_it_was() {
+    fx_none
+    sudo() { _t_record "sudo $*"; echo "said"; echo "an error" >&2; return 3; }
+    _host_box stop ombi > "$HOME/out" 2> "$HOME/err"; t_eq 3 "$?"
+    t_called '^sudo box stop ombi$'
+    t_eq "said|an error" "$(cat "$HOME/out")|$(cat "$HOME/err")"
+    S_MENU=(restore)
+    _action_restore() { _host_box stop ombi 2> "$HOME/err" | sed 's/^/kept: /'; echo "status ${PIPESTATUS[0]}"; exit 1; }
+    s_run_recorded < <(printf '\n'); t_eq 1 "$?"
+    t_contains "$(s_own_screen)" "kept: said"; t_contains "$(s_own_screen)" "status 3"
+    t_eq "an error" "$(cat "$HOME/err")"
+}
+
+# box ended with an error. What it said is on the alternate screen alone, which the action may leave
+# with its next step: so the user is asked to read it first, on the terminal itself. Not where the
+# caller did not want box's errors, nor where nothing may be asked.
+test_what_box_said_of_an_error_is_held_on_the_screen_until_it_was_read() {
+    fx_none
+    S_MENU=(restore)
+    sudo() { _t_record "sudo $*"; echo "nginx: the test failed" >&2; return 3; }
+    _can_ask() { return 0; }
+    _action_restore() { _host_box install ombi || _fail "'sudo box install ombi' failed"; }
+    s_run_recorded < <(printf 'x \n'); t_eq 1 "$?"
+    local out; out="$(cat "$HOME/out")"
+    t_eq 1 "$(s_count 'read it, then press Enter to go on')"
+    [[ "${out#*nginx: the test failed}" == *"read it, then press Enter"*"ERROR"* ]] || _t_die "asked before box spoke, or after the error"
+    [[ "$(s_own_screen)" != *"press Enter to go on"* ]] || _t_die "the row that asked is in the record"
+    t_contains "$(s_own_screen)" "'sudo box install ombi' failed"
+    _action_restore() { _host_box stop ombi 2> /dev/null || true; ROLLBACK_INTERACTIVE=0 _host_box start ombi || true; exit 1; }
+    s_run_recorded < /dev/null; t_eq 1 "$?"
+    t_eq 0 "$(s_count 'press Enter to go on')"
+    _can_ask() { return 1; }
+    _action_restore() { _host_box install ombi || exit 1; }
+    s_run_recorded < /dev/null; t_eq 1 "$?"
+    t_eq 0 "$(s_count 'press Enter to go on')"
+}
+
+# The terminal shows an answer as it is typed, and the Enter ends the row of its question. Neither
+# comes through the pipe, so both are written to the record: what follows the question there stands
+# under it, as it did on the screen.
+test_an_answer_that_was_typed_is_in_the_record() {
+    fx_none
+    SCREEN_RECORD="$HOME/record"; : > "$SCREEN_RECORD"
+    _read_answer <<< "yes" > "$HOME/out"; t_eq 0 "$?"
+    t_eq "yes|" "$ANSWER|$(cat "$SCREEN_RECORD")" "outside the process of an action nothing is recorded"
+    # shellcheck disable=SC2034 # read by seerr.sh
+    SCREEN_RECORDED=1
+    _read_answer <<< "  no way " > "$HOME/out"; t_eq 0 "$?"
+    t_eq "no way" "$(cat "$SCREEN_RECORD")"
+}
+
+# What writes the record is not ended by what ends a run: Ctrl-C, and a terminate or a hangup that
+# the whole run is sent. The action then still has where to print, and so lives to undo its change.
+test_what_writes_the_record_outlives_the_signals_that_end_a_run() {
+    fx_none
+    S_MENU=(restore)
+    _action_restore() {
+        _ok "Before"
+        command pkill "-$S_SIG" -f "tee -ia $SCREEN_RECORD" || _t_die "nothing writes the record"
+        command sleep 0.3
+        _ok "After the signal"
+        exit 1
+    }
+    for S_SIG in INT TERM HUP; do
+        s_run_recorded < /dev/null; t_eq 1 "$?" "$S_SIG"
+        t_contains "$(s_own_screen)" "After the signal"
+    done
+}
+
+# A process that prints where nothing reads any more is not ended by that as it ends: what it has to
+# undo and to let go of is still done
+test_a_run_that_ends_goes_on_when_nothing_reads_what_it_prints() {
+    fx_none
+    (
+        trap _cleanup EXIT
+        _lock_release() { : > "$HOME/released"; }
+        # shellcheck disable=SC2034 # read by seerr.sh
+        UNINSTALL_OMBI_GONE=1
+        command sleep 0.3
+        exit 1
+    ) 2>&1 | true
+    [[ -e "$HOME/released" ]] || _t_die "the run ended before it let go"
+}
+
+# A program that an action started and that lives on with the action's output open does not hold
+# the run up: the menu comes back when the action is done
+test_a_program_that_lives_on_with_the_output_open_does_not_hold_the_run_up() {
+    fx_none
+    S_MENU=(restore)
+    _action_restore() { command sleep 7.31 & _ok "Done"; }
+    local began=$SECONDS
+    s_run_recorded < <(printf '\n'); t_eq 0 "$?"
+    command pkill -f 'sleep 7.31' || true
+    ((SECONDS - began < 6)) || _t_die "the run waited $((SECONDS - began)) s for the program to end"
+    t_eq "menu [],menu []" "$(paste -sd, "$HOME/ran")"
+}
+
+# The record is readable by its user alone, and one that a killed run left a day ago is removed
+test_the_record_is_private_and_old_ones_are_removed() {
+    fx_none
+    mkdir -p "$HOME/.logs"
+    : > "$HOME/.logs/seerr-screen.old"; touch -d '2 days ago' "$HOME/.logs/seerr-screen.old"
+    : > "$HOME/.logs/seerr-screen.other"
+    S_MENU=(restore)
+    _action_restore() { stat -c %a "$SCREEN_RECORD" > "$HOME/mode"; }
+    s_run_recorded < <(printf '\n'); t_eq 0 "$?"
+    t_eq 600 "$(cat "$HOME/mode")"
+    t_eq "seerr-screen.other" "$(find "$HOME/.logs" -name 'seerr-screen.*' -printf '%f\n')"
+}
+
+# Where no record can be made, an action is printed on the terminal's own screen, where what it
+# says stays whatever its end: the alternate screen is left for it, and entered again for the menu
+test_without_a_record_an_action_is_printed_on_the_terminals_own_screen() {
+    fx_none
+    mktemp() { return 1; }
+    S_MENU=(restore)
+    _action_restore() { _ok "Said"; }
+    s_run_recorded < <(printf '\n'); t_eq 0 "$?"
+    t_eq "2 2" "$(s_count "$S_ALT_ON") $(s_count "$S_ALT_OFF")"
+    t_contains "$(s_own_screen)" "Said"
+    _action_restore() { _fail "It broke"; }
+    s_run_recorded < <(printf '\n'); t_eq 1 "$?"
+    t_eq "1 1" "$(s_count "$S_ALT_ON") $(s_count "$S_ALT_OFF")"
+    t_contains "$(s_own_screen)" "It broke"
+}
+
+# An error that is said while the alternate screen is shown, outside an action, is said on the
+# terminal's own screen, where it stays
+test_an_error_outside_an_action_is_said_on_the_terminals_own_screen() {
+    fx_none
+    ( trap _cleanup EXIT; _screen_enter; _screen_enter; printf 'the menu'; _fail "It broke" ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_eq "1 1" "$(s_count "$S_ALT_ON") $(s_count "$S_ALT_OFF")"
+    t_contains "$(s_own_screen)" "It broke"
+    [[ "$(s_own_screen)" != *"the menu"* ]] || _t_die "the menu was printed on the terminal's own screen"
+}
+
+# A key is read with the terminal's echo turned off. bash turns it on again when the run ends there,
+# but not when the process of an action does (Ctrl-C at the options of an uninstall): the prompt
+# then shows nothing that is typed. So every process of the run puts the terminal's modes back as
+# it ends, as they were when the run started.
+test_a_run_puts_the_modes_of_the_terminal_back_when_it_ends() {
+    fx_none
+    stty() { _t_record "stty $*"; [[ "${1:-}" != "-g" ]] || echo "saved:modes"; }
+    _tty_in_foreground() { return 0; }
+    ( trap _cleanup EXIT; _tty_save; exit 130 ) > "$HOME/out" 2>&1; t_eq 130 "$?"
+    t_called '^stty saved:modes$'
+    # The run reads them as it starts, and the process of an action puts them back
+    rm -f "$HOME/.fake/calls"
+    S_MENU=(restore)
+    _action_restore() { t_not_called '^stty saved:modes$'; exit 130; }
+    s_run_actions < /dev/null; t_eq 130 "$?"
+    t_called '^stty -g$'; t_called '^stty saved:modes$'
+    # Where they cannot be read (no terminal) nothing is put back
+    rm -f "$HOME/.fake/calls"
+    stty() { _t_record "stty $*"; return 1; }
+    ( trap _cleanup EXIT; _tty_save; exit 0 ) > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_called '^stty -g$'; t_not_called '^stty [^-]'
+}
+
+# The modes are put back last, after all a run undoes and lets go of as it ends: stty stops a
+# process that is in the background (Ctrl-Z, then a kill), which must have undone its change by
+# then. In the background they are not put back at all: the terminal is the user's shell's there.
+test_the_modes_of_the_terminal_are_put_back_last_and_only_in_the_foreground() {
+    fx_none
+    stty() { _t_record "stty $*"; }
+    _lock_release() { _t_record "lock release"; }
+    _tty_in_foreground() { return 0; }
+    # shellcheck disable=SC2034 # read by seerr.sh
+    ( trap _cleanup EXIT; TTY_MODES="saved"; exit 0 ) > "$HOME/out" 2>&1
+    t_eq "lock release,stty saved" "$(grep -E '^(lock|stty)' "$HOME/.fake/calls" | paste -sd,)"
+    rm -f "$HOME/.fake/calls"
+    _tty_in_foreground() { return 1; }
+    # shellcheck disable=SC2034 # read by seerr.sh
+    ( trap _cleanup EXIT; TTY_MODES="saved"; exit 0 ) > "$HOME/out" 2>&1
+    t_not_called '^stty'
+}
+
+# A run that ends while the alternate screen is shown (Ctrl-C at the menu) leaves it first: the
+# terminal's own screen is back, with the cursor. A run that ends anywhere else does not switch,
+# which would move the cursor to where an earlier switch had found it.
+test_a_run_that_ends_on_the_alternate_screen_leaves_it() {
+    fx_none
+    ( trap _cleanup EXIT; _screen_enter; printf 'drawn'; exit 130 ) > "$HOME/out" 2>&1; t_eq 130 "$?"
+    t_eq "1 1" "$(s_count "$S_ALT_ON") $(s_count "$S_ALT_OFF")"
+    t_eq "x" "$(s_own_screen; printf x)"
+    t_called '^tput cnorm'
+    ( trap _cleanup EXIT; exit 130 ) > "$HOME/out" 2>&1; t_eq 130 "$?"
+    t_eq "0 0" "$(s_count "$S_ALT_ON") $(s_count "$S_ALT_OFF")" "not on the alternate screen"
+    ( trap _cleanup EXIT; _menu < <(printf 'q'); exit 0 ) > "$HOME/out" 2>&1; t_eq 0 "$?"
+    t_eq "1 1" "$(s_count "$S_ALT_ON") $(s_count "$S_ALT_OFF")" "left once, by the menu"
 }

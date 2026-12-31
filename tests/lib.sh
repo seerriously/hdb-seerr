@@ -721,10 +721,17 @@ t_called() {
     grep -Eq -- "$1" "$HOME/.fake/calls" 2>/dev/null || _t_die "expected a call matching $1"
 }
 
+# Print what was printed as a terminal shows it: without a row that was taken away again (the row
+# that asks for a key, once a key came), without the colours and without a switch to the alternate
+# screen, which prints nothing in a row.  stdin = what was printed
+t_shown() {
+    sed -z -e 's/[^\n]*\n\x1b\[1A\x1b\[2K//g' -e 's/\x1b\[[?0-9;]*[A-Za-z]//g'
+}
+
 # Fails unless every box in what was printed stands alone, with one blank row above it and one below
-# it, and unless no two blank rows follow each other. Read without the colours. The Enter that ends
-# an answer is not in what was printed: there the row of the question, which ends in a space, runs
-# on into the blank row.  $1 = what was printed
+# it, and unless no two blank rows follow each other. Read as a terminal shows it. The Enter that
+# ends an answer is not in what was printed: there the row of the question, which ends in a space,
+# runs on into the blank row.  $1 = what was printed
 t_boxes_stand_alone() {
     local row above="-" n=0 under_a_box=0
     while IFS= read -r row; do
@@ -736,7 +743,7 @@ t_boxes_stand_alone() {
         under_a_box=0
         [[ "$row" != "  "$'\xe2\x95\xb0'* ]] || under_a_box=1
         above="$row"
-    done < <(printf '%s\n' "$1" | sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g')
+    done < <(printf '%s\n' "$1" | t_shown)
 }
 
 # Passes only when nothing was recorded or grep finds no match; a grep error is a failure
