@@ -190,7 +190,7 @@ test_status_shows_a_second_address_that_does_not_answer_as_the_answer_of_the_pro
     s_healthy_subnet
     curl() { [[ "$*" != *"//10.0.0.5:5054"* ]] || return 7; _t_curl "$@"; }
     local part; part="$(s_proxy_part)"
-    t_contains "$part" "$(s_row "$G_CROSS" "Proxy answers" "the proxy does not answer on 10.0.0.5:5054")"$'\n'"       Why:  The proxy serves 127.0.0.1 alone."
+    t_contains "$part" "$(s_row "$G_CROSS" "Proxy answers" "the proxy does not answer on 10.0.0.5:5054")"$'\n'"       Why:  The proxy is not reached at 10.0.0.5. A host whose route for Ombi leads to"
     t_contains "$part" "       Fix:  run 'systemctl --user restart seerr-proxy', then read"
     t_contains "$part" "  FALLBACK"$'\n'"$(s_row "$G_CHECK" "Proxy on 127.0.0.1" "http://127.0.0.1:5054$OMBI_BASE_PATH/api/v1/status")"$'\n\n'"  ${G_TL}${G_HZ} ${G_INFO}  INFO"
     t_contains "$part" "1 problem(s) found."
@@ -286,9 +286,33 @@ test_status_blames_the_route_when_only_the_public_address_fails() {
     s_healthy_proxy
     fake_http "https://host.test$OMBI_BASE_PATH/api/v1/status" 502 ''
     local out; out="$(_action_status)"
-    t_contains "$out" "1 problem(s) found. Start with: contact your host's support"
+    t_contains "$out" "1 problem(s) found. Start with: see the other checks of the proxy first. If they pass, the host's route leads somewhere else than to the proxy:"
     t_contains "$out" "Seerr and its proxy work on this machine, but the public address does not reach them. That route belongs to the host's web server, and this script cannot repair it. Contact your host's support and give them: https://host.test$OMBI_BASE_PATH should lead to port 5054."
     [[ "$out" != *"clear its cache"* ]] || _t_die "the cache advice was given with a problem open"
+}
+
+# A name that was not found, and no answer at all, showed nothing of the route: it is not blamed,
+# and the user is sent to a browser to see
+test_status_does_not_blame_the_route_when_the_public_address_was_not_reached_from_this_host() {
+    s_healthy_proxy
+    local rc out
+    for rc in 6 7; do
+        # shellcheck disable=SC2329 # called by seerr.sh
+        curl() { [[ "$*" != *"https://host.test"* ]] || { printf '\n000'; return "$rc"; }; _t_curl "$@"; }
+        out="$(_action_status)"
+        t_contains "$out" "1 problem(s) found. Start with: open "
+        t_contains "$out" "Seerr and its proxy work on this machine. Whether the public address reaches them was not seen from this host: open https://host.test$OMBI_BASE_PATH in a browser."
+        [[ "$out" != *"does not reach them"* ]] || _t_die "the route was blamed unseen (curl $rc)"
+    done
+}
+
+# What the proxy itself answered came through the route: no word of the host's web server
+test_status_does_not_blame_the_route_for_an_answer_of_the_proxy() {
+    s_healthy_proxy
+    fake_http "https://host.test$OMBI_BASE_PATH/api/v1/status" 503 'Seerr is being installed or updated. It is back when that is done.'
+    local out; out="$(_action_status)"
+    t_contains "$out" "answers 503: Seerr is being installed or updated"
+    [[ "$out" != *"host's web server"* && "$out" != *"support"* ]] || _t_die "the route was blamed for the proxy's own answer"
 }
 
 # Looking says what an earlier run could not say about Ombi, and leaves the record for the next action
@@ -309,6 +333,60 @@ test_status_says_nothing_of_ombi_behind_a_proxy_that_works() {
     t_eq "" "$(grep 'problem' <<< "$out" || true)"; t_eq "" "$(grep -E 'turned Ombi off|sudo box' <<< "$out" || true)"
 }
 
+# A run killed while it had Seerr stopped for its backup had changed nothing and left no marker:
+# only the record of what it had stopped. Looking says what is still down and what starts it, and
+# leaves the record for the next action.
+test_status_says_that_a_killed_run_left_seerr_stopped() {
+    fx_ours standalone; fake_unit seerr.service inactive enabled; mkdir -p "$BACKUP_ROOT"; echo 'seerr' > "$STOPPED_FILE"
+    local out; out="$(_action_status)"
+    t_contains "$out" "An earlier run was killed while it had seerr stopped for a backup, and seerr is still stopped"
+    t_contains "$out" "That run had changed nothing. To start seerr now, run: systemctl --user start seerr"
+    t_contains "$out" 'Otherwise the next action you run starts it again first, unless that is "Uninstall Seerr".'
+    t_eq 1 "$(grep -c 'stopped for a backup' <<< "$out")"
+    t_eq 'seerr' "$(cat "$STOPPED_FILE")"; t_not_called '^systemctl --user (start|restart|reset-failed)'
+}
+test_status_names_both_units_that_a_killed_run_left_stopped() {
+    fx_ours proxy; fake_unit seerr.service inactive enabled; fake_unit seerr-proxy.service inactive enabled
+    mkdir -p "$BACKUP_ROOT"; printf 'seerr\nseerr-proxy\n' > "$STOPPED_FILE"
+    local out; out="$(_action_status)"
+    t_contains "$out" "An earlier run was killed while it had seerr and seerr-proxy stopped for a backup, and they are still stopped"
+    t_contains "$out" "To start them now, run: systemctl --user start seerr seerr-proxy"
+    t_contains "$out" 'Otherwise the next action you run starts them again first, unless that is "Uninstall Seerr".'
+    # Only what is still down is named as that
+    fake_unit seerr.service active enabled 4242 0
+    out="$(_action_status)"
+    t_contains "$out" "An earlier run was killed while it had seerr and seerr-proxy stopped for a backup, and seerr-proxy is still stopped"
+    t_contains "$out" "To start seerr-proxy now, run: systemctl --user start seerr-proxy"
+    [[ "$out" != *"systemctl --user start seerr seerr-proxy"* ]] || _t_die "a unit that runs was told to be started"
+}
+# Nothing of the kind where nothing is down any more, where a marker says that a change was not
+# finished (the next action deals with both), or where the record names nothing this script stops
+test_status_says_nothing_of_a_stopped_record_that_needs_nothing_done() {
+    local out
+    fx_ours standalone; fake_unit seerr.service active enabled 4242 0; mkdir -p "$BACKUP_ROOT"; echo 'seerr' > "$STOPPED_FILE"
+    out="$(_action_status)"; t_eq "" "$(grep 'stopped for a backup' <<< "$out" || true)" "Seerr runs again"
+    fake_unit seerr.service inactive enabled; echo 'PHASE=changing' > "$MARKER_FILE"
+    out="$(_action_status)"; t_eq "" "$(grep 'stopped for a backup' <<< "$out" || true)" "a marker says more"
+    t_contains "$out" "An earlier change was not finished."
+    rm -f "$MARKER_FILE"; printf 'sshd\n../x\n\n' > "$STOPPED_FILE"
+    out="$(_action_status)"; t_eq "" "$(grep -E 'stopped for a backup|sshd' <<< "$out" || true)" "no unit of this script"
+}
+# The record of a run that is still going is that run's own: it starts Seerr again itself
+test_status_says_nothing_of_what_a_run_that_is_still_going_has_stopped() {
+    fx_ours standalone; fake_unit seerr.service inactive enabled; mkdir -p "$BACKUP_ROOT"; echo 'seerr' > "$STOPPED_FILE"
+    # shellcheck disable=SC2034 # read by seerr.sh
+    SEERR_PROC_ROOT=/proc
+    command sleep 60 & local pid=$! start out
+    start="$(_pid_start_time "$pid")"
+    printf '%s %s\n' "$pid" "$start" > "$LOCK_FILE"
+    out="$(_action_status)"
+    command kill "$pid"
+    [[ "$start" =~ ^[0-9]+$ ]] || _t_die "no start time was read for process $pid: [$start]"
+    t_eq "" "$(grep 'stopped for a backup' <<< "$out" || true)"
+    # Once that run is gone, its lock holds nobody, and the record is said
+    wait "$pid" 2> /dev/null
+    out="$(_action_status)"; t_contains "$out" "and seerr is still stopped"
+}
 test_status_changes_nothing() {
     fx_base_after_proxy; fake_unit seerr.service inactive enabled; mkdir -p "$BACKUP_ROOT"; echo 'PHASE=changing' > "$MARKER_FILE"
     local before; before="$(_t_tree)"
@@ -550,7 +628,7 @@ test_restarts_long_ago_are_no_problem() {
     _status_quick_problem; t_eq 0 "$?"
     out="$(_action_status)"
     t_contains "$out" "seerr.service keeps restarting (3 restarts)"
-    t_contains "$out" '1 problem(s) found. Start with: run "Reinstall / Update", then read ~/.logs/seerr-runtime.log'
+    t_contains "$out" '1 problem(s) found. Start with: read ~/.logs/seerr-runtime.log, which says why Seerr stops.'
 }
 
 test_quick_problem_for_a_marker() {

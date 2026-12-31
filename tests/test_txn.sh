@@ -157,8 +157,21 @@ test_lock_of_a_pid_that_was_used_again_is_taken_over() {
 # Without its own start time a run could not be told from a later process with its pid
 test_lock_is_not_taken_when_the_start_time_cannot_be_read() {
     rm -rf "${SEERR_PROC_ROOT:?}/$$"
-    _lock_acquire > "$HOME/out"; t_eq 2 "$?"; t_eq 0 "$LOCK_HELD"; t_nofile "$LOCK_FILE"
-    t_contains "$(cat "$HOME/out")" "Could not read when this process started"
+    _lock_acquire > "$HOME/out"; t_eq 3 "$?"; t_eq 0 "$LOCK_HELD"; t_nofile "$LOCK_FILE"
+}
+
+# That is said as what it is, and not as a lock file that could not be created: the backup folder
+# and its filesystem have nothing to do with it
+test_a_start_time_that_cannot_be_read_is_not_said_as_a_lock_file_that_cannot_be_created() {
+    local out
+    rm -rf "${SEERR_PROC_ROOT:?}/$$"
+    out="$( (_action_lock) 2>&1 )"; t_eq 1 "$?"
+    t_contains "$out" "Could not read when this process started from $SEERR_PROC_ROOT/$$/stat, which the lock has to record: without it this run could not be told from another copy of this script. Nothing was changed."
+    [[ "$out" != *"hard links"* && "$out" != *"could not be created"* ]] || _t_die "said as a lock file that cannot be created: $out"
+    out="$( (_txn_prepare update 0) 2>&1 )"; t_eq 1 "$?"
+    t_contains "$out" "Could not read when this process started from $SEERR_PROC_ROOT/$$/stat, which the lock has to record: without it this run could not be told from another copy of this script. Nothing was changed."
+    [[ "$out" != *"hard links"* && "$out" != *"could not be created"* ]] || _t_die "said as a lock file that cannot be created: $out"
+    t_nofile "$LOCK_FILE"
 }
 
 test_release_only_removes_our_lock() {
@@ -751,6 +764,50 @@ test_recovery_of_a_broken_started_state_keeps_it_on_no() {
     _can_ask() { return 0; }
     _recover_killed_run <<< "n" > "$HOME/out"
     t_eq '{"new":true}' "$(cat "$HOME/.config/seerr/settings.json")"; t_nofile "$MARKER_FILE"
+}
+# The marker of the run that was killed says that it turned Ombi off, which was on before
+_t_marker_says_ombi_was_turned_off() {
+    sed -i '/^OMBI_OFF=/d' "$MARKER_FILE"; echo 'OMBI_OFF=enable start' >> "$MARKER_FILE"
+    t_eq "enable start" "$(_marker_get OMBI_OFF)"
+}
+# The run that was killed had turned Ombi off, as its record says. A no to the restore keeps the
+# install as that run left it, and Ombi off with it: where that install is not behind the proxy,
+# nothing needs Ombi off, so that is said, with the commands. Behind the proxy Ombi is meant to be
+# off, and nothing is said.
+test_recovery_of_a_broken_started_state_names_the_ombi_that_run_turned_off_on_no() {
+    _killed_after_start
+    _t_marker_says_ombi_was_turned_off; fake_ombi_unit inactive disabled; fake_ombi 0
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    _can_ask() { return 0; }
+    _recover_killed_run <<< "n" > "$HOME/out"
+    local out; out="$(t_shown < "$HOME/out")"
+    t_contains "$out" "Nothing was restored. The backup from before that change is in"
+    t_contains "$out" "An earlier run turned Ombi off, and it is still off"
+    t_contains "$out" "sudo box enable ombi"; t_contains "$out" "sudo box start ombi"
+    t_eq 1 "$(grep -c 'turned Ombi off' <<< "$out")" "times it was said"
+    t_nofile "$MARKER_FILE"; t_nofile "$OMBI_OFF_FILE"; t_not_called '^sudo box (enable|start)'
+    t_boxes_stand_alone "$(cat "$HOME/out")"
+}
+test_recovery_of_a_broken_started_state_says_nothing_of_ombi_on_no_where_that_run_did_not_touch_it() {
+    _killed_after_start
+    fake_ombi_unit inactive disabled; fake_ombi 0
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    _can_ask() { return 0; }
+    _recover_killed_run <<< "n" > "$HOME/out"
+    t_contains "$(cat "$HOME/out")" "Nothing was restored."
+    t_eq "" "$(grep -E 'Ombi|sudo box' "$HOME/out" || true)"
+}
+test_recovery_of_a_broken_started_state_behind_the_proxy_says_nothing_of_ombi_on_no() {
+    fx_ours proxy; fake_unit seerr.service active enabled 4242 0; t_begin update 1 full 0
+    _marker_write started; systemctl --user start seerr; _killed
+    _t_marker_says_ombi_was_turned_off; fake_ombi_unit inactive disabled; fake_ombi 0
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    _wait_for_seerr() { return 1; }
+    # shellcheck disable=SC2329 # a fake, called by seerr.sh
+    _can_ask() { return 0; }
+    _recover_killed_run <<< "n" > "$HOME/out"
+    t_contains "$(cat "$HOME/out")" "Nothing was restored."
+    t_eq "" "$(grep -E 'turned Ombi off|sudo box' "$HOME/out" || true)"; t_nofile "$MARKER_FILE"
 }
 test_recovery_does_not_decide_without_a_terminal() {
     _killed_after_start

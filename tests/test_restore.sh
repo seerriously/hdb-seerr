@@ -718,6 +718,28 @@ test_restore_of_settings_alone_names_the_database_whatever_its_path_holds() {
     t_eq "file:/home/a%20b/x%3Fy%23z%25/db.sqlite3?immutable=1" "$(_sqlite_immutable "/home/a b/x?y#z%/db.sqlite3")"
 }
 
+# Seerr takes its API key from the variable API_KEY where its environment sets one, and env.conf is
+# that environment: the key written into the settings is then replaced by that one when Seerr starts.
+# So the box does not promise a new key there.
+test_restore_as_not_set_up_says_that_seerr_keeps_an_api_key_that_env_conf_sets() {
+    s_settings_backup; fake_seerr_users 0
+    printf 'API_KEY=KEYOFTHEUSER123\n' >> "$HOME/seerr/env.conf"
+    _action_restore "$T_BACKUP" config-home < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    local out; out="$(t_shown < "$HOME/out")"
+    t_contains "$out" "For the same reason Seerr gets new Web Push keys and a new session secret. It keeps the API key that env.conf sets (API_KEY in $HOME/seerr/env.conf): change it there if anybody else may know it."
+    t_eq "" "$(grep 'gets a new API key' <<< "$out" || true)"
+    # Named, never shown
+    t_eq "" "$(grep 'KEYOFTHEUSER123' "$HOME/out" || true)"
+    t_boxes_stand_alone "$(cat "$HOME/out")"
+}
+# A line that sets it to nothing sets none: Seerr makes a key of its own then
+test_restore_as_not_set_up_promises_a_new_api_key_where_env_conf_sets_an_empty_one() {
+    s_settings_backup; fake_seerr_users 0
+    printf 'API_KEY=\n' >> "$HOME/seerr/env.conf"
+    _action_restore "$T_BACKUP" config-home < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    t_contains "$(t_shown < "$HOME/out")" "For the same reason Seerr gets a new API key, new Web Push keys and a new session secret"
+}
+
 test_restore_of_settings_alone_without_a_database_is_restored_as_not_set_up() {
     s_settings_backup; rm "$(_t_db)"
     _action_restore "$T_BACKUP" config-home < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
@@ -761,7 +783,9 @@ test_restore_of_settings_alone_is_refused_without_sqlite3() {
     local before; before="$(cksum < "$(_t_settings_file)")"
     ( _action_restore "$T_BACKUP" config-home ) < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 1 "$?"
     _t_refused_before_anything_changed "$before" "the sqlite3 program, which reads Seerr's database, is not installed"
-    t_contains "$(t_shown < "$HOME/out")" 'Restore a backup that is listed "with database" instead, or run this again once sqlite3 is installed.'
+    # A backup "with database" is no way round it: its users are counted with sqlite3 as well
+    t_contains "$(t_shown < "$HOME/out")" "without the links to the apps. Run this again once sqlite3 is installed. Nothing was changed."
+    t_eq "" "$(t_shown < "$HOME/out" | grep 'with database' || true)"
     t_not_called '^sqlite3 '; t_boxes_stand_alone "$(cat "$HOME/out")"
 }
 
@@ -853,6 +877,7 @@ _t_signin_after_restore() {
     _media_signin_ready() { return 0; }
     _media_bootstrap() {
         _t_record "bootstrap"
+        printf '%s\n' "proxy switched off: [${MEDIA_PROXY_SWITCHED_OFF:-}]" > "$HOME/proxy-at-sign-in"
         cp "$(_t_settings_file)" "$HOME/settings-at-sign-in.json"
         [[ ! -e "$LOCK_FILE" ]] || : > "$HOME/lock-at-sign-in"
         fake_seerr_set_up
@@ -1410,7 +1435,7 @@ test_settings_as_new_removes_a_proxy_that_is_not_in_its_shape() {
 }
 
 T_PROXY='{"enabled":true,"hostname":"proxy.test","port":3128,"useSsl":true,"user":"PROXYUSER0123456789","password":"PROXYPASS0123456789","bypassFilter":"*.lan","bypassLocalAddresses":false}'
-T_PROXY_ROW="Also taken out: the name and the password of the proxy in Seerr's network settings, and that proxy is switched off. Type them in again in Seerr's settings once it is set up."
+T_PROXY_ROW="Also taken out: the name and the password of the proxy in Seerr's network settings, and that proxy is switched off. The first sign-in is therefore made without it, by this script or in a browser: where Seerr reaches the media server only through that proxy, that sign-in fails. Type them in again in Seerr's settings once it is set up."
 # Give the settings of the backup a proxy among their network settings  $1 = the proxy, as JSON
 _t_backup_with_proxy() {
     local file="$T_BACKUP/config-home/settings.json"
@@ -1463,6 +1488,22 @@ test_restore_as_not_set_up_names_the_proxy_without_any_notification_agent() {
     local out; out="$(t_shown < "$HOME/out")"
     t_contains "$out" "$T_PROXY_ROW"; t_eq "" "$(grep -F 'notification agents' <<< "$out" || true)" "rows about notification agents"
     t_eq "false||" "$(jq -r '[.network.proxy.enabled, .network.proxy.user, .network.proxy.password] | map(tostring) | join("|")' "$(_t_settings_file)")"
+}
+
+# The sign-in that follows such a restore is told that the proxy was switched off, so that it can
+# name that as the likely cause where Seerr does not reach the media server. It is told so for that
+# sign-in alone, and not after a restore that left the proxy as it was.
+test_the_sign_in_after_a_restore_knows_that_the_proxy_was_switched_off() {
+    s_settings_backup; fake_seerr_users 0; _t_signin_after_restore; _t_backup_with_proxy "$T_PROXY"
+    _action_restore "$T_BACKUP" config-home < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    t_called '^bootstrap$'; t_eq "proxy switched off: [1]" "$(cat "$HOME/proxy-at-sign-in")"
+    t_eq "" "${MEDIA_PROXY_SWITCHED_OFF:-}" "after the sign-in"
+}
+test_the_sign_in_after_a_restore_that_left_the_proxy_alone_is_told_nothing_of_it() {
+    s_settings_backup; fake_seerr_users 0; _t_signin_after_restore
+    _t_backup_with_proxy '{"enabled":true,"hostname":"proxy.test","port":3128,"useSsl":true,"user":"","password":"","bypassFilter":"*.lan","bypassLocalAddresses":false}'
+    _action_restore "$T_BACKUP" config-home < <(printf 'y\n') > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
+    t_called '^bootstrap$'; t_eq "proxy switched off: []" "$(cat "$HOME/proxy-at-sign-in")"
 }
 
 # A proxy without a name and a password is nobody's secret: it is as the backup has it, and on
@@ -2261,6 +2302,8 @@ test_uninstall_behind_the_proxy_that_keeps_ombi_says_where_its_route_still_leads
     local out; out="$(_action_uninstall < <(printf 'y\n') 2>&1)"; t_eq 0 "$?"
     t_contains "$out" "Seerr uninstalled"
     t_contains "$out" "The host still sends $OMBI_BASE_PATH to port 5054, where nothing of yours listens now"
+    # Ombi was turned off for Seerr and is not turned on again by an uninstall: that is said
+    t_contains "$out" "Ombi is still disabled: this script does not turn it on again when Seerr leaves its route."
     t_contains "$out" "another account of this host can listen on it"
     t_contains "$out" "sudo box enable ombi"; t_contains "$out" "sudo box start ombi"
     t_contains "$out" 'run "Uninstall Seerr" again and tick Ombi (key m)'

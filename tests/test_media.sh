@@ -3497,7 +3497,11 @@ test_signin_not_where_nothing_says_whether_the_server_runs() {
     _systemctl_knows_no_media_server
     fake_box_silent
     _expect_no_sign_in_without_the_server "Could not tell whether Plex is running, so this script did not sign in to Seerr with it"
-    t_contains "$(_said)" "Check that Plex is running, then run this again."
+    # sudo ended with an error and printed nothing: it did not run box, as when it wants a password.
+    # Checking that Plex runs would not help, so that is not what is said.
+    t_contains "$(_said)" "'sudo -n box status plex' did not run, as when sudo wants a password for it."
+    t_contains "$(_said)" "Run 'sudo box status plex' once in this terminal, so that sudo has your password, then run this again."
+    t_eq "" "$(_said | grep 'Check that Plex is running' || true)"
     t_called "^systemctl is-active plex@$(whoami)$"
     t_called '^sudo -n box status plex$'
     _expect_no_secret plextoken0123456789a
@@ -3513,6 +3517,34 @@ test_signin_not_where_nothing_says_whether_the_server_runs() {
         t_systemctl "$@"
     }
     _expect_no_sign_in_without_the_server "Could not tell whether Plex is running, so this script did not sign in to Seerr with it"
+}
+
+# box ran and said nothing of the server, as the host's box does of a name it does not know
+test_signin_says_that_box_printed_nothing_about_the_server() {
+    _signin_plex
+    _seerr_answers plex 1
+    _systemctl_knows_no_media_server
+    # shellcheck disable=SC2329 # called by seerr.sh
+    sudo() { _t_record "sudo $*"; [[ "$*" == "-n box status plex" ]] || _t_sudo "$@"; }
+    _expect_no_sign_in_without_the_server "Could not tell whether Plex is running, so this script did not sign in to Seerr with it"
+    t_contains "$(_said)" "'sudo box status plex' printed nothing about it. Check in the panel that Plex is installed and running, then run this again."
+    t_eq "" "$(_said | grep 'password' || true)"
+}
+# box ran and printed lines, none of which names a state
+test_signin_says_that_box_named_no_state_for_the_server() {
+    _signin_plex
+    _seerr_answers plex 1
+    _systemctl_knows_no_media_server
+    # shellcheck disable=SC2329 # called by seerr.sh
+    sudo() {
+        _t_record "sudo $*"
+        [[ "$*" == "-n box status plex" ]] || { _t_sudo "$@"; return; }
+        printf 'tput: No value for TERM and no -T specified\nplex: something else\n'
+        return 3
+    }
+    _expect_no_sign_in_without_the_server "Could not tell whether Plex is running, so this script did not sign in to Seerr with it"
+    t_contains "$(_said)" "'sudo box status plex' named no state for it. Check that Plex is running, then run this again."
+    t_eq "" "$(_said | grep 'password' || true)"
 }
 
 # systemctl says "inactive" of the host's media servers, and what it is made to say of their load
@@ -4174,6 +4206,67 @@ test_signin_plex_is_not_told_to_restart_seerr_for_those_words() {
     _expect_failed
     t_contains "$(_said)" "Seerr refused the sign-in with Plex (HTTP 500)"
     [[ "$(_said)" != *"Restart Seerr"* ]] || _t_die "a sign-in with Plex was taken for one with Jellyfin"
+}
+
+# After a restore that switched off the proxy of Seerr's network settings, a sign-in that fails where
+# Seerr reaches outward names that proxy as the likely cause. Not after any other failure, and not
+# without such a restore.
+T_WITHOUT_PROXY="The restore switched off the proxy in Seerr's network settings, so Seerr made this sign-in without it"
+test_signin_that_fails_after_the_proxy_was_switched_off_names_it_as_the_likely_cause() {
+    _signin_plex
+    _seerr_answers plex 1
+    fake_http 'POST /api/v1/auth/plex$' 500 '{"message":"Unable to authenticate."}'
+    # shellcheck disable=SC2034 # read by seerr.sh
+    MEDIA_PROXY_SWITCHED_OFF=1
+    _signin
+    _expect_failed
+    t_contains "$(_said)" "Seerr refused the sign-in with Plex (HTTP 500: Unable to authenticate.)"
+    t_contains "$(_said)" "$T_WITHOUT_PROXY: where Seerr reaches Plex or plex.tv only through that proxy, that is the likely cause."
+    t_eq 1 "$(grep -c 'likely cause' <<< "$(_said)")" "rows that name the proxy"
+    t_boxes_stand_alone "$(cat "$HOME/.fake/said")"
+}
+# Seerr signed in, and then did not reach Plex
+test_signin_that_does_not_reach_plex_after_the_proxy_was_switched_off_names_it_too() {
+    _signin_plex
+    _seerr_answers plex 1
+    fake_http 'POST /api/v1/settings/plex$' 500 '{"message":"Unable to connect to Plex."}'
+    # shellcheck disable=SC2034 # read by seerr.sh
+    MEDIA_PROXY_SWITCHED_OFF=1
+    _signin
+    _expect_failed
+    t_contains "$(_said)" "Seerr could not connect to Plex at 127.0.0.1:9030 (HTTP 500: Unable to connect to Plex.)"
+    t_contains "$(_said)" "$T_WITHOUT_PROXY: where Seerr reaches Plex or plex.tv only through that proxy, that is the likely cause."
+}
+test_signin_with_jellyfin_that_fails_after_the_proxy_was_switched_off_names_jellyfin_alone() {
+    _signin_jellyfin jellyfin 11104
+    _seerr_answers jellyfin 2
+    fake_http 'POST /api/v1/auth/jellyfin$' 500 '{"message":"CONNECTION_ERROR"}'
+    # shellcheck disable=SC2034 # read by seerr.sh
+    MEDIA_PROXY_SWITCHED_OFF=1
+    _signin
+    _expect_failed
+    t_contains "$(_said)" "$T_WITHOUT_PROXY: where Seerr reaches Jellyfin only through that proxy, that is the likely cause."
+    [[ "$(_said)" != *"plex.tv"* ]] || _t_die "plex.tv was named for Jellyfin"
+}
+test_signin_names_no_proxy_for_what_a_proxy_cannot_cause() {
+    # A password that Jellyfin refused is not the proxy's doing
+    _signin_jellyfin jellyfin 11104
+    _seerr_answers jellyfin 2
+    fake_http 'POST /api/v1/auth/jellyfin$' 401 '{"message":"Unauthorized"}'
+    # shellcheck disable=SC2034 # read by seerr.sh
+    MEDIA_PROXY_SWITCHED_OFF=1
+    _signin
+    _expect_failed
+    [[ "$(_said)" != *"likely cause"* && "$(_said)" != *"$T_WITHOUT_PROXY"* ]] || _t_die "the proxy was named for a refused password"
+}
+test_signin_names_no_proxy_without_such_a_restore() {
+    _signin_jellyfin jellyfin 11104
+    _seerr_answers jellyfin 2
+    fake_http 'POST /api/v1/auth/jellyfin$' 500 '{"message":"CONNECTION_ERROR"}'
+    _signin
+    _expect_failed
+    t_contains "$(_said)" "Jellyfin did not answer Seerr"
+    [[ "$(_said)" != *"likely cause"* && "$(_said)" != *"$T_WITHOUT_PROXY"* ]] || _t_die "the proxy was named without a restore"
 }
 
 test_signin_seerr_refuses_with_a_message() {

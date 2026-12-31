@@ -220,8 +220,8 @@ Before it restores settings, the script reads whether anybody has signed in to t
 - **Nobody has** (the database has no user, or you have none yet): the settings are restored as those of a Seerr that is not set up. Otherwise whoever signed in first would become its administrator and hold what the settings hold. The script says what it took out:
   - the media server and the links to your apps;
   - the passwords, tokens and webhook addresses of the notification agents, which are switched off: type them in again in Seerr's settings once it is set up;
-  - the name and the password of a proxy in Seerr's network settings, which is switched off as well and keeps its address: type them in again there too;
-  - Seerr's own API key, Web Push keys and session secret, which are made anew: whatever used the old API key needs the new one, from Seerr's settings.
+  - the name and the password of a proxy in Seerr's network settings, which is switched off as well and keeps its address: type them in again there too. The first sign-in is made without that proxy, so it fails where Seerr reaches the media server only through it, and the script then names the proxy as the likely cause;
+  - Seerr's own API key, Web Push keys and session secret, which are made anew: whatever used the old API key needs the new one, from Seerr's settings. An API key that `~/seerr/env.conf` sets (`API_KEY`) is the exception: Seerr takes that one each time it starts, so it stays, and the script says so.
 
   The script then signs in and links the apps as after an install. See [Media Server](#media-server).
 - **It cannot tell** (`sqlite3` is not installed, the database cannot be read, or Seerr keeps its users in PostgreSQL): the restore is refused, nothing is changed, and the script says why.
@@ -244,7 +244,7 @@ It opens with options for what else goes, all **OFF** until you press their key:
 `a` turns all of them on or off, Enter goes on and `q` cancels. A box then lists exactly what this uninstall removes, every backup and folder by name, and what it keeps. Nothing is removed before you answer it with `y`.
 
 > [!WARNING]
-> Behind the subpath proxy, an uninstall that keeps Ombi leaves the host's route for it in place: the web server still sends `/<user>/ombi` to the proxy's port, where nothing of yours listens any more, and where another account of the host could. The uninstall says so at its end. Turn Ombi on again (`sudo box enable ombi`, `sudo box start ombi`), or run **Uninstall Seerr** again with **Ombi** ticked. The same is said after a **Reinstall / Update** that takes Seerr from behind the proxy to standalone.
+> Behind the subpath proxy, an uninstall that keeps Ombi leaves the host's route for it in place: the web server still sends `/<user>/ombi` to the proxy's port, where nothing of yours listens any more, and where another account of the host could. The uninstall says so at its end, and that Ombi is still disabled: the script does not turn it on again. Turn Ombi on again (`sudo box enable ombi`, `sudo box start ombi`), or run **Uninstall Seerr** again with **Ombi** ticked. The same is said after a **Reinstall / Update** that takes Seerr from behind the proxy to standalone.
 
 > [!CAUTION]
 > With **Backups** and **Leftover files** on, nothing of Seerr's settings, database or app folders is kept.

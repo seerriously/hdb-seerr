@@ -885,11 +885,38 @@ FAIL_SAID=0
 # else done: "" for nothing. An action that ends saying "Nothing was changed." would then say what is
 # not so, and says this sentence in its place.
 FAIL_KEPT_CHANGE=""
+# What this run installed or updated of nvm, Node and pnpm for a build it has not begun, as a list
+# for a sentence: "" for nothing. They are outside the install and stay when the run ends before
+# the build, so a run that ends there saying that nothing was changed names them with it
+# (_unchanged_now). Emptied where the build begins to change Seerr (_build_make_way).
+BUILD_TOOLS_ADDED=""
+
+# Note one of them  $1 = what was installed or updated, as it is named in that list
+_build_tool_added() {
+	BUILD_TOOLS_ADDED+="${BUILD_TOOLS_ADDED:+, }$1"
+}
+
+# Print a sentence that ends saying that nothing, or nothing else, was changed, as it is true now:
+# said of Seerr alone, and followed by what this run installed for the build, where it installed
+# anything.  $1 = the sentence
+_unchanged_now() {
+	local said="$1"
+	if [[ -n $BUILD_TOOLS_ADDED ]]; then
+		said="${said/%othing was changed./othing of Seerr was changed.}"
+		said="${said/%othing else was changed./othing else of Seerr was changed.}"
+		said+=" Installed for the build before that, and left in place: ${BUILD_TOOLS_ADDED}."
+	fi
+	printf '%s\n' "$said"
+}
 
 _fail() {
 	local message="$1"
 	FAIL_SAID=1
-	[[ -z $FAIL_KEPT_CHANGE ]] || message="${message/%Nothing was changed./$FAIL_KEPT_CHANGE}"
+	if [[ -n $FAIL_KEPT_CHANGE ]]; then
+		message="${message/%Nothing was changed./$FAIL_KEPT_CHANGE}"
+	elif [[ $message == *"Nothing was changed." ]]; then
+		message="$(_unchanged_now "$message")"
+	fi
 	# Said on the terminal's own screen, where it stays. The process of an action stays where it is:
 	# the run prints what it said as it ends.
 	_screen_leave all
@@ -2071,11 +2098,12 @@ _semver_satisfies() {
 }
 
 # Print the newest Node LTS version nvm offers that fits the range  $1 = range
-# Status 1 when none fits or the range cannot be read, 2 when nvm gave no list.
+# Status 1 when none fits, 2 when nvm gave no list, 3 when the range cannot be read.
 _node_pick_version() {
 	local range="$1" listing line version best="" best_num=-1 listed=0 SEMVER_NUM
-	# nvm is not written for "set -u": listing only LTS versions reads a variable nothing set.
-	# It is switched off inside the substitution only.
+	# Not every nvm is written for "set -u": v0.40.3 reads a variable nothing set when it lists only
+	# LTS versions, and an nvm that old is still met, as one that cannot be updated is kept. It is
+	# switched off inside the substitution only.
 	listing="$(
 		set +u
 		nvm ls-remote --lts 2>> "$log"
@@ -2090,7 +2118,7 @@ _node_pick_version() {
 		_semver_satisfies "$version" "$range"
 		case $? in
 			0) best="$version" best_num="$num" ;;
-			2) return 1 ;;
+			2) return 3 ;;
 		esac
 	done <<< "$listing"
 	[[ $listed -eq 1 ]] || return 2
@@ -2183,7 +2211,7 @@ _nvm_version() {
 # replaced by an older one.
 _nvm_ensure() {
 	local present=0 have="" kept="The nvm that is installed" tag="" latest="" now="" failed=""
-	local nvm_script latest_num SEMVER_NUM installer_rc=0
+	local nvm_script latest_num SEMVER_NUM installer_rc=0 unread=""
 	_load_nvm
 	if [[ -s "${NVM_DIR}/nvm.sh" ]]; then
 		present=1
@@ -2195,10 +2223,16 @@ _nvm_ensure() {
 	tag="$(_github_latest_tag "$SEERR_NVM_REPO")" || tag=""
 	# The tag goes into the address of the installer, so only nvm's own form of it is taken
 	if [[ ! $tag =~ ^v([0-9]{1,6})\.([0-9]{1,6})\.([0-9]{1,6})$ ]]; then
-		[[ $present -eq 1 ]] \
-			|| _fail "Could not find the latest nvm release (GitHub API and releases page gave no answer). Nothing was changed."
-		_warn "Could not find the latest nvm release (GitHub API and releases page gave no answer)." \
-			"${kept} is kept as it is."
+		# No tag is no answer. A tag of another form is an answer that cannot be used, and is said
+		# as that: _github_latest_tag lets only letters, digits and . _ + - through, so it can be
+		# shown.
+		unread="Could not find the latest nvm release (GitHub API and releases page gave no answer)."
+		if [[ -n $tag ]]; then
+			unread="Could not read the latest nvm release: GitHub names \"${tag}\", which is not a version of the form v1.2.3."
+			printf 'The latest nvm release as GitHub names it: %s\n' "$tag" >> "$log"
+		fi
+		[[ $present -eq 1 ]] || _fail "${unread} Nothing was changed."
+		_warn "$unread" "${kept} is kept as it is."
 		return 0
 	fi
 	latest="${tag#v}"
@@ -2247,13 +2281,21 @@ _nvm_ensure() {
 	_load_nvm
 	if [[ $present -eq 0 ]]; then
 		[[ -z $failed && -s "${NVM_DIR}/nvm.sh" ]] || _fail "${failed:-nvm failed to install}"
+		# Only a version that nvm itself says is named as its version
 		now="$(_nvm_version)"
-		_ok "nvm ${now:-$latest} installed"
+		if [[ -n $now ]]; then
+			_ok "nvm ${now} installed"
+		else
+			_ok "nvm installed by the installer of ${latest} (it does not say which version it is)"
+		fi
+		_build_tool_added "nvm${now:+ ${now}}"
 		return 0
 	fi
 
 	[[ -s "${NVM_DIR}/nvm.sh" ]] || _fail "The update of nvm to ${latest} failed and left no nvm behind; see ${log}."
 	now="$(_nvm_version)"
+	# Noted where nvm now says another version than before: one that says the same was kept
+	[[ -z $now || $now == "$have" ]] || _build_tool_added "nvm ${now} (updated${have:+ from ${have}})"
 	if [[ -z $failed && $now == "$latest" ]]; then
 		_ok "nvm updated${have:+ from ${have}} to ${latest}"
 		return 0
@@ -2285,6 +2327,7 @@ _deps() {
 				|| _fail "Could not read the list of Node versions: the download server could not be reached. Nothing was changed."
 			_fail "Could not read the list of Node versions from nvm; see ${log}. Nothing was changed."
 			;;
+		3) _fail "This Seerr release names the Node it needs as \"${REL_NODE_RANGE}\", which this script cannot read as a range of versions, so no Node was chosen. Nothing was changed." ;;
 		*) _fail "This Seerr release needs Node ${REL_NODE_RANGE}, and no Node LTS version matches. Nothing was changed." ;;
 	esac
 
@@ -2294,7 +2337,12 @@ _deps() {
 	# the whole script with its message only in the log. "use" changes PATH, so no subshell here.
 	# -b: a binary or nothing. Without it nvm compiles Node from source when the download fails,
 	# with more memory and CPUs than the shared host allows the account.
-	local installed=0 activated=0 said_nothing=0
+	local installed=0 activated=0 said_nothing=0 node_was_there=0
+	# Asked before the install, only to tell afterwards whether this run installed that Node
+	[[ ! -x "$(
+		set +u
+		nvm which "$SEERR_NODE_VERSION" 2> /dev/null
+	)" ]] || node_was_there=1
 	log_size="$(wc -c 2> /dev/null < "$log")"
 	set +u
 	if nvm install -b "$SEERR_NODE_VERSION" >> "$log" 2>&1; then
@@ -2318,6 +2366,7 @@ _deps() {
 	[[ $installed -eq 1 ]] || _fail "Node ${SEERR_NODE_VERSION} failed to install; see ${log}."
 	[[ $activated -eq 1 ]] || _fail "Failed to activate Node ${SEERR_NODE_VERSION}; see ${log}."
 	[[ -x $SEERR_NODE_BIN ]] || _fail "nvm did not say where Node ${SEERR_NODE_VERSION} is; see ${log}."
+	[[ $node_was_there -eq 1 ]] || _build_tool_added "Node ${SEERR_NODE_VERSION}"
 	local active_node=""
 	active_node="$(node -v 2>> "$log" || true)"
 	_semver_satisfies "$active_node" "$REL_NODE_RANGE" \
@@ -2329,6 +2378,7 @@ _deps() {
 		npm install -g --force "pnpm@${REL_PNPM_VERSION}" >> "$log" 2>&1 \
 			|| (corepack enable && corepack prepare "pnpm@${REL_PNPM_VERSION}" --activate) >> "$log" 2>&1 \
 			|| _fail "pnpm failed to install"
+		_build_tool_added "pnpm ${REL_PNPM_VERSION}"
 	fi
 	# An install that reports success can still leave no pnpm on the PATH
 	pnpm -v > /dev/null 2>&1 \
@@ -2434,8 +2484,14 @@ _lock_take_over() {
 	return "$rc"
 }
 
-# Take the lock. Returns 1 when another running copy holds it, and 2 when the lock file cannot be
-# created.
+# Print why the lock was not taken when this run cannot read its own start time: that has nothing to
+# do with the lock file or the folder it is in
+_lock_no_start_time() {
+	printf '%s\n' "Could not read when this process started from $SEERR_PROC_ROOT/$$/stat, which the lock has to record: without it this run could not be told from another copy of this script. Nothing was changed."
+}
+
+# Take the lock. Returns 1 when another running copy holds it, 2 when the lock file cannot be
+# created, and 3 when this run cannot read when its own process started, which the lock has to hold.
 _lock_acquire() {
 	local holder="" own
 	if ! { mkdir -p "$BACKUP_ROOT" && chmod 700 "$BACKUP_ROOT"; }; then
@@ -2443,10 +2499,7 @@ _lock_acquire() {
 		return 2
 	fi
 	# Without it this run could not be told from a later process that is given its pid
-	if ! own="$(_lock_own)"; then
-		_warn "Could not read when this process started from $SEERR_PROC_ROOT/$$/stat, which the lock has to record"
-		return 2
-	fi
+	own="$(_lock_own)" || return 3
 	if ! _lock_write; then
 		if [[ -e $LOCK_FILE || -L $LOCK_FILE ]]; then
 			holder="$(cat "$LOCK_FILE" 2> /dev/null)"
@@ -2764,7 +2817,9 @@ _recover_seerr_used_since() {
 # (_recover_seerr_used_since), and a no leaves everything as it is, with the backup named. In phase
 # "started" the user may have used the new state since: it is kept when the critical
 # checks pass, and otherwise the user decides. Whenever the change is not kept, an Ombi that the
-# killed run turned off is named with the commands that turn it on again. Needs the lock.
+# killed run turned off is named with the commands that turn it on again. So it is where the user
+# keeps a change that left Seerr not working, unless that leaves the install behind the proxy.
+# Needs the lock.
 # $1 = 1 when the user has set the unfinished change aside: its marker is then left as it is, for
 # the change that follows to replace
 _recover_killed_run() {
@@ -2866,6 +2921,10 @@ _recover_killed_run() {
 		1)
 			_marker_clear || _warn "Could not remove $MARKER_FILE"
 			_info "Nothing was restored. The backup from before that change is in $BACKUP_DIR"
+			# The install stays as that run left it, and so does the Ombi it turned off, which its
+			# record says and which is recorded nowhere else by now. Behind the proxy Ombi is meant
+			# to be off: nothing is said there.
+			[[ $DET_MODE -eq 1 ]] || _recover_ombi_note "$ombi"
 			;;
 		*) _fail "$question Run this script in a terminal to decide about $BACKUP_DIR. Nothing was changed." ;;
 	esac
@@ -2883,6 +2942,7 @@ _txn_prepare() {
 	case $? in
 		0) ;;
 		2) _fail "The lock file $LOCK_FILE could not be created: check that $BACKUP_ROOT can be written to and is on a filesystem with hard links. Nothing was changed." ;;
+		3) _fail "$(_lock_no_start_time)" ;;
 		*) _fail "Another copy of seerr.sh is changing this install. Try again when it has finished." ;;
 	esac
 	rm -f "$FAILED_FILE"
@@ -2908,9 +2968,13 @@ _txn_prepare() {
 
 # A build moves the app to ~/seerr.previous, and undoing it puts that folder back. So a copy left
 # there by an earlier run has to go first. One that holds data, or that this run has to keep, is
-# kept under another name.
+# kept under another name. TXN_PREVIOUS_MOVED_TO is where it is then, for what is said of it, and ""
+# when it was removed or there was none: a folder kept earlier in the same second has the name
+# already, and mv then puts this one inside it.
+TXN_PREVIOUS_MOVED_TO=""
 _txn_clear_previous() {
-	local kept holds
+	local kept holds place
+	TXN_PREVIOUS_MOVED_TO=""
 	if [[ ! -e $SEERR_PREVIOUS_DIR && ! -L $SEERR_PREVIOUS_DIR ]]; then
 		TXN_KEEP_PREVIOUS=0
 		return 0
@@ -2919,14 +2983,17 @@ _txn_clear_previous() {
 	holds=$?
 	if [[ $holds -ne 1 || $TXN_KEEP_PREVIOUS -eq 1 ]]; then
 		kept="$SEERR_PREVIOUS_DIR.kept-$(date +%Y%m%d-%H%M%S)"
+		place="$kept"
+		[[ ! -d $kept ]] || place="$kept/${SEERR_PREVIOUS_DIR##*/}"
 		if ! mv "$SEERR_PREVIOUS_DIR" "$kept"; then
 			_warn "Could not move $SEERR_PREVIOUS_DIR to $kept"
 			return 1
 		fi
+		TXN_PREVIOUS_MOVED_TO="$place"
 		if [[ $holds -ne 1 ]]; then
-			_warn "An older install with its own settings or database was moved to $kept"
+			_warn "An older install with its own settings or database was moved to $place"
 		else
-			_warn "The app folder from before was moved to $kept"
+			_warn "The app folder from before was moved to $place"
 		fi
 	elif ! rm -rf "$SEERR_PREVIOUS_DIR"; then
 		_warn "Could not remove $SEERR_PREVIOUS_DIR"
@@ -3678,6 +3745,8 @@ _app_drop_if_only_the_proxy() {
 # proxy alone is built in as it is.
 _build_make_way() {
 	local began script="$SEERR_PREVIOUS_DIR/proxy.mjs"
+	# From here Seerr itself is changed: what ends the run no longer says that nothing of it was
+	BUILD_TOOLS_ADDED=""
 	if [[ -d $SEERR_DIR ]] && ! _app_holds_only_the_proxy; then
 		# A plain mv into a folder that is still there would put the install inside it
 		rm -rf "$SEERR_PREVIOUS_DIR" >> "$log" 2>&1
@@ -4118,9 +4187,14 @@ _stop_and_disable_ombi() {
 	_ok "Ombi stopped and disabled${ombi_port:+ (port $ombi_port is free)}"
 }
 
+# Make sure the host has a route for Ombi, and turn Ombi off. Where there is no route, the host
+# makes one by installing Ombi: from then on this run has had Ombi installed (ACTION_ROUTE_MAKING),
+# which no undoing takes away again and which is said where the run does not end in place
+# (_action_route_note).
 _ensure_ombi_route() {
 	if [[ ! -f "$INSTALL_DIR/.ombi.lock" ]]; then
 		_step "Provisioning ${OMBI_BASE_PATH} Nginx route via 'sudo box install ombi'..."
+		ACTION_ROUTE_MAKING=1
 		_host_box install ombi || _fail "'sudo box install ombi' failed"
 	fi
 
@@ -4145,19 +4219,29 @@ _ensure_ombi_route() {
 # Whatever another account of the host has listen there then answers at that address, where Seerr
 # was. Only the host can take the route away, so what this account can do is named: have Ombi hold
 # its port again, or have the host remove Ombi. Nothing is said where the route is gone, or while
-# Ombi runs and holds the port itself.
+# Ombi runs and holds the port itself. Ombi was turned off for Seerr to be served at its route, and
+# neither of the two turns it on again: how it was left is said, as it was read (disabled, enabled
+# without running, or not known), with the commands that are still needed.
 # $1 = the port the route led to, "" when nothing named one  $2 = how Ombi is removed from here, as
 # the end of a sentence that begins "Or have the host remove Ombi: "
 _route_left_note() {
 	local port="$1" remove="$2" where="the port of its route for Ombi"
+	local left="Ombi is still disabled: this script does not turn it on again when Seerr leaves its route."
+	local -a turn_on=("To close it, turn Ombi on again in the Swizzin panel, or run: sudo box enable ombi" "and then: sudo box start ombi")
 	[[ -f "$INSTALL_DIR/.ombi.lock" ]] || return 0
 	_ombi_state
 	[[ $OMBI_ACTIVE != "1" ]] || return 0
 	[[ ! $port =~ ^[0-9]+$ ]] || where="port $port"
+	if [[ $OMBI_ENABLED == "1" ]]; then
+		left="Ombi is enabled, and is not running."
+		turn_on=("To close it, start Ombi in the Swizzin panel, or run: sudo box start ombi")
+	elif [[ $OMBI_ENABLED != "0" ]]; then
+		left="Ombi is not running, and whether it is enabled could not be read."
+	fi
 	_warn "The host still sends ${OMBI_BASE_PATH} to ${where}, where nothing of yours listens now" \
+		"$left" \
 		"While that port is free, another account of this host can listen on it and answer at that address." \
-		"To close it, turn Ombi on again in the Swizzin panel, or run: sudo box enable ombi" \
-		"and then: sudo box start ombi" \
+		"${turn_on[@]}" \
 		"Or have the host remove Ombi: ${remove}"
 }
 
@@ -4197,6 +4281,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
+import { performance } from 'node:perf_hooks';
 
 const LISTEN_PORT = Number(process.env.PROXY_PORT || 5054);
 const TARGET_PORT = Number(process.env.TARGET_PORT || 5055);
@@ -4339,6 +4424,8 @@ function listenerOwner() {
 }
 
 // The list is read once a second at the most, and again at once after a connection that failed.
+// The second is counted on a clock that only runs forward: the clock of the day can be set back,
+// and what was read would then be used for longer.
 // What is wrong is logged when it is found, and again only after it was not so in between.
 const READ_AGAIN_MS = 1000;
 let judged = null;
@@ -4347,8 +4434,8 @@ const forgetListener = () => {
   judged = null;
 };
 function seerrListener() {
-  const now = Date.now();
-  if (judged && now >= judged.at && now - judged.at < READ_AGAIN_MS) return judged.owner;
+  const now = performance.now();
+  if (judged && now - judged.at < READ_AGAIN_MS) return judged.owner;
   const { owner, uid, why } = listenerOwner();
   judged = { at: now, owner };
   let say = null;
@@ -5842,6 +5929,33 @@ _seerr_url() {
 	printf 'http://%s:%s\n' "${DET_HOST:-127.0.0.1}" "$DET_PORT"
 }
 
+# True when the data folder is one that every action of this script refuses: it cannot be read, is
+# reached through a link, or is kept where this script does not manage it. Needs _detect.
+_chk_data_unmanaged() {
+	[[ -n $DET_UNREADABLE || $DET_DATA_KIND == "linked" || $DET_DATA_KIND == "other" ]]
+}
+
+# Print what has to be put right before an action that a fix names, where that action would end at
+# once and change nothing: a data folder that no action takes (_refuse_other_data_dir), and an
+# env.conf that cannot be edited (_env_conf_editable). It ends in "Then ", for the fix to follow, and
+# is nothing where the action takes the install as it is. Needs _detect.  $1 = the action's name
+_chk_fix_first() {
+	if _chk_data_unmanaged; then
+		printf 'see the fix for "%s" first, as "%s" refuses this data folder the way it is. Then ' \
+			"$(_status_label data_home)" "$1"
+	elif ! _env_conf_editable > /dev/null 2>&1; then
+		printf 'first make %s a file that can be edited (readable, and with no line that ends in a backslash), as "%s" refuses it otherwise. Then ' \
+			"$SEERR_DIR/env.conf" "$1"
+	fi
+}
+
+# Print the fix that is the update, after what that action needs first (_chk_fix_first).
+# Needs _detect.  $1 = what the action does about the fault, as the words that follow its name
+# (optional)
+_chk_fix_update() {
+	printf '%srun "Reinstall / Update"%s\n' "$(_chk_fix_first "Reinstall / Update")" "${1:-}"
+}
+
 _chk_app() {
 	local detail="${DET_VERSION:-unknown}"
 	if [[ ! -e "$SEERR_DIR/dist" ]]; then
@@ -5857,7 +5971,7 @@ _chk_app() {
 }
 
 _chk_data_home() {
-	local state=problem detail why fix='run "Reinstall / Update"'
+	local state=problem detail why fix=""
 	if [[ -n $DET_UNREADABLE ]]; then
 		detail="$DET_UNREADABLE cannot be read"
 		why="Nothing can be changed safely while the data cannot be read."
@@ -5869,15 +5983,15 @@ _chk_data_home() {
 	elif [[ $DET_DATA_KIND == "other" ]]; then
 		detail="Seerr keeps its data in ${DET_DATA_DIR:-a folder that cannot be read from seerr.service}"
 		why="This script does not back up or change data kept anywhere else."
-		# shellcheck disable=SC2088 # text for the user, not a path to expand
-		fix='this script does not manage that folder: see CONFIG_DIRECTORY in ~/seerr/env.conf'
+		# The folder is named by CONFIG_DIRECTORY, which env.conf or the unit can set
+		fix="this script does not manage that folder, and works only with data in $CONFIG_DIR. CONFIG_DIRECTORY names the folder: see $SEERR_DIR/env.conf and the Environment= lines of $SYSTEMD_DIR/seerr.service"
 	elif [[ $DET_DATA_KIND == "legacy" || $DET_LEGACY_HAS_DATA -ne 0 ]]; then
 		detail="data waits in $LEGACY_CONFIG_DIR"
 		why="An update replaces ~/seerr, and data kept inside it can be lost."
 	else
 		state=pass detail="$CONFIG_DIR" why=""
 	fi
-	_chk_add data_home seerr "$state" 0 "$detail" "$why" "$fix"
+	_chk_add data_home seerr "$state" 0 "$detail" "$why" "${fix:-$(_chk_fix_update)}"
 }
 
 # The folder Seerr uses, as detected. Before a carry-over that can be the one inside the app folder.
@@ -5908,23 +6022,20 @@ _chk_fix_backup_holds() {
 	return 1
 }
 
-# True when the data folder is one that every action of this script refuses: it cannot be read, is
-# reached through a link, or is kept where this script does not manage it. Needs _detect.
-_chk_data_unmanaged() {
-	[[ -n $DET_UNREADABLE || $DET_DATA_KIND == "linked" || $DET_DATA_KIND == "other" ]]
-}
-
 # Print the action that offers a valid settings.old.json in place of a settings.json that is not
 # valid. Every action that changes Seerr does: named is the cheapest that the menu lists and that
 # takes this install. "Auto-Configure Apps Now" needs no build, but is listed only with an app to
 # link, and refuses data in the app folder under a record that says "behind the proxy". The update
-# is always listed. Needs _detect.
+# is always listed. Either ends, after its offer, over an env.conf that it has to edit and cannot:
+# the update always edits it, the other action only to carry data over from the app folder. So that
+# file is named first there. Needs _detect.
 _chk_fix_old_settings() {
-	local offers="offers to use settings.old.json in place of settings.json"
+	local offers="offers to use settings.old.json in place of settings.json" first=""
 	if _menu_opens_with_auto_config && [[ $DET_DATA_KIND != "legacy" || $DET_MODE -ne 1 ]]; then
-		printf 'run "Auto-Configure Apps Now", which needs no build and %s\n' "$offers"
+		[[ $DET_DATA_KIND != "legacy" ]] || first="$(_chk_fix_first "Auto-Configure Apps Now")"
+		printf '%srun "Auto-Configure Apps Now", which needs no build and %s\n' "$first" "$offers"
 	else
-		printf 'run "Reinstall / Update", which %s\n' "$offers"
+		_chk_fix_update ", which $offers"
 	fi
 }
 
@@ -6062,12 +6173,12 @@ _chk_env_conf() {
 	fi
 	if [[ -n $detail ]]; then
 		_chk_add env_conf seerr problem 0 "$detail" "It tells Seerr where to listen and where its data is." \
-			'run "Reinstall / Update"'
+			"$(_chk_fix_update)"
 		return
 	fi
 	detail="port $port${host:+ on $host}"
 	[[ -n $host ]] || detail+=", listening on every interface"
-	_chk_add env_conf seerr pass 0 "$detail" "" 'run "Reinstall / Update"'
+	_chk_add env_conf seerr pass 0 "$detail" ""
 }
 
 # Print how many seconds seerr.service has been running since it last became active, which a restart
@@ -6084,21 +6195,31 @@ _service_running_seconds() {
 	printf '%s\n' "$((now - since))"
 }
 
+# The fix is the first thing that helps, and the update comes last: a Seerr that is merely stopped
+# or not enabled is started or enabled, which takes a second, and only one that does not stay up is
+# looked at in its log and then built again. Only a unit that is not there has to be written, which
+# the update does.
 _chk_service() {
-	local detail="" restarts running="" often=0
+	local detail="" restarts running="" often=0 fix=""
+	# shellcheck disable=SC2088 # text for the user, not a path to expand
+	local log='~/.logs/seerr-runtime.log'
 	restarts="$(systemctl --user show seerr.service --property=NRestarts --value 2> /dev/null)"
 	if [[ ! -f "$SYSTEMD_DIR/seerr.service" ]]; then
 		detail="seerr.service does not exist"
+		fix="$(_chk_fix_update ", which writes seerr.service and starts Seerr")"
 	elif [[ "$(systemctl --user is-enabled seerr.service 2> /dev/null)" != "enabled" ]]; then
 		detail="seerr.service is not enabled"
+		fix="enable and start Seerr: systemctl --user enable --now seerr. If Seerr does not stay up, read $log. If that does not explain it, $(_chk_fix_update)"
 	elif [[ "$(systemctl --user is-active seerr.service 2> /dev/null)" != "active" ]]; then
 		detail="seerr.service is not running"
+		fix="start Seerr: systemctl --user start seerr. If Seerr does not stay up, read $log. If that does not explain it, $(_chk_fix_update)"
 	elif [[ $restarts =~ ^[0-9]+$ ]] && ((10#$restarts >= 3)); then
 		# systemd counts for as long as the unit stays loaded, so the count alone says nothing about
 		# now. Seerr keeps restarting only while it has not stayed up for five minutes.
 		often=1
 		if running="$(_service_running_seconds)" && ((running < 300)); then
 			detail="seerr.service keeps restarting ($restarts restarts)"
+			fix="read $log, which says why Seerr stops. If that does not explain it, $(_chk_fix_update)"
 		fi
 	fi
 	local state=pass why=""
@@ -6112,8 +6233,7 @@ _chk_service() {
 	else
 		detail="enabled and running (restart count not readable)"
 	fi
-	# shellcheck disable=SC2088 # text for the user, not a path to expand
-	_chk_add service seerr "$state" 1 "$detail" "$why" 'run "Reinstall / Update", then read ~/.logs/seerr-runtime.log'
+	_chk_add service seerr "$state" 1 "$detail" "$why" "$fix"
 }
 
 # True when a program of another account holds Seerr's port where a request to Seerr arrives, and no
@@ -6141,7 +6261,7 @@ _chk_answers() {
 	elif _seerr_port_is_anothers; then
 		detail="port $DET_PORT is held by a program of another account"
 		why="Another account's program answers where Seerr is expected, so Seerr cannot listen there and nobody reaches it."
-		fix='run "Reinstall / Update", which moves Seerr to a port that is free'
+		fix="$(_chk_fix_update ", which moves Seerr to a port that is free")"
 	elif curl -s -o /dev/null --noproxy '*' --max-time 5 "$url" 2> /dev/null; then
 		state=pass detail="$url" why=""
 	else
@@ -6248,7 +6368,7 @@ _chk_node() {
 			fi
 		fi
 	fi
-	_chk_add node seerr "$state" 0 "$detail" "$why" 'run "Reinstall / Update"'
+	_chk_add node seerr "$state" 0 "$detail" "$why" "$(_chk_fix_update)"
 }
 
 _chk_sqlite() {
@@ -6262,7 +6382,7 @@ _chk_sqlite() {
 	else
 		detail="the sqlite3 module does not load"
 	fi
-	_chk_add sqlite seerr "$state" 0 "$detail" "$why" 'run "Reinstall / Update"'
+	_chk_add sqlite seerr "$state" 0 "$detail" "$why" "$(_chk_fix_update)"
 }
 
 # Say who listens on a port. PORT_HOLDER_STATE is free, ours (this script's proxy), other, hidden
@@ -6382,14 +6502,30 @@ _is_status_reply() {
 
 # Print the fix for a fault of the proxy: the action that writes the proxy anew without a build.
 # While the existing setup is to be set aside that action is not on the menu, and the update, which
-# sets the setup aside, writes the proxy too. Worked out from the install as it is now, so that it
-# holds for the checks of a change as well. Needs _detect.
+# sets the setup aside, writes the proxy too. Where that action would end at once and change
+# nothing, what it needs is named first: a data folder it takes, an env.conf it can edit
+# (_chk_fix_first), a Seerr that is built, and a route for Ombi with a port the proxy can listen
+# on. Over a build that was not finished it ends as well, and the update is the fix. Worked out from
+# the install as it is now, so that it holds for the checks of a change as well. Needs _detect.
 _chk_fix_proxy() {
+	local action="Configure Subpath Proxy" first="" route
 	if _media_replaces_existing_now; then
-		printf 'run "Reinstall / Update"\n'
-	else
-		printf 'run "Configure Subpath Proxy"\n'
+		_chk_fix_update
+		return 0
 	fi
+	first="$(_chk_fix_first "$action")"
+	route="$(_ombi_route_port)"
+	if [[ -n $first ]]; then
+		:
+	elif _app_unfinished; then
+		_chk_fix_update ", which builds the app again and writes the proxy anew"
+		return 0
+	elif [[ ! -d "$SEERR_DIR/dist" ]]; then
+		first="see the fix for \"$(_status_label app)\" first, as \"$action\" needs a Seerr that is built. Then "
+	elif [[ -n $route ]] && ! _action_port_valid "$route"; then
+		first="see the fix for \"$(_status_label ombi_route)\" first, as \"$action\" refuses a route with such a port. Then "
+	fi
+	printf '%srun "%s"\n' "$first" "$action"
 }
 
 _chk_ombi_route() {
@@ -6540,13 +6676,35 @@ _chk_proxy_subnet() {
 		_chk_add proxy_subnet proxy pass 0 "$url" "" "$fix"
 	else
 		_chk_add proxy_subnet proxy problem 0 "the proxy does not answer on ${also}:${port:-unknown}" \
-			"The proxy serves 127.0.0.1 alone. A host whose route for Ombi leads to your subnet address does not reach Seerr." "$fix"
+			"The proxy is not reached at ${also}. A host whose route for Ombi leads to that address does not reach Seerr." "$fix"
 	fi
 }
 
-# A login page or a refusal in front of Seerr says nothing about the route, so it is never a problem
+# Print which of the proxy's own answers a text is, and nothing for any other text: changing (a
+# change of Seerr is in progress), foreign (another account's program is on Seerr's port) or down
+# (Seerr gave the proxy no answer). The words are those proxy.mjs sends with its 502 and 503
+# (BEING_CHANGED, NOT_SEERR and the answers to an error of the request to Seerr).  $1 = the text
+_proxy_own_answer() {
+	case "$1" in
+		"Seerr is being installed or updated."*) printf 'changing\n' ;;
+		"Seerr is not running: the program that answers on "*) printf 'foreign\n' ;;
+		"Seerr is not answering on "* | "Proxy error: "* | "Upstream response error: "*) printf 'down\n' ;;
+	esac
+}
+
+# A login page or a refusal in front of Seerr says nothing about the route, so it is never a problem.
+# A problem is worded for what answered, as each has a cause and a fix of its own: a name that was
+# not found, which says nothing of the route (curl ends with 6); no answer at all; the host's web
+# server with nothing of Seerr at the path (404); this script's proxy, which the route then reaches,
+# saying in its own words that Seerr is down or being changed (_proxy_own_answer); and a 502 or 503
+# in other words, which is the host's web server with a route that leads to nothing.
+# CHK_PUBLIC_FAULT says which of them a problem is, for what Status / Help says below its checks:
+# route, proxy (the proxy's own answer), name or silent, and nothing without a problem.
+CHK_PUBLIC_FAULT=""
 _chk_public_url() {
 	local host url state=unknown detail why="" fix
+	CHK_PUBLIC_FAULT=""
+	local route_works="The address leads to this script's proxy, so the host's route works. The proxy answered itself, as"
 	fix="contact your host's support: the web server route does not reach Seerr"
 	if ! host="$(hostname -f 2> /dev/null)" || [[ -z $host ]]; then
 		_chk_add public_url proxy unknown 0 "could not read this host's name" "" "$fix"
@@ -6561,8 +6719,52 @@ _chk_public_url() {
 		state=pass detail="$url"
 	else
 		case "$HTTP_CODE" in
-			404 | 502 | 503) state=problem detail="$url answers $HTTP_CODE" ;;
-			000) state=problem detail="no answer at $url" ;;
+			404)
+				CHK_PUBLIC_FAULT=route
+				state=problem detail="$url answers 404"
+				why="A web server answers at that name and has nothing of Seerr at $OMBI_BASE_PATH: the host has no route for that path, or its route leads to a program that is not this script's proxy."
+				fix="see the other checks of the proxy first. If they pass, the fault is the host's route: $OMBI_ROUTE_REMAKE"
+				;;
+			502 | 503)
+				state=problem detail="$url answers $HTTP_CODE"
+				CHK_PUBLIC_FAULT=proxy
+				case "$(_proxy_own_answer "$HTTP_BODY")" in
+					changing)
+						detail+=": Seerr is being installed or updated"
+						why="$route_works a change of Seerr is in progress, or was cut off."
+						fix="wait until the change is done, then open Status / Help again. If no change is running, $(_chk_fix_update ", which finishes or undoes it")"
+						;;
+					foreign)
+						detail+=": a program of another account holds Seerr's port"
+						why="$route_works it sends nothing to a program of another account on Seerr's port."
+						fix="see the fix for \"$(_status_label answers)\""
+						;;
+					down)
+						detail+=": Seerr does not answer the proxy"
+						why="$route_works it got no answer from Seerr."
+						fix="see the fix for \"$(_status_label service)\" and for \"$(_status_label answers)\": once Seerr answers, this address does too"
+						;;
+					*)
+						CHK_PUBLIC_FAULT=route
+						why="The answer is not one of this script's proxy: the host's web server has a route for $OMBI_BASE_PATH, and got no answer where that route leads."
+						fix="see the other checks of the proxy first. If they pass, the host's route leads somewhere else than to the proxy: $OMBI_ROUTE_REMAKE"
+						;;
+				esac
+				;;
+			000)
+				state=problem
+				CHK_PUBLIC_FAULT=silent
+				if [[ $HTTP_EXIT -eq 6 ]]; then
+					CHK_PUBLIC_FAULT=name
+					detail="the name $host was not found"
+					why="This host could not look up its own name, as 'hostname -f' gives it, so the public address was not asked. That is about the name, and says nothing of the route to Seerr."
+					fix="open Seerr in a browser at the address your host gave you. If it works there, the route is fine and this host only does not know its public name. If it does not, contact your host's support"
+				else
+					detail="no answer at $url"
+					why="No web server answered at that name from this host, so it was not seen whether the address leads to Seerr."
+					fix="open the address in a browser. If it answers there, the route is fine and this host only does not reach its own public name. If it does not, contact your host's support: the host's web server does not answer"
+				fi
+				;;
 			200 | 301 | 302 | 401 | 403)
 				detail="$url"
 				why="The answer did not come from Seerr, possibly a login page. Open the address to check."
@@ -6573,7 +6775,6 @@ _chk_public_url() {
 				;;
 		esac
 	fi
-	[[ $state != "problem" ]] || why="The public address does not lead to Seerr."
 	_chk_add public_url proxy "$state" 0 "$detail" "$why" "$fix"
 }
 
@@ -6588,11 +6789,11 @@ _chk_no_proxy_leftover() {
 		detail="seerr-proxy.service is still there"
 	elif [[ -z $dir ]]; then
 		_chk_add no_proxy_leftover proxy unknown 0 "the data folder could not be read" \
-			"Whether it still has the proxy settings cannot be told." 'run "Reinstall / Update"'
+			"Whether it still has the proxy settings cannot be told." "$(_chk_fix_update)"
 		return
 	elif [[ $present -eq 2 ]] || { [[ $present -eq 0 ]] && ! _settings_valid "$file"; }; then
 		_chk_add no_proxy_leftover proxy unknown 0 "settings.json could not be read" \
-			"Whether it still has the proxy settings cannot be told." 'run "Reinstall / Update"'
+			"Whether it still has the proxy settings cannot be told." "$(_chk_fix_update)"
 		return
 	elif jq -e '.network.trustProxy == true and ((.main.applicationUrl // "") | endswith("/ombi"))' \
 		"$file" > /dev/null 2>&1; then
@@ -6600,9 +6801,9 @@ _chk_no_proxy_leftover() {
 	fi
 	if [[ -n $detail ]]; then
 		_chk_add no_proxy_leftover proxy problem 0 "$detail" "Seerr runs standalone, but the proxy setup was left behind." \
-			'run "Reinstall / Update"'
+			"$(_chk_fix_update)"
 	else
-		_chk_add no_proxy_leftover proxy pass 0 "none" "" 'run "Reinstall / Update"'
+		_chk_add no_proxy_leftover proxy pass 0 "none" ""
 	fi
 }
 
@@ -6801,18 +7002,26 @@ _service() {
 	fi
 }
 
-# Print where Seerr is reached  $1 = proxy mode (0|1)
+# Print where Seerr is reached. A standalone address is plain HTTP, and that is said under it: what
+# is typed there, the password of the first sign-in among it, is not encrypted on its way. Not of an
+# address of this machine alone, which no network is crossed to reach.  $1 = proxy mode (0|1)
 _print_ready() {
-	local use_proxy="${1:-0}" address host
+	local use_proxy="${1:-0}" address host="" plain=0
 	if [[ $use_proxy -eq 1 ]]; then
 		address="https://$(hostname -f)${OMBI_BASE_PATH}"
 	else
 		host="$(_env_conf_get HOST)"
 		address="http://${host:-$(hostname -f)}:$(_env_conf_get PORT)"
+		case "$host" in
+			127.* | localhost | ::1 | "[::1]") ;;
+			*) plain=1 ;;
+		esac
 	fi
 	_gap
 	_step_head ok "Ready:" " ${C_URL}${address}${C_RESET}"
 	_gap
+	[[ $plain -ne 1 ]] \
+		|| _notice "$address is plain HTTP, which is not encrypted: a password typed there crosses the network in the clear, as does everything else. Behind the subpath proxy (\"Use Ombi Subpath Proxy\" in the menu) Seerr is reached over HTTPS instead."
 }
 
 # Write proxy.mjs and seerr-proxy.service and have systemd read them. Nothing is asked and nothing
@@ -7169,7 +7378,7 @@ _action_ombi_as_accepted() {
 		break
 	done
 	[[ -z $now ]] \
-		|| _fail "Ombi's state changed while this action ran: ${now}. That was not accepted, so Ombi was not touched.${already:+ ${already}, and nothing else was changed.} Run this again: it then asks about Ombi as it is."
+		|| _fail "Ombi's state changed while this action ran: ${now}. That was not accepted, so Ombi was not touched.${already:+ $(_unchanged_now "${already}, and nothing else was changed.")} Run this again: it then asks about Ombi as it is."
 }
 
 # Set ACTION_PORT to the port Seerr will listen on: the one it has, unless that is not a port, is the
@@ -7308,6 +7517,8 @@ _install_exit_note() {
 	# First: the commands that turn Ombi on again are of no use while a proxy holds Ombi's port
 	_install_proxy_drop
 	_txn_ombi_left_off
+	# An Ombi that this run had installed for its route is still there
+	_action_route_note
 	[[ $FAIL_SAID -ne 1 ]] || rm -f "$OMBI_OFF_FILE"
 }
 
@@ -7337,7 +7548,9 @@ INSTALL_PREVIOUS_CLEARED=""
 
 # Clear ~/seerr.previous for the build, as _txn_clear_previous does it, and note what became of the
 # folder: it is removed, or, where it holds data, kept under another name. That name is the one that
-# was not there before. Status 1 when the folder could not be cleared.
+# was not there before. Where no name is new and the folder was moved all the same, it went into a
+# folder kept earlier in the same second (TXN_PREVIOUS_MOVED_TO). Status 1 when the folder could not
+# be cleared.
 _install_clear_previous() {
 	local name before="" moved_to=""
 	INSTALL_PREVIOUS_CLEARED=""
@@ -7358,6 +7571,8 @@ _install_clear_previous() {
 	done
 	if [[ -n $moved_to ]]; then
 		INSTALL_PREVIOUS_CLEARED="The older app folder $SEERR_PREVIOUS_DIR was already renamed to $moved_to"
+	elif [[ -n $TXN_PREVIOUS_MOVED_TO ]]; then
+		INSTALL_PREVIOUS_CLEARED="The older app folder $SEERR_PREVIOUS_DIR was already moved into a folder kept in the same second, to $TXN_PREVIOUS_MOVED_TO"
 	else
 		INSTALL_PREVIOUS_CLEARED="The older app folder $SEERR_PREVIOUS_DIR was already removed"
 	fi
@@ -7371,6 +7586,7 @@ _install_clear_previous() {
 _install_first() {
 	local use_proxy="$1" auto_apps="$2" host="" proxy_port="" early_port=""
 	INSTALL_PROXY_EARLY=0
+	ACTION_ROUTE_MAKING=0
 	ACTION_OMBI_ACCEPTED=0 ACTION_OMBI_INSTALL_ACCEPTED=0
 	ACTION_KNOWN_PORT="" ACTION_KNOWN_PORT_SOURCE="" ACTION_OMBI_PORT_READ=""
 
@@ -7520,6 +7736,7 @@ _action_update() {
 
 	_txn_prepare update "$use_proxy"
 	TXN_OMBI_TURNING_OFF=0
+	ACTION_ROUTE_MAKING=0
 	ACTION_OMBI_ACCEPTED=0 ACTION_OMBI_INSTALL_ACCEPTED=0
 	ACTION_KNOWN_PORT="" ACTION_KNOWN_PORT_SOURCE="" ACTION_OMBI_PORT_READ=""
 	if [[ $DET_INSTALLED -eq 0 ]]; then
@@ -7778,8 +7995,7 @@ _action_read_known_port() {
 # $1 = the port  $2 = where it was read, as ACTION_KNOWN_PORT_SOURCE says it  $3 = 1 when nothing
 # has been changed yet
 _action_proxy_port_usable() {
-	local port="$1" from="" wrong="" unchanged="" records="writes the record anew"
-	local way_on='Run "Configure Subpath Proxy" at a terminal'
+	local port="$1" from="" wrong="" unchanged="" records="writes the record anew" way_on=""
 	! _action_port_valid "$port" || return 0
 	[[ ${3:-0} -ne 1 ]] || unchanged=" Nothing was changed."
 	[[ -n $port ]] || _fail "Could not read Ombi's port from $INSTALL_DIR/.ombi.lock${unchanged}"
@@ -7792,14 +8008,23 @@ _action_proxy_port_usable() {
 	esac
 	wrong="$port, which is not a port an ordinary user can listen on (1024-65535)"
 	[[ $port =~ ^[0-9]+$ ]] || wrong="\"$port\", which is not a number"
+	way_on="$(_action_way_to_give_port)"
+	_fail "$from is $wrong, and the host's route for Ombi ($INSTALL_DIR/.ombi.lock) names none. ${way_on^}: it asks for the port and $records.${unchanged}"
+}
+
+# Print how a port is given to the proxy where the host's route names none: by "Configure Subpath
+# Proxy", and what has to come before it where that action cannot be run yet. As the middle of a
+# sentence, in lower case.
+_action_way_to_give_port() {
+	local way='run "Configure Subpath Proxy" at a terminal'
 	# "Configure Subpath Proxy" is not on the menu while the existing setup is to be set aside: a
 	# build without the proxy sets it aside first
 	! _media_replaces_existing_now \
-		|| way_on='Run this again with "Use Ombi Subpath Proxy" turned off, then run "Configure Subpath Proxy" at a terminal'
+		|| way='run this again with "Use Ombi Subpath Proxy" turned off, then run "Configure Subpath Proxy" at a terminal'
 	# "Configure Subpath Proxy" changes an install that is built, and there is none yet
 	[[ -d "$SEERR_DIR/dist" ]] \
-		|| way_on='Install Seerr with "Use Ombi Subpath Proxy" turned off, then run "Configure Subpath Proxy" at a terminal'
-	_fail "$from is $wrong, and the host's route for Ombi ($INSTALL_DIR/.ombi.lock) names none. $way_on: it asks for the port and $records.${unchanged}"
+		|| way='install Seerr with "Use Ombi Subpath Proxy" turned off, then run "Configure Subpath Proxy" at a terminal'
+	printf '%s\n' "$way"
 }
 
 # Where the host's route for Ombi is there and names no port, read the port the proxy would be
@@ -7808,23 +8033,19 @@ _action_proxy_port_usable() {
 # Turning Ombi off would not make it any better, so this is checked like a route that names such a
 # port, before anything is asked or changed. The same when no port is known at all: with nothing
 # recorded and no Ombi process to show one, stopping Ombi leaves none to be read either. What is
-# said names the ways on: turn Ombi on, so that its process shows the port, or give the port to
-# "Configure Subpath Proxy". With no route yet, or a route that names its port, nothing is kept and
+# said names where the port is found and the way on, which is to give the port to "Configure
+# Subpath Proxy": turning Ombi on is enough only where its process then shows the port, and the
+# process of an Ombi does not always show one. With no route yet, or a route that names its port,
+# nothing is kept and
 # there is nothing to check here: that is left to _action_settle_proxy_port, once Ombi has made way.
 _action_refuse_unusable_known_port() {
-	local way_on='run "Configure Subpath Proxy" at a terminal'
+	local way_on=""
 	ACTION_KNOWN_PORT="" ACTION_KNOWN_PORT_SOURCE="" ACTION_OMBI_PORT_READ=""
 	[[ -f "$INSTALL_DIR/.ombi.lock" && -z "$(_ombi_route_port)" ]] || return 0
 	_action_read_known_port
 	if [[ -z $ACTION_KNOWN_PORT ]]; then
-		# "Configure Subpath Proxy" is not on the menu while the existing setup is to be set aside: a
-		# build without the proxy sets it aside first
-		! _media_replaces_existing_now \
-			|| way_on='run this again with "Use Ombi Subpath Proxy" turned off, then run "Configure Subpath Proxy" at a terminal'
-		# "Configure Subpath Proxy" changes an install that is built, and there is none yet
-		[[ -d "$SEERR_DIR/dist" ]] \
-			|| way_on='install Seerr with "Use Ombi Subpath Proxy" turned off, then run "Configure Subpath Proxy" at a terminal'
-		_fail "The host's route for Ombi ($INSTALL_DIR/.ombi.lock) names no port, and no port is known for the proxy: none is recorded in $LEDGER_FILE or in $SYSTEMD_DIR/seerr-proxy.service, and no running Ombi process shows one. Either turn Ombi on with 'sudo box enable ombi' and 'sudo box start ombi' and run this again, or $way_on: it asks for the port and records it. Nothing was changed."
+		way_on="$(_action_way_to_give_port)"
+		_fail "The host's route for Ombi ($INSTALL_DIR/.ombi.lock) names no port, and no port is known for the proxy: none is recorded in $LEDGER_FILE or in $SYSTEMD_DIR/seerr-proxy.service, and no running Ombi process shows one. The port is the one the host sends $OMBI_BASE_PATH to. The host writes it into $INSTALL_DIR/.ombi.lock as a line OMBIPORT=<port>, which is missing there: your host's panel may show Ombi's port, and your host's support knows it. Then $way_on: it asks for the port and records it. Turning Ombi on and running this again ('sudo box enable ombi', then 'sudo box start ombi') is enough only where Ombi's process then shows the port on its command line: where it shows none, only \"Configure Subpath Proxy\" helps. Nothing was changed."
 	fi
 	_action_proxy_port_usable "$ACTION_KNOWN_PORT" "$ACTION_KNOWN_PORT_SOURCE" 1
 }
@@ -7953,9 +8174,11 @@ _action_ombi_off() {
 }
 
 # Undoing a change does not undo what the host did for it: the route for Ombi that this run had it
-# make stays, and so does the Ombi that came with it. Says so in one line, after a rollback.
+# make stays, and so does the Ombi that was installed for it. Said after a rollback, of "Configure
+# Subpath Proxy" and of an update alike, and as a first install ends that is not in place
+# (_install_exit_note): that Ombi was installed, in what state it is left, and how it is removed.
 _action_route_note() {
-	local state="installed"
+	local state="installed (whether it is enabled could not be read)"
 	[[ ${ACTION_ROUTE_MAKING:-0} -eq 1 && -f "$INSTALL_DIR/.ombi.lock" ]] || return 0
 	_ombi_state
 	if [[ $OMBI_ENABLED == "1" || $OMBI_ACTIVE == "1" ]]; then
@@ -7963,7 +8186,8 @@ _action_route_note() {
 	elif [[ $OMBI_ENABLED == "0" ]]; then
 		state="installed and disabled"
 	fi
-	_info "The Ombi route this action created ($INSTALL_DIR/.ombi.lock) was left in place, and Ombi is $state."
+	_info "This action had the host install Ombi, which made the route ${OMBI_BASE_PATH} ($INSTALL_DIR/.ombi.lock). Both were left in place: Ombi is $state."
+	_info "To remove Ombi, use your host's panel, or run: sudo box remove ombi"
 }
 
 # Serve Seerr at the Ombi route: env.conf, settings.json, the proxy and its unit, as one change that
@@ -8692,9 +8916,47 @@ _status_print_guidance() {
 		_tip "If your browser still shows a proxy error, clear its cache and cookies for this site or try a private window. Browsers keep pages from Ombi and from the moments Seerr was still starting."
 	fi
 
+	# The route is named only where an answer showed it to be the fault. A name that was not found,
+	# and no answer at all, showed nothing of it. The proxy's own answer came through the route.
 	if [[ "$(_chk_state proxy_answers)" == "pass" && "$(_chk_state public_url)" == "problem" ]]; then
-		_notice "Seerr and its proxy work on this machine, but the public address does not reach them. That route belongs to the host's web server, and this script cannot repair it. Contact your host's support and give them: https://${host}${OMBI_BASE_PATH} should lead to port $(_detect_ombi_port)."
+		case "$CHK_PUBLIC_FAULT" in
+			route)
+				_notice "Seerr and its proxy work on this machine, but the public address does not reach them. That route belongs to the host's web server, and this script cannot repair it. Contact your host's support and give them: https://${host}${OMBI_BASE_PATH} should lead to port $(_detect_ombi_port)."
+				;;
+			name | silent)
+				_notice "Seerr and its proxy work on this machine. Whether the public address reaches them was not seen from this host: open https://${host}${OMBI_BASE_PATH} in a browser. If it does not lead to Seerr there, the route belongs to the host's web server, and this script cannot repair it. Contact your host's support and give them: https://${host}${OMBI_BASE_PATH} should lead to port $(_detect_ombi_port)."
+				;;
+		esac
 	fi
+}
+
+# A run that was killed while it had Seerr stopped for its backup had changed nothing yet and left
+# no marker: only the record of what it had stopped, which the next action that changes the install
+# reads and starts again (_recover_stopped_units). Says what of it is still down and what starts it.
+# Nothing is said where a marker says that a change was not finished (the next action deals with
+# both), while the run that wrote the record is still going, or once everything runs again. Looking
+# changes nothing: the record stays for the next action.
+_status_stopped_note() {
+	local unit had="" down="" it="it" what="" count=0
+	[[ -f $STOPPED_FILE && ! -f $MARKER_FILE ]] || return 0
+	! _lock_holder_runs "$(cat "$LOCK_FILE" 2> /dev/null)" || return 0
+	while IFS= read -r unit || [[ -n $unit ]]; do
+		[[ $unit == "seerr" || $unit == "seerr-proxy" ]] || continue
+		had+="${had:+ and }$unit"
+		_txn_unit_running "$unit" && continue
+		down+="${down:+ }$unit"
+		count=$((count + 1))
+	done < "$STOPPED_FILE" 2> /dev/null
+	((count > 0)) || return 0
+	what="$down"
+	if ((count > 1)); then
+		it="them" what="them"
+		_warn "An earlier run was killed while it had $had stopped for a backup, and they are still stopped"
+	else
+		_warn "An earlier run was killed while it had $had stopped for a backup, and $down is still stopped"
+	fi
+	_info "That run had changed nothing. To start $what now, run: systemctl --user start $down"
+	_info "Otherwise the next action you run starts $it again first, unless that is \"Uninstall Seerr\"."
 }
 
 # What is shown with or without an install: where the logs and the newest backup are, then what an
@@ -8710,6 +8972,7 @@ _status_print_notes() {
 	[[ -z $aside ]] || _note "Files set aside by an earlier recovery are kept in $aside"
 	[[ ! -f $MARKER_FILE ]] \
 		|| _warn "An earlier change was not finished. The next action you run deals with it first."
+	_status_stopped_note
 	# Left by a run that turned Ombi off and could tell nobody. Behind a proxy that works, Ombi is
 	# meant to be off. Looking changes nothing: the record stays for the next action.
 	if [[ -f $OMBI_OFF_FILE ]] && ! { [[ $DET_INSTALLED -eq 1 && $DET_MODE -eq 1 ]] && _checks_critical_ok; }; then
@@ -8756,6 +9019,7 @@ _action_lock() {
 	case $? in
 		0) ;;
 		2) _fail "The lock file $LOCK_FILE could not be created: check that $BACKUP_ROOT can be written to and is on a filesystem with hard links. Nothing was changed." ;;
+		3) _fail "$(_lock_no_start_time)" ;;
 		*) _fail "Another copy of seerr.sh is changing this install. Try again when it has finished." ;;
 	esac
 }
@@ -9072,8 +9336,9 @@ _sqlite_copy() {
 # read for certain is unknown, with the reason: a Seerr that uses PostgreSQL, whose users are in no
 # such file, a file that cannot be read, no sqlite3 program, no copy, and an answer that is not a
 # number, as from a file that is no database or has no such table. What helps is said with it:
-# another backup only for the database in use, as the one of a backup is that backup's own. Always
-# succeeds and prints nothing.
+# another backup only for the database in use, as the one of a backup is that backup's own, and
+# never where sqlite3 is missing, which every backup that holds settings needs. Always succeeds and
+# prints nothing.
 # $1 = path of the database (default: the one in ~/.config/seerr)  $2 = backup when it is the copy
 # that a backup holds (default: the one in use)
 _seerr_db_users() {
@@ -9098,7 +9363,8 @@ _seerr_db_users() {
 	fi
 	if ! command -v sqlite3 > /dev/null 2>&1; then
 		SEERR_DB_WHY="the sqlite3 program, which reads Seerr's database, is not installed"
-		SEERR_DB_HELP="$again once sqlite3 is installed."
+		# No other backup is named: the users of a backup's own database are counted with it too
+		SEERR_DB_HELP="Run this again once sqlite3 is installed."
 		return 0
 	fi
 	_path_state "$db-wal"
@@ -9297,28 +9563,38 @@ _action_restore() {
 	systemctl --user is-active --quiet seerr || return 0
 	_load_ledger
 	tick="$(_menu_auto_option "$(_detect_installed_apps_label)")"
+	# Seerr makes that sign-in without the proxy of its network settings where this restore switched
+	# it off: the sign-in is told, so that it names the proxy where Seerr does not reach the server
+	[[ $proxy != "1" ]] || MEDIA_PROXY_SWITCHED_OFF=1
 	_media_finish "$TXN_MODE" "$tick" 1
+	MEDIA_PROXY_SWITCHED_OFF=""
 }
 
 # Say that settings were restored as those of a Seerr that is not set up, why, and what else was
-# taken out of them, by its kind and never by its value. Seerr has a new API key either way: the
-# one this script made, or the one Seerr makes itself when it starts without one.
+# taken out of them, by its kind and never by its value. Seerr has a new API key: the one this
+# script made, or the one Seerr makes itself when it starts without one. Not where its environment
+# sets the variable API_KEY: Seerr then takes that key in place of the one in its settings each
+# time it starts (v3.5.2, server/lib/settings/index.ts), and env.conf is that environment. That key
+# is the user's own and stays, which is said in place of the promise of a new one.
 # $1 = how it is known that nobody has signed in  $2 = the apps whose links were left out, as
 # "Radarr, Sonarr", "" for none  $3 = the backup that was restored  $4 = the notification agents
 # whose secrets were taken out, as "Discord, Email", "" for none  $5 = 1 when the name and the
 # password of the proxy among the network settings were taken out
 _restore_as_new_note() {
 	local why="Whoever signs in first to a Seerr that is not set up becomes its administrator."
+	local key_row="For the same reason Seerr gets a new API key, new Web Push keys and a new session secret: whatever used the old API key needs the new one, from Seerr's settings."
 	local -a rows=()
 	[[ -z $2 ]] \
 		|| why="Whoever signs in first to a Seerr that is not set up becomes its administrator, and would hold the API keys of the apps. Once Seerr is set up, \"Auto-Configure Apps\" links them again."
+	[[ -z "$(_env_conf_get API_KEY)" ]] \
+		|| key_row="For the same reason Seerr gets new Web Push keys and a new session secret. It keeps the API key that env.conf sets (API_KEY in $SEERR_DIR/env.conf): change it there if anybody else may know it."
 	rows=("Nobody has signed in to this Seerr ($1), so the settings were restored as those of a Seerr that is not set up: without the media server${2:+ and without the links to $2}."
 		"$why"
-		"For the same reason Seerr gets a new API key, new Web Push keys and a new session secret: whatever used the old API key needs the new one, from Seerr's settings.")
+		"$key_row")
 	[[ -z ${4:-} ]] \
 		|| rows+=("Also taken out: the passwords, tokens and webhook addresses of these notification agents, which are switched off: $4. Type them in again in Seerr's settings once it is set up.")
 	[[ ${5:-0} != "1" ]] \
-		|| rows+=("Also taken out: the name and the password of the proxy in Seerr's network settings, and that proxy is switched off. Type them in again in Seerr's settings once it is set up.")
+		|| rows+=("Also taken out: the name and the password of the proxy in Seerr's network settings, and that proxy is switched off. The first sign-in is therefore made without it, by this script or in a browser: where Seerr reaches the media server only through that proxy, that sign-in fails. Type them in again in Seerr's settings once it is set up.")
 	rows+=("The backup itself was not changed: $3")
 	_notice "${rows[@]}"
 }
@@ -9764,10 +10040,16 @@ _media_confirmed() {
 # unit it does not know too, as on a host whose media servers are not <app>@<user> units: so
 # "inactive" is a no only where systemd has loaded the unit, which its load state tells. Where
 # systemd does not know the unit ("not-found", or no word on its load state) and where systemctl
-# names no state at all, the Active line of box counts in the same way.
+# names no state at all, the Active line of box counts in the same way. Where box names none either,
+# MEDIA_RUNNING_UNKNOWN says how far it came, for what the user is told: "sudo" when sudo ended with
+# an error and nothing was printed, as when it wants a password and so never ran box; "silent" when
+# box ran and printed nothing, as the host's box does of a name it does not know; "unnamed" when it
+# printed lines and no state among them.
 # Prints nothing.  $1 = plex | jellyfin | emby
+MEDIA_RUNNING_UNKNOWN=""
 _media_running() {
-	local app="$1" unit status line load=""
+	local app="$1" unit status line load="" rc=0
+	MEDIA_RUNNING_UNKNOWN=""
 	unit="$app@$(whoami)"
 	case "$(systemctl is-active "$unit" 2> /dev/null)" in
 		active) return 0 ;;
@@ -9777,13 +10059,20 @@ _media_running() {
 			;;
 		failed | activating | deactivating | reloading | refreshing | maintenance) return 1 ;;
 	esac
-	status="$(sudo -n box status "$app" 2> /dev/null)"
+	status="$(sudo -n box status "$app" 2> /dev/null)" || rc=$?
 	while IFS= read -r line; do
 		if [[ $line =~ ^[[:space:]]*Active:[[:space:]]*([a-z]+) ]]; then
 			[[ ${BASH_REMATCH[1]} != "active" ]] || return 0
 			return 1
 		fi
 	done <<< "$status"
+	if [[ $status =~ [^[:space:]] ]]; then
+		MEDIA_RUNNING_UNKNOWN="unnamed"
+	elif [[ $rc -ne 0 ]]; then
+		MEDIA_RUNNING_UNKNOWN="sudo"
+	else
+		MEDIA_RUNNING_UNKNOWN="silent"
+	fi
 	return 2
 }
 
@@ -10761,20 +11050,36 @@ _media_jellyfin_body() {
 		urlBase: $base, useSsl: false, serverType: $type, email: env.JQ_USER}'
 }
 
-# The one box of a sign-in that did not set Seerr up: what failed, what that leaves, and what to do
-# $1 = what failed  $2 = what to do
+# 1 for the sign-in that follows a restore which switched off the proxy of Seerr's network settings
+# (_action_restore), and empty at any other time. Seerr makes that sign-in without the proxy: where
+# it then does not reach the media server, the proxy is named as the likely cause.
+MEDIA_PROXY_SWITCHED_OFF=""
+
+# The one box of a sign-in that did not set Seerr up: what failed, what that leaves, and what to do.
+# With a row about the proxy that a restore switched off (MEDIA_PROXY_SWITCHED_OFF) where what
+# failed is Seerr reaching outward, which is what such a proxy is for: to the media server, and for
+# Plex to plex.tv, where Seerr looks up the account of the token.
+# $1 = what failed  $2 = what to do  $3 = 1 when what failed is Seerr reaching outward (optional)
 _media_not_set_up() {
-	_warn "$1" "Seerr was not set up by this script, and the apps were not linked. The install is kept." "$2"
+	local reached=""
+	local -a rows=("$1" "Seerr was not set up by this script, and the apps were not linked. The install is kept." "$2")
+	if [[ ${3:-0} == "1" && $MEDIA_PROXY_SWITCHED_OFF == "1" ]]; then
+		reached="$(_media_name "$MEDIA_CHOICE")"
+		[[ $MEDIA_CHOICE != "plex" ]] || reached+=" or plex.tv"
+		rows+=("The restore switched off the proxy in Seerr's network settings, so Seerr made this sign-in without it: where Seerr reaches $reached only through that proxy, that is the likely cause.")
+	fi
+	_warn "${rows[@]}"
 }
 
 # That box for a request that Seerr did not answer as hoped. A Seerr that gave no answer at all is
-# named as that, whatever was asked of it.  $1 = what failed  $2 = what to do
+# named as that, whatever was asked of it.  $1 = what failed  $2 = what to do  $3 = 1 when what
+# failed is Seerr reaching outward (optional)
 _media_request_failed() {
 	if [[ $HTTP_CODE == "000" ]]; then
 		_media_not_set_up "Seerr did not answer at $(_seerr_url)" \
 			"Check that Seerr is running (Status / Help), then run this again."
 	else
-		_media_not_set_up "$1 ($(_media_reply_said))" "$2"
+		_media_not_set_up "$1 ($(_media_reply_said))" "$2" "${3:-0}"
 	fi
 }
 
@@ -10854,7 +11159,7 @@ _media_not_your_seerr() {
 # MEDIA_SESSION once Seerr has signed the script in, MEDIA_LIBRARIES, and MEDIA_BOOTSTRAPPED.
 _media_bootstrap_steps() {
 	local app="$MEDIA_CHOICE" name kind="jellyfin" begun="" host port="" first_port="" base="" detail="" id
-	local running=0
+	local running=0 unknown=""
 	local in_browser="Open Seerr in your browser and complete the setup there." refused=0
 	local -a libraries=()
 	name="$(_media_name "$app")"
@@ -10889,7 +11194,13 @@ _media_bootstrap_steps() {
 			"Start $name in the panel, then run this again."
 		return 1
 	elif [[ $running -ne 0 ]]; then
-		_media_not_set_up "Could not tell whether $name is running, so this script did not sign in to Seerr with it" "$runs"
+		# What would help depends on how far the question came (_media_running)
+		case "$MEDIA_RUNNING_UNKNOWN" in
+			sudo) unknown="'sudo -n box status $app' did not run, as when sudo wants a password for it. Run 'sudo box status $app' once in this terminal, so that sudo has your password, then run this again." ;;
+			silent) unknown="'sudo box status $app' printed nothing about it. Check in the panel that $name is installed and running, then run this again." ;;
+			*) unknown="'sudo box status $app' named no state for it. $runs" ;;
+		esac
+		_media_not_set_up "Could not tell whether $name is running, so this script did not sign in to Seerr with it" "$unknown"
 		return 1
 	fi
 
@@ -10932,7 +11243,7 @@ _media_bootstrap_steps() {
 				"Only that administrator can go on: they sign in to Seerr in a browser and complete the setup."
 		elif [[ $app != "plex" ]] \
 			&& _media_reply -e '.message == "INVALID_URL" or .message == "CONNECTION_ERROR"' > /dev/null; then
-			_media_request_failed "$name did not answer Seerr${port:+ at http://$host:$port$base}" "$runs"
+			_media_request_failed "$name did not answer Seerr${port:+ at http://$host:$port$base}" "$runs" 1
 		elif [[ $app != "plex" && $HTTP_CODE == "500" ]] && _media_reply -e '.error == "No hostname provided."' > /dev/null; then
 			# Seerr keeps the kind of server of a sign-in that failed until it is started again, and
 			# answers every sign-in that names an address with exactly these words. Only they are
@@ -10940,7 +11251,7 @@ _media_bootstrap_steps() {
 			_media_not_set_up "Seerr refused the sign-in with $name: a sign-in that failed before left Seerr in a state that only a restart clears" \
 				"Restart Seerr (systemctl --user restart seerr), then run this again."
 		else
-			_media_request_failed "Seerr refused the sign-in with $name" "$in_browser"
+			_media_request_failed "Seerr refused the sign-in with $name" "$in_browser" 1
 		fi
 		return 1
 	fi
@@ -10960,7 +11271,7 @@ _media_bootstrap_steps() {
 		_media_api POST /settings/plex \
 			< <(jq -cn --arg ip "$host" --argjson port "$port" '{ip: $ip, port: $port, useSsl: false}')
 		if [[ $HTTP_CODE != "200" ]]; then
-			_media_request_failed "Seerr could not connect to Plex at $host:$port" "$runs"
+			_media_request_failed "Seerr could not connect to Plex at $host:$port" "$runs" 1
 			return 1
 		fi
 	else

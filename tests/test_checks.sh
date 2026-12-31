@@ -115,7 +115,70 @@ test_chk_data_home_other() {
     # shellcheck disable=SC2034 # read by the checks
     DET_DATA_KIND=other DET_DATA_DIR="$HOME/elsewhere"
     _t_check data_home problem
-    t_eq "this script does not manage that folder: see CONFIG_DIRECTORY in ~/seerr/env.conf" "${CHK_FIX[0]}"
+    # The folder is named by CONFIG_DIRECTORY, which can be set in either of two files
+    t_eq "this script does not manage that folder, and works only with data in $HOME/.config/seerr. CONFIG_DIRECTORY names the folder: see $HOME/seerr/env.conf and the Environment= lines of $HOME/.config/systemd/user/seerr.service" "${CHK_FIX[0]}"
+}
+
+# --- A fix names no action that would refuse -----------------------------------
+# "Reinstall / Update" refuses a data folder that this script does not manage, and an env.conf it
+# cannot edit. A fix that names that action then names first what has to be put right.
+T_DATA_FIRST='see the fix for "Data folder" first, as "Reinstall / Update" refuses this data folder the way it is. Then run "Reinstall / Update"'
+test_a_fix_names_the_data_folder_first_where_the_update_refuses_it() {
+    _t_start
+    t_eq 'run "Reinstall / Update"' "$(_chk_fix_update)"
+    t_eq 'run "Reinstall / Update", which builds it again' "$(_chk_fix_update ", which builds it again")"
+    local kind
+    for kind in other linked unreadable; do
+        _detect
+        # shellcheck disable=SC2034 # read by the checks
+        case "$kind" in
+            other) DET_DATA_KIND=other DET_DATA_DIR="$HOME/elsewhere" ;;
+            linked) DET_DATA_KIND=linked ;;
+            unreadable) DET_UNREADABLE="$HOME/.config/seerr" ;;
+        esac
+        t_eq "$T_DATA_FIRST" "$(_chk_fix_update)" "$kind"
+        t_eq "$T_DATA_FIRST, which builds it again" "$(_chk_fix_update ", which builds it again")" "$kind"
+    done
+}
+test_a_fix_names_env_conf_first_where_the_update_cannot_edit_it() {
+    _t_start
+    printf 'PORT=12345 \\\n' >> "$HOME/seerr/env.conf"
+    t_eq "first make $HOME/seerr/env.conf a file that can be edited (readable, and with no line that ends in a backslash), as \"Reinstall / Update\" refuses it otherwise. Then run \"Reinstall / Update\"" "$(_chk_fix_update)"
+}
+# The checks whose fix is that action say so
+test_the_checks_name_what_the_update_needs_first() {
+    _t_start
+    # shellcheck disable=SC2034 # read by the checks
+    DET_DATA_KIND=other DET_DATA_DIR="$HOME/elsewhere"
+    _t_node_script 1; _t_check sqlite problem; t_eq "$T_DATA_FIRST" "${CHK_FIX[0]}"
+    echo '{"engines":{"node":"^99.0.0"}}' > "$HOME/seerr/package.json"
+    printf '%s\n' '#!/bin/sh' 'echo v22.24.0' > "$HOME/.fake/bin/node"
+    _t_check node problem; t_eq "$T_DATA_FIRST" "${CHK_FIX[0]}"
+    rm "$HOME/seerr/env.conf"; _t_check env_conf problem; t_eq "$T_DATA_FIRST" "${CHK_FIX[0]}"
+    fake_unit seerr.service inactive enabled 4242 0; _t_check service problem
+    t_eq "start Seerr: systemctl --user start seerr. If Seerr does not stay up, read ~/.logs/seerr-runtime.log. If that does not explain it, $T_DATA_FIRST" "${CHK_FIX[0]}"
+    rm "$HOME/.config/systemd/user/seerr.service"; _t_check service problem
+    t_eq "$T_DATA_FIRST, which writes seerr.service and starts Seerr" "${CHK_FIX[0]}"
+}
+# "Configure Subpath Proxy" refuses the same, and an install that is not built or whose build was not
+# finished: the fix of the proxy's checks names what comes first there
+test_the_fix_of_the_proxy_names_what_configure_subpath_proxy_needs_first() {
+    _t_start
+    t_eq 'run "Configure Subpath Proxy"' "$(_chk_fix_proxy)"
+    : > "$BUILD_FLAG"
+    t_eq 'run "Reinstall / Update", which builds the app again and writes the proxy anew' "$(_chk_fix_proxy)"
+    rm "$BUILD_FLAG"; mv "$HOME/seerr/dist" "$HOME/seerr/dist.away"
+    t_eq 'see the fix for "App" first, as "Configure Subpath Proxy" needs a Seerr that is built. Then run "Configure Subpath Proxy"' "$(_chk_fix_proxy)"
+    mv "$HOME/seerr/dist.away" "$HOME/seerr/dist"
+    mkdir -p "$HOME/.install"; echo 'OMBIPORT=80' > "$HOME/.install/.ombi.lock"
+    t_eq 'see the fix for "Ombi route" first, as "Configure Subpath Proxy" refuses a route with such a port. Then run "Configure Subpath Proxy"' "$(_chk_fix_proxy)"
+    echo 'OMBIPORT=5054' > "$HOME/.install/.ombi.lock"
+    t_eq 'run "Configure Subpath Proxy"' "$(_chk_fix_proxy)"
+    printf 'PORT=12345 \\\n' >> "$HOME/seerr/env.conf"
+    t_eq "first make $HOME/seerr/env.conf a file that can be edited (readable, and with no line that ends in a backslash), as \"Configure Subpath Proxy\" refuses it otherwise. Then run \"Configure Subpath Proxy\"" "$(_chk_fix_proxy)"
+    # shellcheck disable=SC2034 # read by the checks
+    DET_DATA_KIND=linked
+    t_eq 'see the fix for "Data folder" first, as "Configure Subpath Proxy" refuses this data folder the way it is. Then run "Configure Subpath Proxy"' "$(_chk_fix_proxy)"
 }
 
 test_chk_settings() {
@@ -493,16 +556,27 @@ test_chk_service() {
     _t_check service pass
     t_eq 1 "${CHK_CRITICAL[0]}"
     local state
-    for state in "inactive enabled" "active disabled" "failed enabled"; do
+    # A Seerr that is merely stopped is started first: only where that does not help is the log
+    # read, and only then is Seerr built again
+    local then='If Seerr does not stay up, read ~/.logs/seerr-runtime.log. If that does not explain it, run "Reinstall / Update"'
+    for state in "inactive enabled" "failed enabled"; do
         # shellcheck disable=SC2086 # two words on purpose
         fake_unit seerr.service $state 4242 0
         _t_check service problem
-        t_eq 'run "Reinstall / Update", then read ~/.logs/seerr-runtime.log' "${CHK_FIX[0]}"
+        t_eq "start Seerr: systemctl --user start seerr. $then" "${CHK_FIX[0]}" "$state"
+    done
+    # One that is not enabled does not start again after a reboot, whether it runs now or not
+    for state in "active disabled" "inactive disabled"; do
+        # shellcheck disable=SC2086 # two words on purpose
+        fake_unit seerr.service $state 4242 0
+        _t_check service problem
+        t_eq "enable and start Seerr: systemctl --user enable --now seerr. $then" "${CHK_FIX[0]}" "$state"
     done
     fake_unit seerr.service active enabled 4242 2
     _t_check service pass
     rm "$HOME/.config/systemd/user/seerr.service"
     _t_check service problem
+    t_eq 'run "Reinstall / Update", which writes seerr.service and starts Seerr' "${CHK_FIX[0]}"
 }
 
 test_chk_service_detects_restart_loop() {
@@ -1242,7 +1316,8 @@ test_chk_proxy_subnet_asks_the_proxy_at_its_second_address() {
     _t_check proxy_subnet problem
     t_eq 0 "${CHK_CRITICAL[0]}"
     t_eq "the proxy does not answer on 10.0.0.5:5054" "${CHK_DETAIL[0]}"
-    t_contains "${CHK_WHY[0]}" "serves 127.0.0.1 alone"
+    # The row is about that address, and the reason names it and no other
+    t_eq "The proxy is not reached at 10.0.0.5. A host whose route for Ombi leads to that address does not reach Seerr." "${CHK_WHY[0]}"
     t_contains "${CHK_FIX[0]}" "systemctl --user restart seerr-proxy"
     fake_http "$u" 200 '{"version":"3.5.2"}'; _t_check proxy_subnet pass
     t_eq "$u" "${CHK_DETAIL[0]}"
@@ -1265,7 +1340,7 @@ test_chk_public_url_other_answers() {
     _t_proxy
     local u="https://host.test$OMBI_BASE_PATH/api/v1/status" code
     _t_check public_url problem                            # no answer
-    t_eq "contact your host's support: the web server route does not reach Seerr" "${CHK_FIX[0]}"
+    t_eq "no answer at $u" "${CHK_DETAIL[0]}"
     t_eq 0 "${CHK_CRITICAL[0]}"
     for code in 301 401 403; do
         fake_http "$u" "$code" ''
@@ -1277,6 +1352,99 @@ test_chk_public_url_other_answers() {
         _t_check public_url problem
     done
     t_called '^curl .*--max-time 10 https://host.test/'
+}
+
+# --- A problem at the public address is worded for what answered ---------------
+# Each has another cause and another fix, so none is put down to "the web server route" unseen.
+# The address that is asked
+_t_public() { printf 'https://host.test%s/api/v1/status\n' "$OMBI_BASE_PATH"; }
+T_ROUTE_REMAKE="remove Ombi and install it again in your host's panel, or ask your host's support"
+
+# A name that is not found is about the name. Nothing was asked, so nothing is said of the route.
+test_public_address_whose_name_is_not_found_is_not_put_down_to_the_route() {
+    _t_proxy
+    # shellcheck disable=SC2329 # called by seerr.sh
+    curl() { _t_record "curl $*"; printf '\n000'; return 6; }
+    _t_check public_url problem
+    t_eq "the name host.test was not found" "${CHK_DETAIL[0]}"
+    t_eq "This host could not look up its own name, as 'hostname -f' gives it, so the public address was not asked. That is about the name, and says nothing of the route to Seerr." "${CHK_WHY[0]}"
+    t_eq "open Seerr in a browser at the address your host gave you. If it works there, the route is fine and this host only does not know its public name. If it does not, contact your host's support" "${CHK_FIX[0]}"
+    [[ "${CHK_WHY[0]}${CHK_FIX[0]}" != *"does not reach Seerr"* && "${CHK_WHY[0]}" != *"does not lead to Seerr"* ]] \
+        || _t_die "a name that was not found was put down to the route"
+}
+
+# No answer at all: a refused connection, or none within the time
+test_public_address_that_gives_no_answer_says_that_nothing_was_seen() {
+    _t_proxy
+    local u; u="$(_t_public)"
+    local rc
+    for rc in 7 28; do
+        # shellcheck disable=SC2329 # called by seerr.sh
+        curl() { _t_record "curl $*"; printf '\n000'; return "$rc"; }
+        _t_check public_url problem
+        t_eq "no answer at $u" "${CHK_DETAIL[0]}" "curl $rc"
+        t_eq "No web server answered at that name from this host, so it was not seen whether the address leads to Seerr." "${CHK_WHY[0]}" "curl $rc"
+        t_eq "open the address in a browser. If it answers there, the route is fine and this host only does not reach its own public name. If it does not, contact your host's support: the host's web server does not answer" "${CHK_FIX[0]}" "curl $rc"
+    done
+}
+
+# 404 is the host's web server, or what its route leads to: not this script's proxy, which answers
+# every path below its own
+test_public_address_that_answers_404_is_the_route_of_the_host() {
+    _t_proxy
+    local u; u="$(_t_public)"
+    fake_http "$u" 404 '<html>404 Not Found</html>'
+    _t_check public_url problem
+    t_eq "$u answers 404" "${CHK_DETAIL[0]}"
+    t_eq "A web server answers at that name and has nothing of Seerr at $OMBI_BASE_PATH: the host has no route for that path, or its route leads to a program that is not this script's proxy." "${CHK_WHY[0]}"
+    t_eq "see the other checks of the proxy first. If they pass, the fault is the host's route: $T_ROUTE_REMAKE" "${CHK_FIX[0]}"
+}
+
+# 502 and 503 in the proxy's own words came through the route, which therefore works: the fault is
+# the one the proxy names, and the fix is that fault's
+test_public_address_that_answers_in_the_words_of_the_proxy_is_not_put_down_to_the_route() {
+    _t_proxy
+    local u; u="$(_t_public)"
+    fake_http "$u" 502 'Seerr is not answering on 127.0.0.1:12345 yet. A start takes up to a minute: reload this page shortly.'
+    _t_check public_url problem
+    t_eq "$u answers 502: Seerr does not answer the proxy" "${CHK_DETAIL[0]}"
+    t_eq "The address leads to this script's proxy, so the host's route works. The proxy answered itself, as it got no answer from Seerr." "${CHK_WHY[0]}"
+    t_eq 'see the fix for "Service" and for "Answering": once Seerr answers, this address does too' "${CHK_FIX[0]}"
+    fake_http "$u" 502 'Proxy error: socket hang up'
+    _t_check public_url problem
+    t_eq "$u answers 502: Seerr does not answer the proxy" "${CHK_DETAIL[0]}"
+
+    fake_http "$u" 502 'Seerr is not running: the program that answers on 127.0.0.1:12345 belongs to another account of this host, so nothing was sent to it.'
+    _t_check public_url problem
+    t_eq "$u answers 502: a program of another account holds Seerr's port" "${CHK_DETAIL[0]}"
+    t_eq "The address leads to this script's proxy, so the host's route works. The proxy answered itself, as it sends nothing to a program of another account on Seerr's port." "${CHK_WHY[0]}"
+    t_eq 'see the fix for "Answering"' "${CHK_FIX[0]}"
+
+    fake_http "$u" 503 'Seerr is being installed or updated. It is back when that is done, which takes a few minutes: reload this page then.'
+    _t_check public_url problem
+    t_eq "$u answers 503: Seerr is being installed or updated" "${CHK_DETAIL[0]}"
+    t_eq "The address leads to this script's proxy, so the host's route works. The proxy answered itself, as a change of Seerr is in progress, or was cut off." "${CHK_WHY[0]}"
+    t_eq 'wait until the change is done, then open Status / Help again. If no change is running, run "Reinstall / Update", which finishes or undoes it' "${CHK_FIX[0]}"
+    local row
+    for row in "${CHK_WHY[0]}" "${CHK_FIX[0]}"; do
+        [[ "$row" != *"support"* ]] || _t_die "the proxy's own answer was sent to the host's support: $row"
+    done
+}
+
+# 502 and 503 in other words are the host's web server, with a route that leads to nothing
+test_public_address_that_answers_502_or_503_of_the_host_names_the_route() {
+    _t_proxy
+    local u; u="$(_t_public)"
+    local code body
+    for code in 502 503; do
+        for body in '' '<html><h1>502 Bad Gateway</h1><hr>nginx</html>' 'Seerr'; do
+            fake_http "$u" "$code" "$body"
+            _t_check public_url problem
+            t_eq "$u answers $code" "${CHK_DETAIL[0]}" "$code $body"
+            t_eq "The answer is not one of this script's proxy: the host's web server has a route for $OMBI_BASE_PATH, and got no answer where that route leads." "${CHK_WHY[0]}" "$code $body"
+            t_eq "see the other checks of the proxy first. If they pass, the host's route leads somewhere else than to the proxy: $T_ROUTE_REMAKE" "${CHK_FIX[0]}" "$code $body"
+        done
+    done
 }
 
 test_chk_public_url_without_a_host_name() {

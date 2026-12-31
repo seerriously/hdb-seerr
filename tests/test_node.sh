@@ -183,7 +183,8 @@ test_pick_newest_lts_in_range() {
 test_pick_fails_quietly_without_a_listing_or_a_readable_range() {
     local out
     s_lts
-    out="$(_node_pick_version 'latest')"; t_eq 1 "$?"; t_eq "" "$out"
+    # A range that cannot be read has a status of its own: it is not a range that nothing fits
+    out="$(_node_pick_version 'latest')"; t_eq 3 "$?"; t_eq "" "$out"
     # shellcheck disable=SC2329 # called by seerr.sh
     nvm() { return 0; }
     out="$(_node_pick_version '*')"; t_eq 2 "$?"; t_eq "" "$out"
@@ -195,8 +196,10 @@ test_pick_fails_quietly_without_a_listing_or_a_readable_range() {
     out="$(_node_pick_version '*')"; t_eq 2 "$?"; t_eq "" "$out"
 }
 
-# nvm is not written for "set -u". As in v0.40.3, listing reads an unset variable in a subshell of
-# its own and answers N/A, and the other commands read one in the calling shell, which ends it.
+# An nvm that is not written for "set -u", as v0.40.3 was. A new install gets nvm's latest release,
+# but an older nvm that cannot be updated is kept, so this is still one the script meets: listing
+# reads an unset variable in a subshell of its own and answers N/A, and the other commands read one
+# in the calling shell, which ends it.
 s_nvm_unset() {
     s_nvm
     # shellcheck disable=SC2329 # called by seerr.sh
@@ -309,6 +312,89 @@ test_deps_stops_before_any_change_when_no_node_fits() {
     t_eq "$before" "$(cksum < "$HOME/seerr/env.conf")"; t_not_called '^nvm (install|alias|uninstall)'
 }
 
+# A range this script cannot read is not a range that no Node fits: it is shown, and said as that
+test_deps_says_that_the_node_range_cannot_be_read() {
+    fx_ours standalone; s_nvm; REL_NODE_RANGE='latest'; REL_PNPM_VERSION=10.24.0; local out
+    out="$( (_deps) 2>&1 )"; t_eq 1 "$?"
+    t_contains "$out" "This Seerr release names the Node it needs as \"latest\", which this script cannot read as a range of versions, so no Node was chosen. Nothing was changed."
+    [[ "$out" != *"no Node LTS version matches"* ]] || _t_die "reported as a range that nothing fits: $out"
+    t_not_called '^nvm (install|alias|uninstall)'
+}
+
+# nvm, Node and pnpm are outside the install and stay when a run ends before its build. What the run
+# installed of them is noted, and a run that ends there names it where it would say that nothing
+# was changed.
+# An nvm whose Node is not there until it is installed
+s_nvm_without_the_node() {
+    s_nvm "${1:-}"
+    # shellcheck disable=SC2329 # called by seerr.sh
+    nvm() {
+        _t_record "nvm $*"
+        case "$1" in
+            ls-remote) s_listing ;;
+            install) : > "$HOME/.fake/node-installed" ;;
+            which)
+                [[ -e "$HOME/.fake/node-installed" ]] || { printf 'N/A: version "%s" is not yet installed.\n' "$2" >&2; return 3; }
+                printf '%s\n' "$HOME/.fake/bin/node"
+                ;;
+            --version) cat "$HOME/.nvm/version" 2>/dev/null ;;
+        esac
+    }
+}
+test_deps_notes_the_tools_it_installed() {
+    fx_ours standalone; s_nvm_without_the_node; rm -rf "$HOME/.nvm"; s_nvm_release v0.42.0
+    REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
+    # shellcheck disable=SC2329 # called by seerr.sh
+    pnpm() { _t_record "pnpm $*"; printf '10.1.0\n'; }
+    _deps > /dev/null; t_eq 0 "$?"
+    # shellcheck disable=SC2154 # set by seerr.sh
+    t_eq "nvm 0.42.0, Node v22.24.0, pnpm 10.24.0" "$BUILD_TOOLS_ADDED"
+}
+test_deps_notes_an_nvm_it_updated() {
+    fx_ours standalone; s_nvm 0.40.3; s_nvm_release v0.42.0
+    REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
+    # shellcheck disable=SC2329 # called by seerr.sh
+    pnpm() { _t_record "pnpm $*"; printf '10.24.0\n'; }
+    _deps > /dev/null; t_eq 0 "$?"
+    t_eq "nvm 0.42.0 (updated from 0.40.3)" "$BUILD_TOOLS_ADDED"
+}
+test_deps_notes_nothing_where_every_tool_was_there() {
+    fx_ours standalone; s_nvm 0.42.0; s_nvm_latest v0.42.0
+    REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
+    # shellcheck disable=SC2329 # called by seerr.sh
+    pnpm() { _t_record "pnpm $*"; printf '10.24.0\n'; }
+    _deps > /dev/null; t_eq 0 "$?"
+    t_eq "" "$BUILD_TOOLS_ADDED"
+    # Nor an nvm that was kept as it is because its update failed
+    s_nvm 0.40.3; s_nvm_installer v0.42.0 200 "exit 1"
+    _deps > /dev/null; t_eq 0 "$?"
+    t_eq "" "$BUILD_TOOLS_ADDED"
+}
+# After nvm was installed, a run that ends in _deps itself no longer says that nothing was changed
+test_deps_that_ends_after_it_installed_nvm_says_so() {
+    fx_ours standalone; s_nvm; rm -rf "$HOME/.nvm"; s_nvm_release v0.42.0
+    REL_NODE_RANGE='^30.0.0'; REL_PNPM_VERSION=10.24.0
+    local out; out="$( (_deps) 2>&1 )"; t_eq 1 "$?"
+    t_contains "$out" "no Node LTS version matches. Nothing of Seerr was changed. Installed for the build before that, and left in place: nvm 0.42.0."
+    [[ "$out" != *"Nothing was changed."* ]] || _t_die "said that nothing was changed: $out"
+}
+# Without anything installed the sentence is as it was, and what a build has begun to change is no
+# longer the place for it
+test_fail_names_the_tools_only_where_a_run_installed_some_before_its_build() {
+    local out
+    out="$( (_fail "It did not work. Nothing was changed.") 2>&1 )"
+    t_contains "$out" "It did not work. Nothing was changed."
+    out="$( (_build_tool_added "Node v22.24.0"; _build_tool_added "pnpm 10.24.0"; _fail "It did not work. Nothing was changed.") 2>&1 )"
+    t_contains "$out" "It did not work. Nothing of Seerr was changed. Installed for the build before that, and left in place: Node v22.24.0, pnpm 10.24.0."
+    # Only that sentence is changed
+    out="$( (_build_tool_added "Node v22.24.0"; _fail "It did not work.") 2>&1 )"
+    t_contains "$out" "It did not work."; [[ "$out" != *"left in place"* ]] || _t_die "said of a message that claims nothing: $out"
+    # The build changes Seerr: from there on nothing is said of it
+    fx_ours standalone; _build_tool_added "Node v22.24.0"
+    _build_make_way > /dev/null; t_eq 0 "$?"
+    t_eq "" "$BUILD_TOOLS_ADDED"
+}
+
 test_deps_installs_the_node_and_pnpm_the_release_names() {
     fx_ours standalone; s_nvm; REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
     # shellcheck disable=SC2329 # called by seerr.sh
@@ -389,8 +475,9 @@ test_deps_installs_node_from_a_binary_only() {
     t_called '^nvm install -b v22\.24\.0$'
 }
 
-# nvm v0.40.3 with -b, when the binary cannot be downloaded: "install" says what INSTALL_SAYS holds
-# and ends with INSTALL_STATUS, which can be 0, and the version is not there afterwards
+# nvm with -b when the binary cannot be downloaded: "install" says what INSTALL_SAYS holds and ends
+# with INSTALL_STATUS, and the version is not there afterwards. v0.40.3 said nothing and could end
+# with 0; an nvm that says why on stderr is the same case with INSTALL_SAYS set.
 s_nvm_download_fails() {
     s_nvm
     # shellcheck disable=SC2329 # called by seerr.sh
@@ -487,13 +574,50 @@ test_deps_installs_over_an_nvm_that_does_not_say_its_version() {
 test_deps_keeps_the_nvm_that_is_there_when_the_latest_cannot_be_found() {
     fx_ours standalone; s_nvm 0.40.3; REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
     local answer out
-    for answer in none nightly 'v0.42.0/../../x' v0.42; do
+    # GitHub names nothing, or something that is no tag at all
+    for answer in none 'v0.42.0/../../x'; do
         [[ "$answer" == none ]] || s_nvm_latest "$answer"
         out="$(_deps)"; t_eq 0 "$?" "$answer"
-        t_contains "$out" "Could not find the latest nvm release"
+        t_contains "$out" "Could not find the latest nvm release (GitHub API and releases page gave no answer)."
         t_contains "$out" "nvm 0.40.3 is kept as it is"
     done
     t_not_called 'install\.sh'
+    t_called '^nvm install -b v22\.24\.0$'
+}
+
+# GitHub answered, with a tag that is not the version of an nvm release: that is not "no answer". The
+# tag is said, and it is in the log.
+test_deps_says_what_github_named_when_that_is_no_version_of_nvm() {
+    fx_ours standalone; s_nvm 0.40.3; REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
+    local answer out
+    for answer in nightly v0.42 v1.0.0-rc.1; do
+        s_nvm_latest "$answer"
+        out="$(_deps)"; t_eq 0 "$?" "$answer"
+        t_contains "$out" "Could not read the latest nvm release: GitHub names \"$answer\", which is not a version of the form v1.2.3."
+        t_contains "$out" "nvm 0.40.3 is kept as it is"
+        [[ "$out" != *"gave no answer"* ]] || _t_die "called no answer: $out"
+        # shellcheck disable=SC2154 # set by seerr.sh
+        t_contains "$(cat "$log")" "The latest nvm release as GitHub names it: $answer"
+    done
+    t_not_called 'install\.sh'
+    t_called '^nvm install -b v22\.24\.0$'
+    # Without an nvm the run ends there
+    rm -rf "$HOME/.nvm"
+    out="$( (_deps) 2>&1 )"; t_eq 1 "$?"
+    t_contains "$out" "Could not read the latest nvm release: GitHub names \"v1.0.0-rc.1\", which is not a version of the form v1.2.3. Nothing was changed."
+    t_not_called 'install\.sh'
+}
+
+# The installer left an nvm that does not say which version it is: the version of the installer is
+# not given as the version of that nvm
+test_deps_names_no_version_for_a_new_nvm_that_does_not_say_its_own() {
+    fx_ours standalone; s_nvm; rm -rf "$HOME/.nvm"; s_nvm_latest v0.42.0
+    # shellcheck disable=SC2016 # the installer's own text
+    s_nvm_installer v0.42.0 200 'mkdir -p "$NVM_DIR"; printf ":\n" > "$NVM_DIR/nvm.sh"'
+    REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
+    local out; out="$(_deps)"; t_eq 0 "$?"
+    t_contains "$out" "nvm installed by the installer of 0.42.0 (it does not say which version it is)"
+    [[ "$out" != *"nvm 0.42.0 installed"* ]] || _t_die "named a version that nvm did not confirm: $out"
     t_called '^nvm install -b v22\.24\.0$'
 }
 
@@ -560,6 +684,40 @@ test_deps_does_not_call_an_nvm_updated_that_still_says_the_old_version() {
     t_contains "$out" "nvm says it is 0.40.3"
     [[ "$out" != *"nvm updated"* ]] || _t_die "called an update: $out"
     t_called '^nvm install -b v22\.24\.0$'
+}
+
+# The installer ended with an error after it had put the new nvm in place: nvm says the new version,
+# so it is not called kept, and the error is not passed over
+test_deps_says_that_the_installer_of_an_nvm_that_is_now_the_latest_ended_with_an_error() {
+    fx_ours standalone; s_nvm 0.40.3; s_nvm_latest v0.42.0
+    # shellcheck disable=SC2016 # the installer's own text
+    s_nvm_installer v0.42.0 200 'printf "0.42.0\n" > "$NVM_DIR/version"; printf "error: could not write the profile\n" >&2; exit 3'
+    REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
+    local out; out="$(_deps)"; t_eq 0 "$?"
+    # shellcheck disable=SC2154 # set by seerr.sh
+    t_contains "$out" "nvm is now 0.42.0, but its installer ended with an error; see $log."
+    [[ "$out" != *"nvm updated"* && "$out" != *"is kept as it is"* ]] || _t_die "called an update, or a kept nvm: $out"
+    t_contains "$(cat "$log")" "error: could not write the profile"
+    t_called '^nvm install -b v22\.24\.0$'
+}
+
+# The installer took the nvm that was there away and put none in its place: nothing is left to go
+# on with, so the run ends, before Node is asked for
+test_deps_stops_when_the_update_of_nvm_leaves_no_nvm_behind() {
+    fx_ours standalone; s_nvm 0.40.3; s_nvm_latest v0.42.0
+    REL_NODE_RANGE='^22.19.0'; REL_PNPM_VERSION=10.24.0
+    local status out
+    for status in 1 0; do
+        s_nvm 0.40.3
+        # shellcheck disable=SC2016 # the installer's own text
+        s_nvm_installer v0.42.0 200 'rm -rf "$NVM_DIR"; exit '"$status"
+        out="$( (_deps) 2>&1 )"; t_eq 1 "$?" "installer status $status"
+        # shellcheck disable=SC2154 # set by seerr.sh
+        t_contains "$out" "The update of nvm to 0.42.0 failed and left no nvm behind; see $log."
+        t_nofile "$HOME/.nvm/nvm.sh"
+    done
+    t_not_called '^nvm (install|use|which|ls-remote)'
+    t_not_called '^npm '
 }
 
 test_deps_stops_when_there_is_no_nvm_and_none_can_be_installed() {

@@ -628,7 +628,9 @@ test_update_refuses_a_port_shown_by_the_ombi_process_that_cannot_be_used() {
 }
 # A route that names no port, Ombi off, and no port recorded: nothing shows the port the proxy would
 # need, and turning Ombi off once more would not show it either. So the action ends where a port
-# that cannot be used ends it: before anything is asked or changed. What is said names both ways on.
+# that cannot be used ends it: before anything is asked or changed. What is said names where the
+# port is found and the way on, and that turning Ombi on is enough only where its process then shows
+# the port.
 _t_nothing_shows_the_port() {
     mkdir -p "$HOME/.install"; echo 'OMBI=installed' > "$HOME/.install/.ombi.lock"
     fake_ombi_unit inactive disabled; fake_ombi 0
@@ -638,7 +640,11 @@ _t_nothing_shows_the_port() {
 _t_the_unknown_port_was_refused_before_anything_else() {
     local out; out="$(cat "$HOME/out")"
     t_contains "$out" "The host's route for Ombi ($HOME/.install/.ombi.lock) names no port, and no port is known for the proxy: none is recorded in $HOME/.config/seerr/install.conf or in $HOME/.config/systemd/user/seerr-proxy.service, and no running Ombi process shows one."
-    t_contains "$out" "Either turn Ombi on with 'sudo box enable ombi' and 'sudo box start ombi' and run this again, or $1: it asks for the port and records it. Nothing was changed."
+    # shellcheck disable=SC2154 # set by seerr.sh
+    t_contains "$out" "The port is the one the host sends $OMBI_BASE_PATH to. The host writes it into $HOME/.install/.ombi.lock as a line OMBIPORT=<port>, which is missing there: your host's panel may show Ombi's port, and your host's support knows it."
+    t_contains "$out" "Then $1: it asks for the port and records it."
+    t_contains "$out" "Turning Ombi on and running this again ('sudo box enable ombi', then 'sudo box start ombi') is enough only where Ombi's process then shows the port on its command line: where it shows none, only \"Configure Subpath Proxy\" helps. Nothing was changed."
+    t_eq "" "$(grep -F 'Either turn Ombi on' "$HOME/out" || true)"
     t_eq "" "$(grep -E "has to be made again|Could not read|names port" "$HOME/out" || true)"
     t_eq "" "$(grep -E 'OMBI PROXY CONFIRMATION|Accept that Ombi|Reinstall anyway|\[y/N\]|Undoing|undone|Ombi off|Ready' "$HOME/out" || true)"
     t_not_called '^confirm ombi'; t_not_called '^sudo box (install|stop|disable|enable|start)'; t_not_called '^pkill'
@@ -801,6 +807,45 @@ test_update_is_undone_when_the_route_it_had_made_names_no_port_and_the_recorded_
 # box makes the route, with a port no ordinary user can listen on, and leaves Ombi installed and running
 _t_box_makes_an_unusable_route() {
     _t_box_makes_the_route 'OMBIPORT=80'
+}
+# Fails unless what was printed says, once, that this action had Ombi installed, that it was left
+# that way, in what state, and how it is removed  $1 = the state, as the end of "Ombi is ..."
+_t_said_that_ombi_was_installed_and_left() {
+    local out; out="$(t_shown < "$HOME/out")"
+    t_eq 1 "$(grep -c 'This action had the host install Ombi' <<< "$out")" "times it was said in [$out]"
+    t_contains "$out" "This action had the host install Ombi, which made the route $OMBI_BASE_PATH ($HOME/.install/.ombi.lock). Both were left in place: Ombi is $1."
+    t_contains "$out" "To remove Ombi, use your host's panel, or run: sudo box remove ombi"
+}
+# An update that had Ombi installed for its route and is undone leaves that Ombi, and says so
+test_update_that_is_undone_says_that_the_ombi_it_had_installed_was_left() {
+    s_actions; _t_running_ours; _can_ask() { return 0; }; _t_box_makes_an_unusable_route
+    ( _action_update 1 0 1 < <(printf 'y\n') ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_called '^sudo box install ombi'; t_contains "$(cat "$HOME/out")" "The change was undone"
+    _t_said_that_ombi_was_installed_and_left "installed and disabled"
+    t_file "$HOME/.install/.ombi.lock"; t_boxes_stand_alone "$(cat "$HOME/out")"
+}
+# Nothing is said of an Ombi that was installed before: the update had nothing installed
+test_update_that_is_undone_says_nothing_of_an_ombi_that_was_installed_before() {
+    s_actions; _t_running_ours; _can_ask() { return 0; }
+    mkdir -p "$HOME/.install"; echo 'OMBIPORT=5054' > "$HOME/.install/.ombi.lock"; fake_ombi_unit active enabled; fake_ombi 1
+    ( _seerr_build() { _fail "Failed to build Seerr"; }; _action_update 1 0 1 < <(printf 'y\n') ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_not_called '^sudo box install ombi'; t_contains "$(cat "$HOME/out")" "The change was undone"
+    t_eq "" "$(grep -E 'had the host install Ombi|sudo box remove ombi' "$HOME/out" || true)"
+}
+# A first install has no change to undo, and says the same as it ends
+test_first_install_that_ends_says_that_the_ombi_it_had_installed_was_left() {
+    s_actions; fx_none; _can_ask() { return 0; }; _t_box_makes_an_unusable_route
+    ( trap _cleanup EXIT; _action_install 1 0 < <(printf 'y\n') ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_called '^sudo box install ombi'; t_not_called '^build'
+    _t_said_that_ombi_was_installed_and_left "installed and disabled"
+    t_file "$HOME/.install/.ombi.lock"
+}
+# One that ends in place, behind the proxy, uses the route: nothing is said of a leftover
+test_first_install_that_is_in_place_says_nothing_of_the_ombi_it_had_installed() {
+    s_actions; fx_none; _can_ask() { return 0; }; _t_box_makes_the_route 'OMBIPORT=5054'
+    ( trap _cleanup EXIT; _action_install 1 0 < <(printf 'y\n') ) > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 20 "$HOME/out")"
+    t_called '^sudo box install ombi'; t_contains "$(cat "$HOME/out")" "Ready:"
+    t_eq "" "$(grep -E 'had the host install Ombi|sudo box remove ombi' "$HOME/out" || true)"
 }
 # The port of a route that the update has just had made is checked like one that was there before:
 # for the range, not only for being a number. Nothing is built for it, and the update is undone.
@@ -1008,6 +1053,27 @@ test_first_install_leaves_ombi_alone_when_its_route_goes_while_the_previous_fold
     _t_ombi_changed_once_previous_was_cleared "The older app folder $HOME/seerr.previous was already removed"
     t_nofile "$HOME/seerr.previous"; t_eq "" "$(grep 'renamed' "$HOME/out" || true)"
 }
+# What the run installed for the build by then is named with it: that is changed too, and stays
+test_first_install_that_ends_after_the_previous_folder_was_removed_names_the_tools_it_installed() {
+    s_ombi_on; fx_none; mkdir -p "$HOME/seerr.previous/dist"
+    echo OLD > "$HOME/seerr.previous/dist/index.js"
+    # shellcheck disable=SC2329 # called by seerr.sh
+    _deps() { _t_record "deps"; _build_tool_added "Node v22.24.0"; }
+    _t_while_clearing_previous "rm $HOME/.install/.ombi.lock"
+    ( trap _cleanup EXIT; _action_install 1 0 ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "That was not accepted, so Ombi was not touched. The older app folder $HOME/seerr.previous was already removed, and nothing else of Seerr was changed. Installed for the build before that, and left in place: Node v22.24.0. Run this again"
+}
+# An update that cannot make its backup after the tools were installed says so as well
+test_update_that_cannot_back_up_names_the_tools_it_installed() {
+    s_actions; _t_running_ours standalone
+    # shellcheck disable=SC2329 # called by seerr.sh
+    _deps() { _t_record "deps"; _build_tool_added "nvm 0.42.0"; }
+    # shellcheck disable=SC2329 # called by seerr.sh
+    _backup_create() { return 1; }
+    ( trap _cleanup EXIT; _action_update 0 0 1 ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_contains "$(cat "$HOME/out")" "Could not make a backup. Nothing of Seerr was changed. Installed for the build before that, and left in place: nvm 0.42.0."
+    t_eq "active" "$(systemctl --user is-active seerr)"; t_not_called '^build'
+}
 # A folder that holds data is not removed but kept under another name, which is the one named
 test_first_install_leaves_ombi_alone_when_its_route_goes_while_the_previous_folder_is_renamed() {
     s_ombi_on; fx_none; mkdir -p "$HOME/seerr.previous/config/db" "$HOME/seerr.previous.kept-20200101-000000"
@@ -1017,6 +1083,20 @@ test_first_install_leaves_ombi_alone_when_its_route_goes_while_the_previous_fold
     local kept; kept="$(find "$HOME" -maxdepth 1 -name 'seerr.previous.kept-*' ! -name '*-20200101-000000')"
     t_eq "OLD" "$(cat "$kept/config/db/db.sqlite3")"; t_nofile "$HOME/seerr.previous"
     _t_ombi_changed_once_previous_was_cleared "The older app folder $HOME/seerr.previous was already renamed to $kept"
+}
+# A folder kept earlier in the same second has the name already, and the folder is then moved into
+# it: neither removed nor renamed, and said as what it is, with the place where it is now
+test_first_install_says_where_the_previous_folder_went_when_a_folder_of_the_same_second_was_kept() {
+    s_ombi_on; fx_none; fake_clock
+    local kept; kept="$HOME/seerr.previous.kept-$(date +%Y%m%d-%H%M%S)"
+    mkdir -p "$HOME/seerr.previous/config/db" "$kept"; echo EARLIER > "$kept/mine"
+    echo OLD > "$HOME/seerr.previous/config/db/db.sqlite3"
+    _t_while_clearing_previous "rm $HOME/.install/.ombi.lock"
+    ( trap _cleanup EXIT; _action_install 1 0 ) > "$HOME/out" 2>&1; t_eq 1 "$?"
+    t_eq "OLD" "$(cat "$kept/seerr.previous/config/db/db.sqlite3")"; t_eq "EARLIER" "$(cat "$kept/mine")"; t_nofile "$HOME/seerr.previous"
+    _t_ombi_changed_once_previous_was_cleared "The older app folder $HOME/seerr.previous was already moved into a folder kept in the same second, to $kept/seerr.previous"
+    t_contains "$(cat "$HOME/out")" "An older install with its own settings or database was moved to $kept/seerr.previous"
+    t_eq "" "$(grep -E 'was already (removed|renamed)' "$HOME/out" || true)"
 }
 # With no such folder nothing was removed, and nothing is said of one
 test_first_install_leaves_ombi_alone_when_its_route_goes_right_before_ombi_is_reached() {
@@ -1967,7 +2047,8 @@ test_first_install_without_a_sign_in_links_nothing_and_says_what_to_do() {
     s_actions; fx_none; _t_radarr; _t_not_set_up
     _action_install 0 1 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 20 "$HOME/out")"
     local out; out="$(t_shown < "$HOME/out")"
-    t_eq "1|0" "$(grep -c 'NOTICE' <<< "$out")|$(grep -c 'WARNING' <<< "$out")" "notice and warning boxes"
+    # Two notices: this one, and that the standalone address is plain HTTP
+    t_eq "2|0|1" "$(grep -c 'NOTICE' <<< "$out")|$(grep -c 'WARNING' <<< "$out")|$(grep -c 'is plain HTTP' <<< "$out")" "notice and warning boxes"
     t_contains "$out" "Seerr is not set up yet"; t_contains "$out" "administrator"
     t_contains "$out" "Radarr"; t_contains "$out" '"Auto-Configure Apps"'
     _t_nothing_linked; t_not_called '/api/v1/auth/'
@@ -2160,7 +2241,8 @@ test_update_of_a_seerr_that_is_set_up_links_the_apps_inside_its_change() {
     t_not_called '^bootstrap$'; t_not_called '^auto config$'; t_eq "1" "$(_backup_list | wc -l | tr -d ' ')" "backups"
     t_eq 'null|null|null' "$(_t_login_options)"; t_eq "1" "$(_t_ledger AUTO_CONFIG_APPS=1)"
     local out; out="$(t_shown < "$HOME/out")"
-    t_eq "0" "$(grep -c 'NOTICE' <<< "$out")" "notice boxes"; t_eq "" "$(grep -F 'set up' <<< "$out" || true)"
+    # The one notice is that the standalone address is plain HTTP
+    t_eq "1|1" "$(grep -c 'NOTICE' <<< "$out")|$(grep -c 'is plain HTTP' <<< "$out")" "notice boxes"; t_eq "" "$(grep -F 'set up' <<< "$out" || true)"
     t_contains "$out" "Radarr: added"; t_contains "$out" "Ready:"
     t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"; t_boxes_stand_alone "$(cat "$HOME/out")"
 }
@@ -2186,7 +2268,8 @@ test_update_of_a_seerr_that_is_not_set_up_links_nothing_without_a_sign_in() {
     s_actions; _t_running_ours; _t_never_finished; _t_radarr; _t_seerr_starts; _t_note_auto_config
     _action_update 0 1 1 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 20 "$HOME/out")"
     local out; out="$(t_shown < "$HOME/out")"
-    t_eq "1" "$(grep -c 'NOTICE' <<< "$out")" "notice boxes"
+    # Two notices: this one, and that the standalone address is plain HTTP
+    t_eq "2|1" "$(grep -c 'NOTICE' <<< "$out")|$(grep -c 'is plain HTTP' <<< "$out")" "notice boxes"
     t_contains "$out" "Seerr is not set up yet"; t_contains "$out" "Radarr"; t_contains "$out" '"Auto-Configure Apps"'
     t_eq "" "$(_t_app_keys "$HOME/settings-at-start.json")"; t_eq "" "$(_t_app_keys)"
     t_not_called '^auto config$'; t_not_called '/api/v1/auth/'; t_eq "1" "$(_backup_list | wc -l | tr -d ' ')" "backups"
@@ -2511,7 +2594,8 @@ test_update_of_a_seerr_that_was_not_set_up_does_not_link_one_that_is_set_up_as_i
     _action_update 0 1 1 > "$HOME/out" 2>&1; t_eq 0 "$?" "$(tail -n 30 "$HOME/out")"
     local out; out="$(t_shown < "$HOME/out")"
     t_eq "" "$(_t_app_keys "$HOME/settings-at-start.json")"; t_not_called '^auto config$'; t_eq "" "$(_t_app_keys)"
-    t_eq "1|0" "$(grep -c 'WARNING' <<< "$out")|$(grep -c 'NOTICE' <<< "$out")" "warning and notice boxes"
+    # The one notice is that the standalone address is plain HTTP
+    t_eq "1|1|1" "$(grep -c 'WARNING' <<< "$out")|$(grep -c 'NOTICE' <<< "$out")|$(grep -c 'is plain HTTP' <<< "$out")" "warning and notice boxes"
     t_contains "$out" "Seerr was set up by someone else while this ran"; t_contains "$out" "the apps were not linked"
     t_contains "$out" "check who its administrator is"; t_eq "" "$(grep -F 'Radarr: added' "$HOME/out" || true)"
     t_eq "1" "$(_t_ledger AUTO_CONFIG_APPS=1)"; t_contains "$out" "Ready:"
@@ -3362,10 +3446,30 @@ test_update_from_the_proxy_to_standalone_says_where_the_route_for_ombi_still_lea
     local out; out="$(cat "$HOME/out")"
     t_nofile "$HOME/.config/systemd/user/seerr-proxy.service"; t_contains "$out" "Seerr is running"
     t_contains "$out" "The host still sends $OMBI_BASE_PATH to port 5054, where nothing of yours listens now"
+    t_contains "$out" "Ombi is still disabled: this script does not turn it on again when Seerr leaves its route."
     t_contains "$out" "sudo box enable ombi"; t_contains "$out" "sudo box start ombi"
     # Seerr stays, so the uninstall is not the way to have Ombi removed
     t_contains "$out" "sudo box remove ombi"; t_eq "" "$(grep 'Uninstall Seerr' <<< "$out" || true)"
     t_boxes_stand_alone "$out"; t_not_called '^sudo '
+}
+# What is said of Ombi is what was read of it: disabled, enabled without running, or not known
+test_the_note_about_the_route_says_how_ombi_was_left() {
+    s_actions; fx_ours standalone; mkdir -p "$HOME/.install"; printf 'OMBIPORT=5054\n' > "$HOME/.install/.ombi.lock"
+    local out
+    fake_ombi_unit inactive disabled; fake_ombi 0
+    out="$(_route_left_note 5054 "sudo box remove ombi" | t_shown)"
+    t_contains "$out" "Ombi is still disabled: this script does not turn it on again when Seerr leaves its route."
+    t_contains "$out" "sudo box enable ombi"; t_contains "$out" "and then: sudo box start ombi"
+    fake_ombi_unit inactive enabled; fake_ombi 0
+    out="$(_route_left_note 5054 "sudo box remove ombi" | t_shown)"
+    t_contains "$out" "Ombi is enabled, and is not running."
+    [[ "$out" != *"still disabled"* && "$out" != *"sudo box enable ombi"* ]] || _t_die "an Ombi that is enabled was called disabled: $out"
+    t_contains "$out" "To close it, start Ombi in the Swizzin panel, or run: sudo box start ombi"
+    # shellcheck disable=SC2329 # called by seerr.sh
+    _ombi_state() { OMBI_ENABLED=unknown OMBI_ACTIVE=0; }
+    out="$(_route_left_note 5054 "sudo box remove ombi" | t_shown)"
+    t_contains "$out" "Ombi is not running, and whether it is enabled could not be read."
+    t_contains "$out" "sudo box enable ombi"; t_contains "$out" "and then: sudo box start ombi"
 }
 test_update_says_nothing_of_the_route_where_it_does_not_lead_to_a_free_port() {
     # Ombi was turned on again meanwhile, and holds its port

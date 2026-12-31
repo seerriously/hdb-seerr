@@ -157,3 +157,33 @@ test_the_ready_line_shows_its_address_in_the_colour_of_addresses() {
     local out; out="$(_print_ready 0)"
     t_contains "$out" "Ready:${C_RESET} ${C_URL}http://"
 }
+
+# Standalone, Seerr is reached over plain HTTP. That is said at "Ready", once, as a NOTICE. Not
+# behind the proxy, whose address is HTTPS, and not for an address of this machine alone, which no
+# network is crossed to reach.
+test_ready_says_once_that_a_standalone_address_is_not_encrypted() {
+    fx_ours standalone
+    local out said="http://10.0.0.5:12345 is plain HTTP, which is not encrypted: a password typed there crosses the network in the clear, as does everything else."
+    out="$(_print_ready 0 | t_shown)"
+    t_contains "$out" "$said"
+    t_contains "$out" 'Behind the subpath proxy ("Use Ombi Subpath Proxy" in the menu) Seerr is reached over HTTPS instead.'
+    t_eq 1 "$(grep -c 'NOTICE' <<< "$out")" "$out"
+    t_eq 1 "$(grep -c 'not encrypted' <<< "$out")" "$out"
+    # Under the address, not above it
+    [[ "${out%%NOTICE*}" == *"Ready:"* ]] || _t_die "the notice came before the address: $out"
+    t_boxes_stand_alone "$(_print_ready 0)"
+    # Every interface: the address named is the host's
+    sed -i '/^HOST=/d' "$HOME/seerr/env.conf"
+    t_contains "$(_print_ready 0 | t_shown)" "http://host.test:12345 is plain HTTP, which is not encrypted"
+    local host
+    for host in 127.0.0.1 localhost ::1; do
+        echo "HOST=$host" >> "$HOME/seerr/env.conf"
+        out="$(_print_ready 0)"
+        [[ "$out" != *"NOTICE"* && "$out" != *"encrypted"* ]] || _t_die "said of $host, which no network is crossed to reach"
+        sed -i '/^HOST=/d' "$HOME/seerr/env.conf"
+    done
+    fx_ours proxy
+    out="$(_print_ready 1)"
+    t_contains "$out" "https://host.test$OMBI_BASE_PATH"
+    [[ "$out" != *"NOTICE"* && "$out" != *"encrypted"* ]] || _t_die "said of an HTTPS address"
+}

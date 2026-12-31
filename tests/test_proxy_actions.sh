@@ -765,7 +765,7 @@ test_proxy_says_what_to_do_about_a_new_route_that_names_no_port() {
     t_contains "$out" "$HOME/.install/.ombi.lock) names no port"
     t_contains "$out" 'Run "Configure Subpath Proxy" again at a terminal: it then asks for the port.'
     [[ "$out" != *"names port none"* && "$out" != *"ordinary user"* ]] || _t_die "a missing port was called one that cannot be used"
-    t_contains "$out" "The change was undone"; t_eq 1 "$(grep -c 'The Ombi route this action created' "$HOME/out")"
+    t_contains "$out" "The change was undone"; t_eq 1 "$(grep -c 'This action had the host install Ombi' "$HOME/out")"
     t_eq "$s" "$(p_sum "$(p_settings)")"; t_eq "$e" "$(p_sum "$HOME/seerr/env.conf")"
     t_nofile "$HOME/.config/systemd/user/seerr-proxy.service"; t_nofile "$MARKER_FILE"; t_nofile "$LOCK_FILE"
     # And so it does
@@ -781,8 +781,10 @@ test_proxy_undone_after_it_made_the_route_says_what_was_left() {
     ( _action_proxy < <(printf 'y\n') ) > "$HOME/out" 2>&1; t_eq 1 "$?"
     local out; out="$(cat "$HOME/out")"
     t_contains "$out" "these checks failed after the change: proxy_answers"; t_contains "$out" "The change was undone"
-    t_eq 1 "$(grep -c 'The Ombi route this action created' "$HOME/out")"
-    t_contains "$out" "was left in place, and Ombi is installed and disabled."
+    out="$(t_shown < "$HOME/out")"
+    t_eq 1 "$(grep -c 'This action had the host install Ombi' <<< "$out")"
+    t_contains "$out" "This action had the host install Ombi, which made the route $OMBI_BASE_PATH ($HOME/.install/.ombi.lock). Both were left in place: Ombi is installed and disabled."
+    t_contains "$out" "To remove Ombi, use your host's panel, or run: sudo box remove ombi"
     t_file "$HOME/.install/.ombi.lock"; _ombi_state; t_eq "0 0" "$OMBI_ENABLED $OMBI_ACTIVE"
     # Ombi was not on before, so nothing offers to turn it on
     t_eq "" "$(grep -E 'Ombi was on before|sudo box (enable|start) ombi' "$HOME/out" || true)"

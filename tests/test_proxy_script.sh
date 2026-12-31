@@ -542,6 +542,33 @@ test_proxy_reads_the_listeners_again_after_a_second() {
     t_eq 2 "$(grep -c 'another account' "$HOME/proxy.log")" "$(cat "$HOME/proxy.log")"
 }
 
+# The second is counted on a clock that only runs forward. The clock of the day can be set back, as
+# when a host corrects its time, and what was read would then be used for longer than a second. Here
+# the proxy is started with a clock of the day that the test sets back by the milliseconds in a file.
+test_proxy_reads_the_listeners_again_after_a_second_though_the_clock_of_the_day_is_set_back() {
+    s_proxy_written || { echo "$S_NO_NODE"; return 0; }
+    cat > "$HOME/clock.mjs" << 'EOF'
+import fs from 'node:fs';
+
+const real = Date.now.bind(Date);
+const back = new URL('./clock.back', import.meta.url);
+Date.now = () => {
+  try {
+    return real() - Number(fs.readFileSync(back, 'utf8'));
+  } catch {
+    return real();
+  }
+};
+EOF
+    s_proxy_up_with_tables 127.0.0.1 NODE_OPTIONS="--import=$HOME/clock.mjs"
+    s_table "$HOME/tcp" "0100007F:$S_OTHER_UID"
+    t_contains "$(s_get /plain)" "status: 502"
+    s_table "$HOME/tcp" "0100007F:$S_OWN_UID"
+    printf '700\n' > "$HOME/clock.back"
+    command sleep 1.2
+    t_contains "$(s_get /plain)" "body: upstream saw /plain"
+}
+
 # A connection that is refused means the listener is gone: the next request reads the list again
 # at once, and does not go by what was read before
 test_proxy_reads_the_listeners_again_after_a_refused_connection() {
@@ -603,6 +630,27 @@ test_proxy_says_that_seerr_is_being_updated_while_a_change_is_in_progress() {
     t_contains "$(s_get /plain)" "status: 502"
     [[ "$(s_upgrade /plain)" != *"HTTP/1.1 503"* ]] || _t_die "an upgrade was told of a change that is over"
     t_eq 1 "$(wc -l < "$HOME/proxy.log")" "$(cat "$HOME/proxy.log")"
+}
+
+# Status / Help tells the proxy's own 502 and 503 at the public address from those of the host's web
+# server by their words (_proxy_own_answer). So the words the proxy really sends are held against
+# it here: each of its three answers is known as what it is, and an answer of Seerr's is not.
+test_the_answers_the_proxy_gives_itself_are_known_as_its_own() {
+    s_proxy_written || { echo "$S_NO_NODE"; return 0; }
+    s_proxy_up_with_tables 127.0.0.2 CHANGE_FILES="$HOME/marker"
+    local out
+    out="$(s_get /plain)"; t_contains "$out" "status: 502"
+    t_eq "down" "$(_proxy_own_answer "${out#*body: }")" "$out"
+    : > "$HOME/marker"
+    out="$(s_get /plain)"; t_contains "$out" "status: 503"
+    t_eq "changing" "$(_proxy_own_answer "${out#*body: }")" "$out"
+    # A connection that was refused has the proxy read the listeners again at the next request
+    s_table "$HOME/tcp" "0100007F:$S_OTHER_UID"
+    out="$(s_get /plain)"; t_contains "$out" "status: 502"
+    t_eq "foreign" "$(_proxy_own_answer "${out#*body: }")" "$out"
+    t_eq "" "$(_proxy_own_answer "upstream saw /plain")"
+    t_eq "" "$(_proxy_own_answer "<html><h1>502 Bad Gateway</h1></html>")"
+    t_eq "" "$(_proxy_own_answer "")"
 }
 
 # A Seerr that answers is served as ever, whatever the files say: the change may be over but for its
