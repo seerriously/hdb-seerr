@@ -4754,14 +4754,18 @@ function listenerOwner(read) {
   return read.why ? { owner: 'unknown', why: read.why } : { owner: 'none' };
 }
 
-const NOT_SEERR =
-  `Seerr is not running: the program that answers on ${TARGET_HOST}:${TARGET_PORT} belongs to another account of this host, ` +
-  'so nothing was sent to it.\n' +
-  'Check "systemctl --user status seerr" and ~/.logs/seerr-runtime.log';
+// The pages the proxy answers with itself. Anybody on the web can be shown them, so none names an
+// address, a port, a file or another account: that is in the log, or in what Status / Help says.
+// Status / Help knows these pages by their first words (_proxy_own_answer).
+const WHAT_NEXT = '\nIf this does not clear and Seerr is yours, run seerr.sh and choose "Status / Help": it says what is wrong.';
+const NOT_SEERR = 'Seerr is not running, so nothing was sent.' + WHAT_NEXT;
 const NOT_CHECKED =
-  `Seerr was not reached: the proxy could not read the host's list of sockets, which says whose program answers on ` +
-  `${TARGET_HOST}:${TARGET_PORT}, so nothing was sent.\n` +
-  'If this does not clear, see ~/.logs/seerr-proxy.log and start the proxy again: systemctl --user restart seerr-proxy';
+  'Seerr was not reached: the proxy could not make sure that it is Seerr that answers, so nothing was sent.' + WHAT_NEXT;
+// Seerr listens only once it has finished starting, so a refused connection usually means "not yet"
+const NOT_YET = 'Seerr is not answering yet. A start takes up to a minute: reload this page shortly.' + WHAT_NEXT;
+const NOT_USABLE = "Seerr's answer could not be used." + WHAT_NEXT;
+const BUSY = 'Seerr is busy: too many requests wait for it. Reload this page shortly.';
+const TOO_LARGE = 'This request is larger than any that Seerr takes.';
 const refusal = (page) => Object.assign(new Error('the connection was not made to Seerr'), { code: 'NOT_SEERR', page });
 // A connection that was taken though no listener is listed: a Seerr that stops at that moment
 // leaves one, so it is no more than a Seerr that does not answer. Nothing is sent on it either.
@@ -4933,11 +4937,44 @@ agent.createConnection = (options, hand) => {
   });
 };
 
+// Answer a client with a page of the proxy's own. Where the answer of Seerr has begun already, it
+// can only be broken off: a page written behind it would be taken for a part of it.
+const answer = (res, status, page, headers = {}) => {
+  if (res.headersSent) {
+    res.destroy();
+    return;
+  }
+  res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8', ...headers });
+  res.end(page);
+};
+
+// An answer of Seerr's that is none, or that the proxy cannot pass on. The page says no more than
+// that, and the log says why, once for as long as it is the same.
+let lastFault = null;
+const notUsable = (res, why) => {
+  if (why !== lastFault) console.error(`Seerr's answer could not be used: ${why}`);
+  lastFault = why;
+  answer(res, 502, NOT_USABLE);
+};
+
 // How many requests are under way at Seerr at once, at the most, and so how many connections to it.
 // The others wait here, in the order they came. The agent's own limit would not do: it does not
 // count the connections that are being judged. A request has its turn until it is closed, however
-// it ended.
+// it ended. Any account of the host can send requests here, so nothing that only the client decides
+// may hold a turn:
+//   - a request is given one only once its body has arrived whole (wholeBody). One that never does
+//     holds its own connection, until REQUEST_MS are over. Seerr itself takes no body of more than
+//     100 KB, and one of more than BODY_AT_MOST is refused here;
+//   - an answer of which the client takes nothing for STALLED_MS is broken off, at the latest when
+//     that time has passed twice, as Node looks only then.
+// A request that Seerr itself is slow to answer does hold its turn.
+// Nor does the row of those that wait grow without end: beyond WAITING_AT_MOST a client is told to
+// come again.
 const AT_ONCE = 64;
+const WAITING_AT_MOST = 512;
+const BODY_AT_MOST = 1024 * 1024;
+const REQUEST_MS = 60000;
+const STALLED_MS = 15000;
 const waiting = [];
 let underWay = 0;
 const takeTurns = () => {
@@ -4954,28 +4991,55 @@ const takeTurns = () => {
   }
 };
 
+// The body of a request once it has arrived whole, or null as soon as it is too large. Of a client
+// that leaves before that, nothing comes.
+const wholeBody = (req) =>
+  new Promise((done) => {
+    let parts = [];
+    let size = 0;
+    req.on('data', (part) => {
+      if (!parts) return;
+      size += part.length;
+      if (size <= BODY_AT_MOST) {
+        parts.push(part);
+        return;
+      }
+      parts = null;
+      done(null);
+    });
+    req.on('end', () => done(parts && Buffer.concat(parts)));
+  });
+
 const onRequest = (req, res) => {
   let proxyReq = null;
   req.on('error', () => proxyReq?.destroy());
   res.on('close', () => {
     if (!res.writableEnded) proxyReq?.destroy();
   });
-  keepAway().then((page) => {
+  wholeBody(req).then((body) => {
     if (res.destroyed) return; // the client left meanwhile
-    if (page) {
-      req.resume();
-      res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' });
-      res.end(page);
+    if (!body) {
+      answer(res, 413, TOO_LARGE, { connection: 'close' });
       return;
     }
-    waiting.push(() => {
-      if (!res.destroyed) proxyReq = forward(req, res);
-      return proxyReq;
+    keepAway().then((page) => {
+      if (res.destroyed) return;
+      if (page) {
+        answer(res, 502, page);
+        return;
+      }
+      if (waiting.length >= WAITING_AT_MOST) {
+        answer(res, 503, BUSY, { 'retry-after': '5' });
+        return;
+      }
+      waiting.push(() => {
+        if (!res.destroyed) proxyReq = forward(req, res, body);
+        return proxyReq;
+      });
+      takeTurns();
     });
-    takeTurns();
   });
 };
-
 // What a client says of its connection is said to the proxy, and what Seerr says of its connection
 // likewise: neither is passed on. The host's web server says "Connection: close" with every
 // request. Passed on, that had Seerr close the proxy's connection after each answer, so that every
@@ -4984,18 +5048,59 @@ const onRequest = (req, res) => {
 // to Seerr whatever a client says, and closes or keeps a client's as that client asked.
 // "Trailer" announces headers after a body, which the proxy does not pass on. It must not be passed on
 // either: Node throws where a message that is not sent in chunks has it, and that ended the proxy.
-const OF_ONE_CONNECTION = ['connection', 'keep-alive', 'trailer'];
+// "Upgrade" is a wish for another protocol, as for a WebSocket. Seerr has none, and a server may
+// answer such a request as if nothing was wished for, which is what happens here: nothing listens
+// for the "upgrade" event of the servers below, and Node then treats it as any other request. So
+// there is no connection to Seerr that is not judged, counted and ended as all are.
+const OF_ONE_CONNECTION = ['connection', 'keep-alive', 'trailer', 'upgrade'];
+
+// The addresses that a request says it came by: each server on the way writes the address that it
+// saw behind those that are there. The host's web server is the last, and what stands before its
+// word is what the client wrote itself. Seerr takes the first for the client's own, writes it to its
+// log and tells it to Jellyfin or Emby at a sign-in, so only the last is passed on.
+const lastSeen = (headers) => {
+  const last = String(headers['x-forwarded-for'] ?? '').split(',').pop().trim();
+  if (last) headers['x-forwarded-for'] = last;
+  else delete headers['x-forwarded-for'];
+};
+
+// How a text that the proxy has changed may be kept. Kept and used without asking, it would be wrong
+// as soon as the proxy changes it in another way, so a browser asks each time. What Seerr says must
+// not be stored at all, or only by the browser itself, stays so. The files under /_next/static/ have
+// their content in their name, and are kept for a day, to avoid tripping the rate limits of the
+// host's web server: only those that are there, as one that is missing during an update is there
+// after it.
+const keeping = (url, status, said = '') => {
+  if (status === 200 && url.startsWith('/_next/static/')) return 'public, max-age=86400';
+  if (/\bno-store\b/i.test(said)) return said;
+  return /\bprivate\b/i.test(said) ? 'private, no-cache' : 'no-cache';
+};
+
+// A text is held whole to be changed. Nothing of Seerr's comes near this size.
+const TEXT_AT_MOST = 32 * 1024 * 1024;
 
 // Send a request on to Seerr and its answer back. Gives the request to Seerr.
-const forward = (req, res) => {
+// body = the whole body of the request
+const forward = (req, res, body) => {
   const url = seerrPath(stripBase(req.url || '/'));
   const headers = { ...req.headers };
   delete headers['accept-encoding']; // prevent upstream compression so text paths can be rewritten
   for (const name of OF_ONE_CONNECTION) delete headers[name];
+  lastSeen(headers);
 
   const proxyReq = http.request(
     { hostname: TARGET_HOST, port: TARGET_PORT, path: url, method: req.method, headers, agent },
     (proxyRes) => {
+      proxyRes.on('error', (err) => {
+        if (!res.writableEnded && !res.destroyed) notUsable(res, err.message);
+      });
+      // Node reads a status below 100 and refuses to write one, and that ended the proxy
+      const status = proxyRes.statusCode;
+      if (!(status >= 200)) {
+        notUsable(res, `its status is ${status}`);
+        proxyRes.destroy();
+        return;
+      }
       const outHeaders = { ...proxyRes.headers };
       for (const name of OF_ONE_CONNECTION) delete outHeaders[name];
 
@@ -5019,31 +5124,34 @@ const forward = (req, res) => {
         outHeaders['set-cookie'] = Array.isArray(setCookie) ? setCookie.map(scope) : scope(setCookie);
       }
 
-      proxyRes.on('error', (err) => {
-        if (!res.headersSent) {
-          res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' });
-        }
-        res.end(`Upstream response error: ${err.message}`);
-      });
-
       if (!isText(outHeaders['content-type'])) {
-        res.writeHead(proxyRes.statusCode || 502, outHeaders);
+        res.setTimeout(STALLED_MS, () => res.destroy());
+        res.writeHead(status, outHeaders);
         proxyRes.pipe(res);
         return;
       }
 
       const chunks = [];
-      proxyRes.on('data', (c) => chunks.push(c));
+      let size = 0;
+      proxyRes.on('data', (c) => {
+        size += c.length;
+        if (size <= TEXT_AT_MOST) {
+          chunks.push(c);
+          return;
+        }
+        notUsable(res, `it is a text larger than ${TEXT_AT_MOST} bytes`);
+        proxyRes.destroy();
+      });
       proxyRes.on('end', () => {
-        let body = Buffer.concat(chunks).toString('utf8');
+        let text = Buffer.concat(chunks).toString('utf8');
         const replacements = url.startsWith('/api/') ? API_REPLACEMENTS : REGEX_REPLACEMENTS;
         for (const [pattern, replacement] of replacements) {
-          body = body.replace(pattern, replacement);
+          text = text.replace(pattern, replacement);
         }
         if (/text\/html/i.test(outHeaders['content-type'] || '')) {
-          body = body.replace(/<head([^>]*)>/i, `<head$1>${HISTORY_SHIM}`);
+          text = text.replace(/<head([^>]*)>/i, `<head$1>${HISTORY_SHIM}`);
         }
-        const buf = Buffer.from(body, 'utf8');
+        const buf = Buffer.from(text, 'utf8');
         delete outHeaders['transfer-encoding'];
         delete outHeaders['content-encoding'];
         delete outHeaders['etag'];
@@ -5051,109 +5159,34 @@ const forward = (req, res) => {
         // An answer to HEAD has no body, so the size a GET would have after the changes is not known
         if (req.method === 'HEAD') delete outHeaders['content-length'];
         else outHeaders['content-length'] = String(buf.length);
-        // Cache content-hashed /_next/static/ chunks to avoid tripping host Nginx burst rate limits
-        if (url.startsWith('/_next/static/')) {
-          outHeaders['cache-control'] = 'public, max-age=86400';
-        } else {
-          outHeaders['cache-control'] = 'no-cache';
-        }
-        if (!res.headersSent) {
-          res.writeHead(proxyRes.statusCode || 502, outHeaders);
-        }
+        outHeaders['cache-control'] = keeping(url, status, outHeaders['cache-control']);
+        res.writeHead(status, outHeaders);
         res.end(buf);
       });
     }
   );
 
-  proxyReq.on('error', (err) => {
-    if (err.code === 'NOT_SEERR') {
-      if (!res.headersSent) res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' });
-      res.end(err.page);
-      return;
-    }
-    if (!res.headersSent && changing()) {
-      res.writeHead(503, { 'content-type': 'text/plain; charset=utf-8', 'retry-after': String(TRY_AGAIN_SECONDS) });
-      res.end(BEING_CHANGED);
-      return;
-    }
-    if (!res.headersSent) {
-      res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' });
-    }
-    // Seerr listens only once it has finished starting, so a refused connection usually means "not yet"
-    res.end(
-      err.code === 'ECONNREFUSED' || err.code === 'NOT_LISTENING'
-        ? `Seerr is not answering on ${TARGET_HOST}:${TARGET_PORT} yet. A start takes up to a minute: reload this page shortly.\n` +
-          `If this does not clear, check "systemctl --user status seerr" and ~/.logs/seerr-runtime.log (${err.message})`
-        : `Proxy error: ${err.message}`
-    );
+  // Seerr was asked for no other protocol, so an answer that changes to one is none
+  proxyReq.on('upgrade', (proxyRes, socket) => {
+    socket.destroy();
+    notUsable(res, `its status is ${proxyRes.statusCode}`);
   });
 
-  req.pipe(proxyReq);
+  proxyReq.on('error', (err) => {
+    if (res.destroyed || res.writableEnded) return; // the client left, or has its answer
+    if (err.code === 'NOT_SEERR') answer(res, 502, err.page);
+    else if (!res.headersSent && changing()) answer(res, 503, BEING_CHANGED, { 'retry-after': String(TRY_AGAIN_SECONDS) });
+    else if (err.code === 'ECONNREFUSED' || err.code === 'NOT_LISTENING') answer(res, 502, NOT_YET);
+    else notUsable(res, err.message);
+  });
+
+  proxyReq.end(body);
   return proxyReq;
 };
-
-// Forward WebSocket / HTTP upgrade requests transparently
-const onUpgrade = (req, clientSocket, head) => {
-  clientSocket.on('error', () => {});
-  // Once the client was given an answer, or Seerr's own, nothing else ends its connection. After an
-  // answer of the proxy's the connection is closed for good, and not only this side of it: a client
-  // may keep its own side open, and no time limit applies to a connection after an upgrade.
-  let answered = false;
-  const answer = (text) => {
-    answered = true;
-    clientSocket.end(text, () => clientSocket.destroy());
-  };
-  const notToSeerr = () => answer('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
-  const beingChanged = () =>
-    answer(`HTTP/1.1 503 Service Unavailable\r\nRetry-After: ${TRY_AGAIN_SECONDS}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
-  let upstream = null;
-  clientSocket.on('close', () => upstream?.destroy());
-  keepAway().then((page) => {
-    if (clientSocket.destroyed) return; // the client left meanwhile
-    if (page) {
-      notToSeerr();
-      return;
-    }
-    upstream = net.connect(TARGET_PORT, TARGET_HOST, () => {
-      // Judged as every new connection is, before the request is written on it
-      notSeerr(upstream).then((not) => {
-        if (not) {
-          upstream.destroy();
-          if (not.code === 'NOT_LISTENING' && changing()) beingChanged();
-          else notToSeerr();
-          return;
-        }
-        if (upstream.destroyed) return; // it ended while it was judged, which ends the client's too
-        answered = true;
-        const reqLine = `${req.method} ${stripBase(req.url || '/')} HTTP/${req.httpVersion}\r\n`;
-        const hdrLines = Object.entries(req.headers)
-          .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(', ') : v}\r\n`)
-          .join('');
-        upstream.write(`${reqLine}${hdrLines}\r\n`);
-        if (head && head.length) upstream.write(head);
-        upstream.pipe(clientSocket);
-        clientSocket.pipe(upstream);
-      });
-    });
-    upstream.on('error', () => {
-      if (!answered && changing()) {
-        beingChanged();
-        return;
-      }
-      clientSocket.destroy();
-    });
-    // A connection that Seerr closed while it was judged: nothing is piped yet that would end the client's
-    upstream.on('close', () => {
-      if (!answered) clientSocket.destroy();
-    });
-  });
-};
-
 // One server for each address that is listened on
 const servers = [];
 const newServer = () => {
-  const server = http.createServer(onRequest);
-  server.on('upgrade', onUpgrade);
+  const server = http.createServer({ requestTimeout: REQUEST_MS }, onRequest);
   servers.push(server);
   return server;
 };
@@ -7487,14 +7520,16 @@ _chk_proxy_subnet() {
 # Print which of the proxy's own answers a text is, and nothing for any other text: changing (a
 # change of Seerr is in progress), foreign (another account's program is on Seerr's port) or down
 # (Seerr gave the proxy no answer, also where a program that is not listed took the connection, or
-# the proxy could not read the host's list of sockets).
-# The words are those proxy.mjs sends with its 502 and 503 (BEING_CHANGED, NOT_SEERR, NOT_CHECKED
-# and the answers to an error of the request to Seerr).  $1 = the text
+# the proxy could not read the host's list of sockets, or no answer that the proxy could use).
+# The words are those proxy.mjs sends with its 502 and 503 (BEING_CHANGED, NOT_SEERR, NOT_CHECKED,
+# NOT_YET, NOT_USABLE, BUSY), and those of the proxy of an earlier version, which runs until it is
+# set up again.  $1 = the text
 _proxy_own_answer() {
 	case "$1" in
 		"Seerr is being installed or updated."*) printf 'changing\n' ;;
-		"Seerr is not running: the program that answers on "*) printf 'foreign\n' ;;
-		"Seerr was not reached: "* | "Seerr is not answering on "* | "Proxy error: "* | "Upstream response error: "*) printf 'down\n' ;;
+		"Seerr is not running, so "* | "Seerr is not running: the program that answers on "*) printf 'foreign\n' ;;
+		"Seerr was not reached: "* | "Seerr is not answering "* | "Seerr's answer could not be used."* | "Seerr is busy: "*) printf 'down\n' ;;
+		"Proxy error: "* | "Upstream response error: "*) printf 'down\n' ;;
 	esac
 }
 

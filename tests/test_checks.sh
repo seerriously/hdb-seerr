@@ -1618,6 +1618,23 @@ test_public_address_that_answers_in_the_words_of_the_proxy_is_not_put_down_to_th
     done
 }
 
+# The proxy of an earlier version, which runs until it is set up again, names the address in its
+# words (as above). Today's are known too.
+test_public_address_knows_the_words_of_todays_proxy() {
+    _t_proxy
+    local u said; u="$(_t_public)"
+    for said in 'Seerr is not answering yet. A start takes up to a minute: reload this page shortly.' \
+        'Seerr was not reached: the proxy could not make sure that it is Seerr that answers, so nothing was sent.' \
+        "Seerr's answer could not be used." 'Seerr is busy: too many requests wait for it.'; do
+        fake_http "$u" 502 "$said"
+        _t_check public_url problem
+        t_eq "$u answers 502: Seerr does not answer the proxy" "${CHK_DETAIL[0]}" "$said"
+    done
+    fake_http "$u" 502 'Seerr is not running, so nothing was sent.'
+    _t_check public_url problem
+    t_eq "$u answers 502: a program of another account holds Seerr's port" "${CHK_DETAIL[0]}"
+}
+
 # 502 and 503 in other words are the host's web server, with a route that leads to nothing
 test_public_address_that_answers_502_or_503_of_the_host_names_the_route() {
     _t_proxy
